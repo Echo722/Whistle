@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import threading
 import time
 import wave
@@ -189,6 +190,8 @@ def test_fusion_compensation_exclusion_long_window_and_find_similar(tmp_path):
         assert "Unrelated_UI_Click.wav" not in names      # denoised!
         assert names == ["Bonus_LargeMonster_2.wav", "Long_Dungeon_Ambience.wav"]
         assert "声波高置信(无描述)" in resp.hits[0].hit_reason
+        assert resp.hits[0].score >= resp.hits[1].score
+        assert resp.hits[0].relevance_pct >= resp.hits[1].relevance_pct
         assert resp.hits[1].hit_start_sec == pytest.approx(15.0)
         assert resp.hits[1].hit_end_sec == pytest.approx(25.0)
         assert "0:15-0:25" in resp.hits[1].hit_reason
@@ -379,3 +382,220 @@ def test_ai_search_limit_has_more_and_sole_root_scope(tmp_path):
         engine.close()
         vec_idx.close()
         store.close()
+
+
+def _unit_pair(idx_a: int, sim: float, idx_b: int) -> np.ndarray:
+    """Return a unit-norm vector with exact dot product ``sim`` along ``idx_a``."""
+    v = np.zeros(512, dtype=np.float32)
+    v[idx_a] = sim
+    v[idx_b] = math.sqrt(max(0.0, 1.0 - sim * sim))
+    return v
+
+
+class _RouterMockEncoder:
+    def load(self) -> None:
+        return None
+
+    def encode_queries(self, texts):
+        out = []
+        for t in texts:
+            if "whoosh" in t.casefold() or "空气" in t:
+                out.append(_axis(0))
+            else:
+                out.append(_axis(1))
+        return np.stack(out, axis=0)
+
+    def encode_texts(self, texts):
+        out = []
+        for t in texts:
+            if "whoosh" in t.casefold() or "air" in t.casefold():
+                out.append(_axis(10))
+            else:
+                out.append(_axis(11))
+        return np.stack(out, axis=0)
+
+
+def test_semantic_relevance_monotonic_and_bounded_no_desc_compensation(tmp_path):
+    # Subcase A: partial Chinese query ("空气 whoosh 小 快" -> text_weight=1.25, audio_weight=0.75)
+    sfx_a = tmp_path / "sfx_a"
+    names_a = [
+        "dual_hit.wav",
+        "pure_text_best.wav",
+        "pure_text_mid.wav",
+        "nodesc_audio_top.wav",
+        "nodesc_audio_second.wav",
+        "desc_audio_only.wav",
+    ]
+    for name in names_a:
+        _touch_wav(sfx_a / name, seconds=0.6)
+
+    db_a = tmp_path / "subcase_a.sqlite3"
+    store_a = LibraryStore(db_a)
+    root_a = store_a.add_root(sfx_a)
+    LibraryScanner(db_a).scan_root(root_a.id)
+    recs_a = {r.filename: r for r in next(store_a.iter_files_for_indexing())}
+    with store_a._conn() as conn:
+        conn.execute(
+            "UPDATE files SET description = 'Airy fast whoosh' WHERE id = ?",
+            (recs_a["dual_hit.wav"].id,),
+        )
+        conn.execute(
+            "UPDATE files SET description = 'Whoosh Sound Design Airy Fast' WHERE id = ?",
+            (recs_a["pure_text_best.wav"].id,),
+        )
+        conn.execute(
+            "UPDATE files SET description = 'Air Swoosh Fast' WHERE id = ?",
+            (recs_a["pure_text_mid.wav"].id,),
+        )
+        conn.execute(
+            "UPDATE files SET description = 'Wind gust' WHERE id = ?",
+            (recs_a["desc_audio_only.wav"].id,),
+        )
+
+    idx_a = LibraryVectorIndex(tmp_path / "vec_a" / "small", profile="small")
+    idx_a.append_text_batch(
+        [(recs_a[n].id, recs_a[n].mtime_ns, f"sha256:{i:064x}") for i, n in enumerate(names_a)],
+        np.stack([
+            _unit_pair(0, 0.62, 9),   # dual_hit
+            _unit_pair(0, 0.66, 9),   # pure_text_best
+            _unit_pair(0, 0.58, 9),   # pure_text_mid
+            _axis(9, 1.0),            # nodesc_audio_top (orthogonal text)
+            _axis(9, 1.0),            # nodesc_audio_second (orthogonal text)
+            _axis(9, 1.0),            # desc_audio_only (orthogonal text)
+        ]),
+    )
+    idx_a.append_audio_batch(
+        [(recs_a[n].id, recs_a[n].mtime_ns) for n in names_a],
+        [(recs_a[n].id, recs_a[n].mtime_ns, 0.0, 0.6) for n in names_a],
+        np.stack([
+            _unit_pair(10, 0.285, 19),  # dual_hit
+            _axis(19, 1.0),             # pure_text_best (orthogonal audio)
+            _axis(19, 1.0),             # pure_text_mid (orthogonal audio)
+            _unit_pair(10, 0.31, 19),   # nodesc_audio_top
+            _unit_pair(10, 0.275, 19),  # nodesc_audio_second
+            _unit_pair(10, 0.29, 19),   # desc_audio_only
+        ]),
+    )
+    enc = _RouterMockEncoder()
+    eng_a = AiSearchEngine(store_a, idx_a, text_encoder=enc, audio_encoder=enc)
+    try:
+        resp_a = eng_a.search_semantic("空气 whoosh 小 快")
+        scores_a = [h.score for h in resp_a.hits]
+        pcts_a = [h.relevance_pct for h in resp_a.hits]
+        assert scores_a == sorted(scores_a, reverse=True)
+        assert pcts_a == sorted(pcts_a, reverse=True)
+
+        by_name_a = {r.filename: (i, h) for i, (r, h) in enumerate(zip(resp_a.records, resp_a.hits))}
+        assert by_name_a["dual_hit.wav"][0] == 0
+        assert "文本+声波" in by_name_a["dual_hit.wav"][1].hit_reason
+        assert by_name_a["pure_text_best.wav"][0] < by_name_a["nodesc_audio_top.wav"][0]
+        assert "声波高置信(无描述)" in by_name_a["nodesc_audio_top.wav"][1].hit_reason
+        assert by_name_a["nodesc_audio_top.wav"][0] < by_name_a["desc_audio_only.wav"][0]
+    finally:
+        eng_a.close()
+        idx_a.close()
+        store_a.close()
+
+    # Subcase B: full-coverage query ("怪物低吼咆哮") - no double-dipping above #1/#1 dual hit
+    sfx_b = tmp_path / "sfx_b"
+    for name in ("dual_top1.wav", "nodesc_weak_text.wav"):
+        _touch_wav(sfx_b / name, seconds=0.6)
+    db_b = tmp_path / "subcase_b.sqlite3"
+    store_b = LibraryStore(db_b)
+    root_b = store_b.add_root(sfx_b)
+    LibraryScanner(db_b).scan_root(root_b.id)
+    recs_b = {r.filename: r for r in next(store_b.iter_files_for_indexing())}
+    with store_b._conn() as conn:
+        conn.execute(
+            "UPDATE files SET description = 'Monster roar growl' WHERE id = ?",
+            (recs_b["dual_top1.wav"].id,),
+        )
+    idx_b = LibraryVectorIndex(tmp_path / "vec_b" / "small", profile="small")
+    idx_b.append_text_batch(
+        [
+            (recs_b["dual_top1.wav"].id, recs_b["dual_top1.wav"].mtime_ns, "sha256:" + "1" * 64),
+            (recs_b["nodesc_weak_text.wav"].id, recs_b["nodesc_weak_text.wav"].mtime_ns, "sha256:" + "2" * 64),
+        ],
+        np.stack([_unit_pair(1, 0.95, 9), _unit_pair(1, 0.30, 9)]),
+    )
+    idx_b.append_audio_batch(
+        [
+            (recs_b["dual_top1.wav"].id, recs_b["dual_top1.wav"].mtime_ns),
+            (recs_b["nodesc_weak_text.wav"].id, recs_b["nodesc_weak_text.wav"].mtime_ns),
+        ],
+        [
+            (recs_b["dual_top1.wav"].id, recs_b["dual_top1.wav"].mtime_ns, 0.0, 0.6),
+            (recs_b["nodesc_weak_text.wav"].id, recs_b["nodesc_weak_text.wav"].mtime_ns, 0.0, 0.6),
+        ],
+        np.stack([_unit_pair(11, 0.95, 19), _unit_pair(11, 0.90, 19)]),
+    )
+    eng_b = AiSearchEngine(store_b, idx_b, text_encoder=enc, audio_encoder=enc)
+    try:
+        resp_b = eng_b.search_semantic("怪物低吼咆哮")
+        assert [r.filename for r in resp_b.records] == ["dual_top1.wav", "nodesc_weak_text.wav"]
+        assert resp_b.hits[0].score > resp_b.hits[1].score
+        assert resp_b.hits[0].relevance_pct >= resp_b.hits[1].relevance_pct
+    finally:
+        eng_b.close()
+        idx_b.close()
+        store_b.close()
+
+    # Subcase C: single-route normalization when audio index is empty
+    sfx_c = tmp_path / "sfx_c"
+    _touch_wav(sfx_c / "text_only.wav", seconds=0.5)
+    db_c = tmp_path / "subcase_c.sqlite3"
+    store_c = LibraryStore(db_c)
+    root_c = store_c.add_root(sfx_c)
+    LibraryScanner(db_c).scan_root(root_c.id)
+    rec_c = next(store_c.iter_files_for_indexing())[0]
+    idx_c = LibraryVectorIndex(tmp_path / "vec_c" / "small", profile="small")
+    idx_c.append_text_batch(
+        [(rec_c.id, rec_c.mtime_ns, "sha256:" + "c" * 64)],
+        np.stack([_unit_pair(1, 0.70, 9)]),
+    )
+    eng_c = AiSearchEngine(store_c, idx_c, text_encoder=enc, audio_encoder=enc)
+    try:
+        resp_c = eng_c.search_semantic("怪物低吼咆哮")
+        assert len(resp_c.hits) == 1
+        assert resp_c.hits[0].relevance_pct >= 95
+    finally:
+        eng_c.close()
+        idx_c.close()
+        store_c.close()
+
+    # Subcase D: audio-only index (cov.text_files == 0) does NOT trigger missing-description compensation
+    sfx_d = tmp_path / "sfx_d"
+    _touch_wav(sfx_d / "described_higher.wav", seconds=0.5)
+    _touch_wav(sfx_d / "nodesc_lower.wav", seconds=0.5)
+    db_d = tmp_path / "subcase_d.sqlite3"
+    store_d = LibraryStore(db_d)
+    root_d = store_d.add_root(sfx_d)
+    LibraryScanner(db_d).scan_root(root_d.id)
+    recs_d = {r.filename: r for r in next(store_d.iter_files_for_indexing())}
+    with store_d._conn() as conn:
+        conn.execute(
+            "UPDATE files SET description = 'Monster roar' WHERE id = ?",
+            (recs_d["described_higher.wav"].id,),
+        )
+    idx_d = LibraryVectorIndex(tmp_path / "vec_d" / "small", profile="small")
+    idx_d.append_audio_batch(
+        [
+            (recs_d["described_higher.wav"].id, recs_d["described_higher.wav"].mtime_ns),
+            (recs_d["nodesc_lower.wav"].id, recs_d["nodesc_lower.wav"].mtime_ns),
+        ],
+        [
+            (recs_d["described_higher.wav"].id, recs_d["described_higher.wav"].mtime_ns, 0.0, 0.5),
+            (recs_d["nodesc_lower.wav"].id, recs_d["nodesc_lower.wav"].mtime_ns, 0.0, 0.5),
+        ],
+        np.stack([_unit_pair(11, 0.32, 19), _unit_pair(11, 0.30, 19)]),
+    )
+    eng_d = AiSearchEngine(store_d, idx_d, text_encoder=enc, audio_encoder=enc)
+    try:
+        resp_d = eng_d.search_semantic("怪物低吼咆哮")
+        assert [r.filename for r in resp_d.records] == ["described_higher.wav", "nodesc_lower.wav"]
+        assert all("声波高置信(无描述)" not in h.hit_reason for h in resp_d.hits)
+        assert resp_d.hits[0].relevance_pct >= resp_d.hits[1].relevance_pct
+    finally:
+        eng_d.close()
+        idx_d.close()
+        store_d.close()

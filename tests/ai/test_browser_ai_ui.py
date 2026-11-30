@@ -631,3 +631,117 @@ def test_ai_index_failed_status_is_single_line_with_full_tooltip(tmp_path):
         assert "browser-crash.log" in win.status_ai.toolTip()
     finally:
         win.close()
+
+
+def test_ai_relevance_column_sorts_monotonically_desc_and_asc(tmp_path):
+    create_app([])
+    sfx = tmp_path / "sfx_rel_sort"
+    names = ["a_mid.wav", "b_high.wav", "c_low.wav", "d_tie.wav"]
+    for n in names:
+        _make_wav(sfx / n, seconds=0.5)
+
+    db_path = tmp_path / "rel_sort.sqlite3"
+    store = LibraryStore(db_path)
+    root = store.add_root(sfx)
+    LibraryScanner(db_path).scan_root(root.id)
+    recs = {r.filename: r for r in next(store.iter_files_for_indexing())}
+    store.close()
+
+    # Deliberately test unsorted / tied relevance_pct vs score ordering
+    class _SortingFakeEngine:
+        def search_semantic(self, **kwargs) -> AiSearchResponse:
+            hits = (
+                AiSearchHit(
+                    file_id=recs["b_high.wav"].id,
+                    rank=1,
+                    score=0.92,
+                    relevance_pct=90,
+                    hit_reason="文本+声波",
+                    text_score=0.80,
+                    audio_score=0.35,
+                ),
+                AiSearchHit(
+                    file_id=recs["a_mid.wav"].id,
+                    rank=2,
+                    score=0.79,
+                    relevance_pct=77,
+                    hit_reason="文本语义",
+                    text_score=0.72,
+                ),
+                AiSearchHit(
+                    file_id=recs["d_tie.wav"].id,
+                    rank=3,
+                    score=0.786,
+                    relevance_pct=77,
+                    hit_reason="声波高置信(无描述)",
+                    audio_score=0.33,
+                ),
+                AiSearchHit(
+                    file_id=recs["c_low.wav"].id,
+                    rank=4,
+                    score=0.61,
+                    relevance_pct=60,
+                    hit_reason="声波匹配",
+                    audio_score=0.25,
+                ),
+            )
+            ordered_recs = tuple(
+                recs[n] for n in ("b_high.wav", "a_mid.wav", "d_tie.wav", "c_low.wav")
+            )
+            return AiSearchResponse(
+                mode="semantic",
+                query_text=kwargs["query"],
+                hits=hits,
+                records=ordered_recs,
+                total_indexed_text=4,
+                total_indexed_audio=4,
+                elapsed_ms=4.0,
+            )
+
+    win = BrowserWindow(
+        db_path,
+        audition=_FakeAudition(),
+        ai_engine=_SortingFakeEngine(),
+        ai_index=_FakeVectorIndex(),
+    )
+    win.show()
+    _wait_until(lambda: win.table_model.rowCount() == 4)
+    rel_col = [c[0] for c in COLUMNS].index("relevance")
+
+    def _displayed_pcts() -> list[int]:
+        out: list[int] = []
+        for row in range(win.table_model.rowCount()):
+            txt = str(win.table_model.data(win.table_model.index(row, rel_col)))
+            out.append(int(txt.rstrip("%")))
+        return out
+
+    def _displayed_names() -> list[str]:
+        return [
+            str(win.table_model.data(win.table_model.index(row, 0)))
+            for row in range(win.table_model.rowCount())
+        ]
+
+    try:
+        win.mode_ai_btn.click()
+        win.search_input.setText("air whoosh")
+        QTest.keyClick(win.search_input, Qt.Key.Key_Return)
+        _wait_until(lambda: win.table_model.is_ai_mode and win.table_model.rowCount() == 4)
+
+        desc_pcts = _displayed_pcts()
+        assert desc_pcts == [90, 77, 77, 60]
+        assert desc_pcts == sorted(desc_pcts, reverse=True)
+        assert _displayed_names() == ["b_high.wav", "a_mid.wav", "d_tie.wav", "c_low.wav"]
+
+        win.table_model.sort_ai_records("relevance", True)
+        QApplication.processEvents()
+        asc_pcts = _displayed_pcts()
+        assert asc_pcts == [60, 77, 77, 90]
+        assert asc_pcts == sorted(asc_pcts)
+        assert _displayed_names() == ["c_low.wav", "d_tie.wav", "a_mid.wav", "b_high.wav"]
+
+        win.table_model.sort_ai_records("relevance", False)
+        QApplication.processEvents()
+        assert _displayed_pcts() == [90, 77, 77, 60]
+        assert _displayed_names() == ["b_high.wav", "a_mid.wav", "d_tie.wav", "c_low.wav"]
+    finally:
+        win.close()

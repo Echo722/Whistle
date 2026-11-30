@@ -64,6 +64,10 @@ def _fmt_window_clock(seconds: float) -> str:
     return f"{int(mins)}:{int(rem):02d}"
 
 
+def _semantic_relevance_pct(score: float) -> int:
+    return min(99, max(12, int(round(score * 98.0))))
+
+
 def _matches_exclusions(rec: FileRecord, exclusions: tuple[str, ...]) -> bool:
     if not exclusions:
         return False
@@ -438,9 +442,12 @@ class AiSearchEngine:
                 result_limit=eff_limit,
             )
 
+        has_text_route = bool(plan.positive_text_query and cov.text_files > 0)
+        has_audio_route = bool(plan.audio_prompt and cov.audio_files > 0)
+
         text_matches: list[tuple[int, float]] = []
         text_stats: dict[str, int] = {}
-        if plan.positive_text_query and cov.text_files > 0:
+        if has_text_route:
             q_vec = self._encode_text_query(plan.positive_text_query)
             text_matches = self._search_text_index(
                 q_vec,
@@ -452,7 +459,7 @@ class AiSearchEngine:
 
         audio_matches: list[AudioWindowMatch] = []
         audio_stats: dict[str, int] = {}
-        if plan.audio_prompt and cov.audio_files > 0:
+        if has_audio_route:
             a_vec = self._encode_audio_prompt(plan.audio_prompt)
             audio_matches = self._search_audio_index(
                 a_vec,
@@ -469,9 +476,15 @@ class AiSearchEngine:
 
         top1_audio = audio_matches[0].score if audio_matches else 0.0
         comp_floor = max(0.23, top1_audio * 0.88)
-        max_rrf = (plan.text_weight + plan.audio_weight) / (DEFAULT_RRF_K + 1.0)
+        active_weight = (plan.text_weight if has_text_route else 0.0) + (
+            plan.audio_weight if has_audio_route else 0.0
+        )
+        max_rrf = active_weight / (DEFAULT_RRF_K + 1.0)
+        comp_weight = 0.35 * min(plan.text_weight, plan.audio_weight)
 
-        scored_entries: list[tuple[float, int, FileRecord, float | None, AudioWindowMatch | None, bool]] = []
+        scored_entries: list[
+            tuple[float, float, int, FileRecord, float | None, AudioWindowMatch | None, bool]
+        ] = []
         for fid in candidate_ids:
             rec = records_map.get(fid)
             if rec is None:
@@ -481,15 +494,21 @@ class AiSearchEngine:
 
             t_entry = text_ranks.get(fid)
             a_entry = audio_ranks.get(fid)
-            rrf = 0.0
-            if t_entry is not None:
-                rrf += plan.text_weight / (DEFAULT_RRF_K + t_entry[0])
-            if a_entry is not None:
-                rrf += plan.audio_weight / (DEFAULT_RRF_K + a_entry[0])
+            t_rrf = (
+                plan.text_weight / (DEFAULT_RRF_K + t_entry[0])
+                if t_entry is not None
+                else 0.0
+            )
+            a_rrf = (
+                plan.audio_weight / (DEFAULT_RRF_K + a_entry[0])
+                if a_entry is not None
+                else 0.0
+            )
 
             compensated = False
             if (
-                a_entry is not None
+                has_text_route
+                and a_entry is not None
                 and not rec.description.strip()
                 and a_entry[1].score >= comp_floor
                 and (
@@ -498,23 +517,48 @@ class AiSearchEngine:
                     or t_entry[1] < 0.42
                 )
             ):
-                rrf += (0.65 * plan.text_weight) / (DEFAULT_RRF_K + a_entry[0])
-                compensated = True
+                comp_cap = plan.text_weight / (DEFAULT_RRF_K + a_entry[0])
+                boosted_t_rrf = min(
+                    comp_cap,
+                    t_rrf + comp_weight / (DEFAULT_RRF_K + a_entry[0]),
+                )
+                if boosted_t_rrf > t_rrf:
+                    t_rrf = boosted_t_rrf
+                    compensated = True
 
+            rrf = t_rrf + a_rrf
             if rrf <= 0.0:
                 continue
+
+            t_score = t_entry[1] if t_entry is not None else None
+            a_match = a_entry[1] if a_entry is not None else None
+            t_conf = (
+                min(1.0, max(0.0, (t_score - 0.20) / 0.35))
+                if t_score is not None
+                else 0.0
+            )
+            a_conf = (
+                min(1.0, max(0.0, (a_match.score - 0.16) / 0.20))
+                if a_match is not None
+                else 0.0
+            )
+            raw_conf = max(t_conf, a_conf)
+            rrf_ratio = min(1.0, rrf / max(max_rrf, 1e-6))
+            final_score = 0.5 * rrf_ratio + 0.5 * raw_conf
+
             scored_entries.append(
                 (
+                    final_score,
                     rrf,
                     fid,
                     rec,
-                    t_entry[1] if t_entry is not None else None,
-                    a_entry[1] if a_entry is not None else None,
+                    t_score,
+                    a_match,
                     compensated,
                 )
             )
 
-        scored_entries.sort(key=lambda item: (-item[0], item[1]))
+        scored_entries.sort(key=lambda item: (-item[0], -item[1], item[2]))
         chosen = scored_entries[:eff_limit]
         has_more = (
             len(scored_entries) > eff_limit
@@ -524,7 +568,7 @@ class AiSearchEngine:
 
         hits: list[AiSearchHit] = []
         records: list[FileRecord] = []
-        for rank, (rrf, fid, rec, t_score, a_match, compensated) in enumerate(chosen, start=1):
+        for rank, (final_score, _rrf, fid, rec, t_score, a_match, compensated) in enumerate(chosen, start=1):
             is_long = rec.duration_sec > 10.0 and a_match is not None
             hit_start = a_match.start_sec if is_long and a_match is not None else None
             hit_end = a_match.end_sec if is_long and a_match is not None else None
@@ -543,16 +587,12 @@ class AiSearchEngine:
             else:
                 reason = base_reason
 
-            t_conf = (t_score - 0.20) / 0.35 if t_score is not None else 0.0
-            a_conf = (a_match.score - 0.16) / 0.20 if a_match is not None else 0.0
-            raw_conf = min(1.0, max(0.25, max(t_conf, a_conf)))
-            rrf_ratio = min(1.0, rrf / max(max_rrf, 1e-6))
-            pct = min(99, max(12, int(round((0.5 * rrf_ratio + 0.5 * raw_conf) * 98.0))))
+            pct = _semantic_relevance_pct(final_score)
             hits.append(
                 AiSearchHit(
                     file_id=fid,
                     rank=rank,
-                    score=rrf,
+                    score=final_score,
                     relevance_pct=pct,
                     hit_reason=reason,
                     text_score=t_score,

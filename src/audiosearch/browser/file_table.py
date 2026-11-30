@@ -726,6 +726,7 @@ class FileTableModel(QAbstractTableModel):
         if sort_column == "relevance":
             self._ai_records.sort(
                 key=lambda r: (
+                    int(getattr(self._ai_hits.get(r.id), "relevance_pct", 0)),
                     float(getattr(self._ai_hits.get(r.id), "score", 0.0)),
                     -int(getattr(self._ai_hits.get(r.id), "rank", 0)),
                 ),
