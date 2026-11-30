@@ -277,6 +277,11 @@ class SettingsDialog(QDialog):
         self.global_scope_cb = QCheckBox("默认使用全库范围搜索（而非仅当前目录）")
         self.index_video_cb = QCheckBox("扫描目录时索引视频文件（MP4 / MOV / MKV / WebM / AVI）")
         self.index_video_cb.setToolTip("默认开启；更改后在下次扫描或右键根目录「重新扫描」时生效")
+        self.ai_warmup_cb = QCheckBox("启动后后台预热 AI 检索模型（消除首次语义搜索卡顿）")
+        self.ai_warmup_cb.setToolTip(
+            "默认开启；存在本地 AI 向量索引时，在启动约 1.5 秒后于后台静默预热双塔模型与 "
+            "CUDA 上下文（约占 3.5–4.5 GB 显存），低显存电脑可关闭"
+        )
         self.exclude_same_pkg_cb.toggled.connect(
             lambda checked: self._sync_toggle(self._window.exclude_same_pkg_btn, checked)
         )
@@ -284,9 +289,11 @@ class SettingsDialog(QDialog):
             lambda checked: self._sync_toggle(self._window.scope_btn, checked)
         )
         self.index_video_cb.toggled.connect(self._on_index_video_toggled)
+        self.ai_warmup_cb.toggled.connect(self._on_ai_warmup_toggled)
         search_box.addWidget(self.exclude_same_pkg_cb)
         search_box.addWidget(self.global_scope_cb)
         search_box.addWidget(self.index_video_cb)
+        search_box.addWidget(self.ai_warmup_cb)
         layout.addWidget(search_card)
 
         int_card, int_box = self._make_card("REAPER 桥接与快捷键")
@@ -350,6 +357,9 @@ class SettingsDialog(QDialog):
             self.global_scope_cb.setChecked(self._window.scope_btn.isChecked())
             self.index_video_cb.setChecked(
                 bool(getattr(self._window, "_index_video_files", True))
+            )
+            self.ai_warmup_cb.setChecked(
+                bool(getattr(self._window, "_ai_warmup_on_startup", True))
             )
 
             self._populate_output_devices()
@@ -461,6 +471,14 @@ class SettingsDialog(QDialog):
         if callable(setter):
             setter(bool(checked))
 
+    @Slot(bool)
+    def _on_ai_warmup_toggled(self, checked: bool) -> None:
+        if self._syncing:
+            return
+        setter = getattr(self._window, "set_ai_warmup_on_startup", None)
+        if callable(setter):
+            setter(bool(checked))
+
     @Slot()
     def _on_reset_defaults(self) -> None:
         self._window.apply_ui_scale(theme.DEFAULT_UI_SCALE)
@@ -468,6 +486,9 @@ class SettingsDialog(QDialog):
         setter = getattr(self._window, "set_index_video_files", None)
         if callable(setter):
             setter(True)
+        warmup_setter = getattr(self._window, "set_ai_warmup_on_startup", None)
+        if callable(warmup_setter):
+            warmup_setter(True)
         self._sync_from_window()
 
 

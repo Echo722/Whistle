@@ -60,6 +60,7 @@ class QueryFilter:
     online_only: bool = False
     recent_only: bool = False
     collection_id: int | None = None
+    collection_direct_only: bool = False
     include_hidden: bool = False
 
     def is_default(self) -> bool:
@@ -71,6 +72,7 @@ class QueryFilter:
             and not self.online_only
             and not self.recent_only
             and self.collection_id is None
+            and not self.collection_direct_only
             and not self.include_hidden
         )
 
@@ -840,7 +842,13 @@ class LibraryStore:
         where_parts: list[str],
         typed_params: list[Any],
         cid: int,
+        *,
+        direct_only: bool = False,
     ) -> None:
+        if direct_only:
+            where_parts.append("f.id IN (SELECT file_id FROM collection_files WHERE collection_id = ?)")
+            typed_params.append(cid)
+            return
         conn = self._conn()
         has_direct = (
             conn.execute(
@@ -1073,7 +1081,12 @@ class LibraryStore:
                 where_parts.append("f.duration_sec <= ?")
                 typed_params.append(float(filters.max_duration))
             if filters.collection_id is not None:
-                self._append_collection_filter(where_parts, typed_params, int(filters.collection_id))
+                self._append_collection_filter(
+                    where_parts,
+                    typed_params,
+                    int(filters.collection_id),
+                    direct_only=bool(filters.collection_direct_only),
+                )
 
         if abs_plan is None and root_id is not None:
             omit_sole_root = (
@@ -1159,63 +1172,12 @@ class LibraryStore:
                 where_parts.append("f.duration_sec <= ?")
                 typed_params.append(float(filters.max_duration))
             if filters.collection_id is not None:
-                cid = int(filters.collection_id)
-                conn = self._conn()
-                has_direct = (
-                    conn.execute(
-                        "SELECT 1 FROM collection_files WHERE collection_id = ? LIMIT 1",
-                        (cid,),
-                    ).fetchone()
-                    is not None
+                self._append_collection_filter(
+                    where_parts,
+                    typed_params,
+                    int(filters.collection_id),
+                    direct_only=bool(filters.collection_direct_only),
                 )
-                cf_rows = conn.execute(
-                    "SELECT root_id, folder_id, folder_rel_path FROM collection_folders WHERE collection_id = ?",
-                    (cid,),
-                ).fetchall()
-                pruned_mounts = _prune_overlapping_folder_mounts(
-                    [
-                        (
-                            int(cf["root_id"]),
-                            None if cf["folder_id"] is None else int(cf["folder_id"]),
-                            str(cf["folder_rel_path"] or ""),
-                        )
-                        for cf in cf_rows
-                    ]
-                )
-                if not has_direct and not pruned_mounts:
-                    where_parts.append("0 = 1")
-                elif len(pruned_mounts) <= 200:
-                    union_parts: list[str] = []
-                    if has_direct:
-                        union_parts.append(
-                            "SELECT file_id FROM collection_files WHERE collection_id = ?"
-                        )
-                        typed_params.append(cid)
-                    for rid, _fid, rp in pruned_mounts:
-                        if rp:
-                            union_parts.append(
-                                "SELECT id FROM files WHERE root_id = ? AND rel_path >= ? AND rel_path < ?"
-                            )
-                            typed_params.extend([rid, f"{rp}/", f"{rp}0"])
-                        else:
-                            union_parts.append("SELECT id FROM files WHERE root_id = ?")
-                            typed_params.append(rid)
-                    where_parts.append(f"f.id IN ({' UNION '.join(union_parts)})")
-                else:
-                    coll_clauses = [
-                        "EXISTS (SELECT 1 FROM collection_files cf WHERE cf.collection_id = ? AND cf.file_id = f.id)"
-                    ]
-                    typed_params.append(cid)
-                    for rid, _fid, rp in pruned_mounts:
-                        if rp:
-                            coll_clauses.append(
-                                "(f.root_id = ? AND f.rel_path >= ? AND f.rel_path < ?)"
-                            )
-                            typed_params.extend([rid, f"{rp}/", f"{rp}0"])
-                        else:
-                            coll_clauses.append("f.root_id = ?")
-                            typed_params.append(rid)
-                    where_parts.append(f"({' OR '.join(coll_clauses)})")
 
         if abs_plan is None and root_id is not None:
             where_parts.append("f.root_id = ?")

@@ -9,6 +9,7 @@ import subprocess
 import threading
 from collections import OrderedDict, deque
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -69,6 +70,20 @@ PAGE_SIZE = 200
 MAX_CACHED_PAGES = 64
 RAM_INDEX_MIN_ROWS = 2_000
 RAM_INDEX_MAX_CACHED_VIEWS = 3
+
+
+@dataclass(frozen=True, slots=True)
+class MountedFolderNode:
+    """Folder-like row representing a collection-mounted directory or root in the file table."""
+
+    id: int | None
+    root_id: int
+    parent_id: int | None
+    rel_path: str
+    name: str
+    file_count: int
+    collection_entry_id: int | None = None
+    collection_id: int | None = None
 
 WAVEFORM_COL_KEY = "waveform"
 WAVEFORM_COL = 1
@@ -1029,7 +1044,7 @@ class FileTableModel(QAbstractTableModel):
                 if col_key == "ext":
                     return "文件夹"
                 if col_key == "rel_path":
-                    return folder.rel_path
+                    return folder.rel_path or full_path
                 return None
             if role == Qt.ItemDataRole.ForegroundRole:
                 if not is_online:
@@ -1164,10 +1179,11 @@ class FileTableView(QTableView):
     removeFilesFromCollectionRequested = Signal(list)  # list[int]
     hideDuplicatesRequested = Signal(list)  # list[int]
     setDuplicatePrimaryRequested = Signal(int, int)  # (group_id, file_id)
-    folderActivated = Signal(object)  # FolderRecord
+    folderActivated = Signal(object)  # FolderRecord | MountedFolderNode
     navigateUpRequested = Signal()
     folderRelocateRequested = Signal(int, int)  # (root_id, folder_id)
     folderAddToCollectionRequested = Signal(int, int, object, str, str)
+    collectionFolderRemoveRequested = Signal(int)  # collection_folders.id
     navigateToFileFolderRequested = Signal(int)  # file_id
     editMetadataRequested = Signal(list)  # list[int]
     parseUcsFilenameRequested = Signal(list)  # list[int]
@@ -1824,14 +1840,25 @@ class FileTableView(QTableView):
                 )
             )
             coll_menu.addAction(new_c)
-            menu.addSeparator()
-            relocate_act = QAction("重定位此目录路径…", menu)
-            relocate_act.triggered.connect(
-                lambda _checked=False, rid=folder.root_id, fid=folder.id: self.folderRelocateRequested.emit(
-                    rid, fid
+            entry_id = getattr(folder, "collection_entry_id", None)
+            if entry_id is not None:
+                menu.addSeparator()
+                rm_entry_act = QAction("从当前分组移出此目录", menu)
+                rm_entry_act.triggered.connect(
+                    lambda _checked=False, eid=int(entry_id): (
+                        self.collectionFolderRemoveRequested.emit(eid)
+                    )
                 )
-            )
-            menu.addAction(relocate_act)
+                menu.addAction(rm_entry_act)
+            if folder.id is not None:
+                menu.addSeparator()
+                relocate_act = QAction("重定位此目录路径…", menu)
+                relocate_act.triggered.connect(
+                    lambda _checked=False, rid=folder.root_id, fid=folder.id: (
+                        self.folderRelocateRequested.emit(rid, fid)
+                    )
+                )
+                menu.addAction(relocate_act)
             menu.exec(self.viewport().mapToGlobal(pos))
             return
 

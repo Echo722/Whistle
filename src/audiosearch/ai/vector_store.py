@@ -883,6 +883,47 @@ class LibraryVectorIndex:
             mean_vec = np.mean(np.stack(vecs, axis=0), axis=0)
             return _l2_normalize_f32(mean_vec)
 
+    def warmup(
+        self,
+        *,
+        include_text: bool = True,
+        include_audio: bool = True,
+    ) -> dict[str, Any]:
+        """Preload index metadata caches and initialize the CUDA runtime workspace."""
+        text_rows = 0
+        audio_rows = 0
+        cuda_ready = False
+        with self._lock:
+            if include_text:
+                fids, _ = self._ensure_text_meta()
+                text_rows = int(fids.shape[0])
+            if include_audio:
+                afids, _, _, _ = self._ensure_audio_meta()
+                audio_rows = int(afids.shape[0])
+        torch_mod = _try_cuda_torch()
+        if torch_mod is not None:
+            try:
+                with torch_mod.inference_mode():
+                    mat = torch_mod.zeros(
+                        (64, int(self.profile.text_dim)),
+                        device="cuda",
+                        dtype=torch_mod.float16,
+                    )
+                    vec = torch_mod.zeros(
+                        (int(self.profile.text_dim),),
+                        device="cuda",
+                        dtype=torch_mod.float16,
+                    )
+                    _ = torch_mod.mv(mat, vec)
+                cuda_ready = True
+            except Exception:
+                cuda_ready = False
+        return {
+            "text_rows": text_rows,
+            "audio_rows": audio_rows,
+            "cuda_ready": cuda_ready,
+        }
+
 
 __all__ = [
     "MODEL_PROFILES",
