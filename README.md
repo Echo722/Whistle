@@ -25,8 +25,8 @@ Whistle/
     catalog/          WAV 内嵌元数据解析（embedded.py）
     inference/        Qwen3-Embedding-0.6B (MRL) / CLAP2-Large (BF16) 双塔推理封装
     ai/               增量 float16 向量库、R3 中英规则、双塔检索与 AI 元数据补全
-    retrieval/        查询规则解释、向量检索与 RRF 融合
-    integrations/     REAPER 文件通道协议与安全守卫
+    retrieval/        中文自然语言查询规则解释（query/interpret.py）
+    integrations/     REAPER Spot 文件通道底层协议（channel.py）
   reaper/             REAPER Spot Lua 桥脚本
   packaging/          PyInstaller 全量 AI 打包配置、图标生成与一键构建脚本
   tests/              自动化行为与 UI 测试
