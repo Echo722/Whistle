@@ -1,1 +1,0 @@
-"""Agent B: vector retrieval."""

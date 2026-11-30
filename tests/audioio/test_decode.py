@@ -1,5 +1,5 @@
 # ruff: noqa: E402  (the numpy import guard must run before project imports)
-"""Behavioural checks for bounded decoding, source-range mapping and true peaks.
+"""Behavioural checks for bounded WAV decoding and header probing.
 
 These use synthetic WAVE files written during the test run; no real library
 sample is read and nothing is written outside ``tmp_path``.
@@ -7,36 +7,22 @@ sample is read and nothing is written outside ``tmp_path``.
 
 from __future__ import annotations
 
-from pathlib import Path
-
 import pytest
 
 np = pytest.importorskip(
     "numpy",
-    reason="Agent B numeric tests need numpy; it is an optional extra, not a shared dev dependency",
+    reason="Audio numeric tests need numpy; it is an optional extra, not a shared dev dependency",
 )
 
 from wav_fixtures import tone, write_extensible_wav, write_wav
 
 from audiosearch.audioio import (
-    AssetChangedError,
+    AssetOfflineError,
     AudioError,
-    ManifestCatalog,
     SourceRangeError,
-    WavWaveformProvider,
-    compute_peaks,
     open_wav,
     parse_wav,
     probe,
-)
-from audiosearch.contracts.models import (
-    AssetLocation,
-    AssetRecord,
-    AssetRef,
-    SampleManifest,
-    SourceRange,
-    WaveformData,
-    WaveformRequest,
 )
 
 
@@ -65,8 +51,6 @@ def test_probe_returns_header_and_leaves_no_open_handle(tmp_path):
 
 
 def test_probe_reports_missing_file_as_offline(tmp_path):
-    from audiosearch.audioio import AssetOfflineError
-
     with pytest.raises(AssetOfflineError):
         probe(tmp_path / "absent.wav")
 
@@ -127,122 +111,7 @@ def test_range_beyond_the_payload_is_rejected_not_silently_padded(tmp_path):
             reader.frame_bounds(10.0, 10.5)
 
 
-def test_peaks_are_true_min_max_per_bucket(tmp_path):
-    rate = 48000
-    # Ramp from -0.9 to +0.9 so every bucket's extremes are known analytically.
-    ramp = np.linspace(-0.9, 0.9, rate, dtype=np.float32)[:, None]
-    path = write_wav(tmp_path / "ramp.wav", ramp, rate=rate)
-    with open_wav(path) as reader:
-        result = compute_peaks(reader, start_seconds=0.0, end_seconds=1.0, points=10)
-    assert result.frames == rate
-    expected_min = np.linspace(-0.9, 0.9, rate, dtype=np.float32).reshape(10, -1).min(axis=1)
-    expected_max = np.linspace(-0.9, 0.9, rate, dtype=np.float32).reshape(10, -1).max(axis=1)
-    assert np.allclose(result.minima[:, 0], expected_min, atol=2e-4)
-    assert np.allclose(result.maxima[:, 0], expected_max, atol=2e-4)
-
-
-def test_peaks_keep_original_channel_order_and_are_bounded(tmp_path):
-    rate = 48000
-    left = tone(rate, rate, 220.0, amplitude=0.2)
-    right = tone(rate, rate, 440.0, amplitude=1.4)  # deliberately out of range
-    path = write_wav(tmp_path / "lr.wav", np.stack([left, right], axis=1), rate=rate, bit_depth=32)
-    with open_wav(path) as reader:
-        result = compute_peaks(reader, start_seconds=0.0, end_seconds=1.0, points=32)
-        selected = compute_peaks(
-            reader, start_seconds=0.0, end_seconds=1.0, points=32, channels=[1]
-        )
-    assert result.channel_indices == [0, 1]
-    assert result.maxima[:, 1].max() == pytest.approx(1.0)
-    assert result.maxima[:, 1].max() > result.maxima[:, 0].max()
-    assert result.clamped_frames > 0
-    assert selected.channel_indices == [1]
-
-
-def test_peaks_for_a_window_only_use_that_window(tmp_path):
-    rate = 8000
-    silence = np.zeros((rate, 1), dtype=np.float32)
-    loud = tone(rate, rate, 300.0, amplitude=0.8)[:, None]
-    path = write_wav(tmp_path / "two.wav", np.concatenate([silence, loud]), rate=rate)
-    with open_wav(path) as reader:
-        quiet = compute_peaks(reader, start_seconds=0.0, end_seconds=1.0, points=16)
-        noisy = compute_peaks(reader, start_seconds=1.0, end_seconds=2.0, points=16)
-    assert np.allclose(quiet.maxima, 0.0)
-    assert noisy.maxima.max() > 0.7
-
-
-def _manifest_for(tmp_path, samples, *, rate=48000, bit_depth=24) -> tuple[ManifestCatalog, Path]:
-    root = tmp_path / "library"
-    root.mkdir()
-    path = write_wav(root / "one.wav", samples, rate=rate, bit_depth=bit_depth)
-    stat = path.stat()
-    record = AssetRecord(
-        asset_id="11111111-1111-5111-8111-111111111111",
-        content_revision=f"stat-v1:{stat.st_size}:{stat.st_mtime_ns}",
-        name="one.wav",
-        library_id="test-library",
-        locations=[
-            AssetLocation(
-                location_id="22222222-2222-5222-8222-222222222222",
-                root_id="test-root",
-                relative_path="one.wav",
-                availability="online",
-                size_bytes=stat.st_size,
-                mtime_ns=stat.st_mtime_ns,
-            )
-        ],
-        duration_seconds=samples.shape[0] / rate,
-        sample_rate_hz=rate,
-        channel_count=samples.shape[1],
-        bit_depth=bit_depth,
-    )
-    manifest = SampleManifest(
-        manifest_id="sha256:" + "0" * 64,
-        generated_at="2026-11-10T00:00:00Z",
-        selection_method="sha256-relative-path-v1",
-        selection_limit=8,
-        library_id="test-library",
-        root_id="test-root",
-        assets=[record],
-    )
-    return ManifestCatalog(manifest, {"test-root": root}), path
-
-
-def test_provider_returns_contract_waveform_for_real_decode(tmp_path):
-    rate = 48000
-    signal = tone(rate, rate, 500.0, amplitude=0.6)[:, None]
-    catalog, _ = _manifest_for(tmp_path, signal, rate=rate)
-    provider = WavWaveformProvider(catalog)
-    asset = catalog.assets[0]
-    request = WaveformRequest(
-        asset=AssetRef(asset_id=asset.asset_id, content_revision=asset.content_revision),
-        source_range=SourceRange(start_seconds=0.0, end_seconds=1.0),
-        points=32,
-    )
-    data = provider.waveform(request)
-    assert isinstance(data, WaveformData)
-    assert data.data_kind == "local"
-    assert data.status == "ready"
-    assert data.channel_indices == [0]
-    assert len(data.peaks) == 1 and len(data.peaks[0]) == 32
-    assert max(peak.maximum for peak in data.peaks[0]) > 0.5
-    assert all(peak.minimum <= peak.maximum for peak in data.peaks[0])
-
-
-def test_provider_rejects_stale_content_revision(tmp_path):
-    catalog, _ = _manifest_for(tmp_path, np.zeros((480, 1)))
-    asset = catalog.assets[0]
-    provider = WavWaveformProvider(catalog)
-    with pytest.raises(AssetChangedError):
-        provider.waveform(
-            WaveformRequest(
-                asset=AssetRef(asset_id=asset.asset_id, content_revision="stat-v1:0:0"),
-                source_range=SourceRange(start_seconds=0.0, end_seconds=0.01),
-                points=16,
-            )
-        )
-
-
-def test_long_file_is_streamed_in_bounded_blocks(tmp_path, monkeypatch):
+def test_long_file_is_streamed_in_bounded_blocks(tmp_path):
     rate = 8000
     seconds = 60
     path = write_wav(tmp_path / "long.wav", np.zeros((rate * seconds, 2)), rate=rate)

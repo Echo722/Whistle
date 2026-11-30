@@ -5,21 +5,18 @@ build-backend = "hatchling.build"
 [project]
 name = "audiosearch-tool"
 version = "0.2.0"
-description = "Local sound-effect search: shared contracts and development foundation"
+description = "Whistle — standalone desktop sound-effect browser with local AI semantic & audio-similarity search"
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
 dependencies = [
-    "fastapi>=0.115,<1",
     "mutagen>=1.47,<2",
-    "pydantic>=2.10,<3",
-    "uvicorn>=0.36,<1",
 ]
 
 [project.scripts]
 audiosearch = "audiosearch.cli:main"
 
 [dependency-groups]
-dev = ["pytest>=8.3,<10", "httpx2>=2,<3", "ruff>=0.9,<1"]
+dev = ["pytest>=8.3,<10", "ruff>=0.9,<1"]
 desktop = ["PySide6-Essentials>=6.8,<7"]
 # Local audition: decode on the desktop and play to the OS output device. Kept
 # out of `ai` so the desktop does not drag torch/transformers in just to hear a
@@ -48,7 +45,7 @@ packages = ["src/audiosearch"]
 
 [tool.hatch.build.targets.sdist]
 include = [
-    "/src", "/tests", "/tools", "/docs/contracts", "/README.md", "/AGENTS.md",
+    "/src", "/tests", "/reaper", "/packaging", "/docs", "/README.md", "/AGENTS.md",
     "/pyproject.toml", "/uv.lock", "/.python-version",
 ]
 

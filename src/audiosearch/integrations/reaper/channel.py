@@ -1,14 +1,6 @@
-"""File channel shared with ``reaper/audiosearch_bridge.lua`` (protocol ``asb1``).
+"""Lightweight UTF-8 ``key=value`` file-channel utilities.
 
-Layout under the channel directory (inside the task's ``.local`` output):
-
-* ``status.txt`` — written by the Lua side every heartbeat (temp file + rename).
-* ``inbox/<seq>-<request_id>.cmd`` — commands, written here atomically
-  (``os.replace``). The Lua side *claims* a command by deleting it; the service
-  *withdraws* one by deleting it. Exactly one delete can succeed, so a withdrawn
-  command can never run afterwards.
-* ``outbox/<request_id>.rcpt`` — one receipt per request, never overwritten.
-* ``journal/<request_id>.begin`` — written by Lua right before a project write.
+Used by ``audiosearch.browser.reaper_spot`` and ``reaper/audiosearch_spot_bridge.lua``.
 
 Messages are UTF-8 ``key=value`` lines; ``%``, CR and LF in values are
 percent-encoded; every message ends with ``end=1`` so a partial read is detected.
