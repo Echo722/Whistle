@@ -5,6 +5,7 @@ from __future__ import annotations
 import threading
 import time
 from collections import OrderedDict
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -184,6 +185,62 @@ class AiSearchEngine:
         with self._lock:
             a_enc = self._get_audio_encoder()
             return np.asarray(a_enc.encode_audio_items([(segs[0], sr)], batch_size=1)[0], dtype=np.float32)
+
+    def warmup(
+        self,
+        *,
+        include_text: bool = True,
+        include_audio: bool = True,
+        cancel_check: Callable[[], bool] | None = None,
+    ) -> dict[str, Any]:
+        """Warm up vector metadata caches, CUDA context, and encoders without polluting caches."""
+        t0 = time.perf_counter()
+
+        def _cancelled() -> bool:
+            return bool(cancel_check and cancel_check())
+
+        errors: dict[str, str] = {}
+        text_ready = False
+        audio_ready = False
+        index_stats: dict[str, Any] = {}
+
+        if not _cancelled() and hasattr(self.index, "warmup"):
+            try:
+                index_stats = dict(
+                    self.index.warmup(include_text=include_text, include_audio=include_audio)
+                    or {}
+                )
+            except Exception as exc:
+                errors["index"] = str(exc)
+
+        if include_text and not _cancelled():
+            try:
+                with self._lock:
+                    if not _cancelled():
+                        enc = self._get_text_encoder()
+                        enc.encode_queries(["warmup"])
+                        text_ready = True
+            except Exception as exc:
+                errors["text"] = str(exc)
+
+        if include_audio and not _cancelled():
+            try:
+                with self._lock:
+                    if not _cancelled():
+                        enc = self._get_audio_encoder()
+                        enc.encode_texts(["warmup"])
+                        audio_ready = True
+            except Exception as exc:
+                errors["audio"] = str(exc)
+
+        return {
+            "text_ready": text_ready,
+            "audio_ready": audio_ready,
+            "cancelled": _cancelled(),
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+            "index": index_stats,
+            "errors": errors,
+        }
 
     def close(self) -> None:
         with self._lock:

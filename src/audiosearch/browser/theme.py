@@ -312,8 +312,8 @@ QLineEdit {
     border-radius: 7px;
     padding: 4px 9px;
     color: #ECE9E2;
-    selection-background-color: #382822;
-    selection-color: #F3F0EA;
+    selection-background-color: #C46545;
+    selection-color: #FFFFFF;
 }
 QLineEdit:focus {
     border: 1px solid #D97757;
@@ -324,6 +324,8 @@ QSpinBox {
     border-radius: 7px;
     padding: 4px 8px;
     color: #ECE9E2;
+    selection-background-color: #C46545;
+    selection-color: #FFFFFF;
 }
 QSpinBox:focus {
     border: 1px solid #D97757;
@@ -335,6 +337,8 @@ QLineEdit#searchInput {
     padding: 5px 11px;
     color: #ECE9E2;
     font-size: __BASE_PX__px;
+    selection-background-color: #C46545;
+    selection-color: #FFFFFF;
 }
 QLineEdit#searchInput:focus {
     border: 1px solid #D97757;
@@ -364,8 +368,8 @@ QPlainTextEdit, QPlainTextEdit#noteEdit {
     padding: 6px 8px;
     color: #ECE9E2;
     font-size: __SMALL_PX__px;
-    selection-background-color: #382822;
-    selection-color: #F3F0EA;
+    selection-background-color: #C46545;
+    selection-color: #FFFFFF;
 }
 QPlainTextEdit:focus, QPlainTextEdit#noteEdit:focus {
     border: 1px solid #D97757;

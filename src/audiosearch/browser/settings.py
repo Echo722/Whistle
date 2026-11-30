@@ -45,6 +45,7 @@ class BrowserSettings:
     ui_scale: str = "standard"
     output_device_name: str = ""
     index_video_files: bool = True
+    ai_warmup_on_startup: bool = True
 
 
 def settings_path_for_db(db_path: Path) -> Path:
@@ -135,6 +136,9 @@ def load_settings(path: Path) -> BrowserSettings:
             output_device_name=str(raw.get("output_device_name", "") or "").strip(),
             index_video_files=bool(
                 raw.get("index_video_files", defaults.index_video_files)
+            ),
+            ai_warmup_on_startup=bool(
+                raw.get("ai_warmup_on_startup", defaults.ai_warmup_on_startup)
             ),
         )
     except Exception:

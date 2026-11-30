@@ -1060,6 +1060,10 @@ class FolderTree(QTreeWidget):
         finally:
             self._suppress_signal = False
 
+    def select_target(self, target: SidebarViewTarget) -> None:
+        """Select a sidebar target programmatically without re-emitting ``viewSelected``."""
+        self._select_target_silent(target)
+
     def _find_best_shortcut_item(
         self, root_id: int, folder_id: int | None, target_rel: str
     ) -> tuple[QTreeWidgetItem, QTreeWidgetItem, bool] | None:

@@ -6,6 +6,7 @@ import subprocess
 import sys
 import threading
 import time
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -82,6 +83,7 @@ from audiosearch.browser.file_table import (
     PAGE_SIZE,
     FileTableModel,
     FileTableView,
+    MountedFolderNode,
 )
 from audiosearch.browser.folder_tree import FolderTree, TreeLocation
 from audiosearch.browser.inspector import InspectorPanel
@@ -223,6 +225,23 @@ class _QuerySignals(QObject):
     failed = Signal(int, str)
 
 
+@dataclass(frozen=True, slots=True)
+class _CollectionBrowseContext:
+    collection_id: int
+    collection_name: str
+    mount_root_id: int
+    mount_folder_id: int | None
+    mount_rel_path: str
+    mount_label: str
+
+
+@dataclass(frozen=True, slots=True)
+class _NavHistoryEntry:
+    location: TreeLocation
+    sidebar: SidebarViewTarget | None = None
+    collection_ctx: _CollectionBrowseContext | None = None
+
+
 class _QueryTask(QRunnable):
     def __init__(
         self,
@@ -255,6 +274,53 @@ class _QueryTask(QRunnable):
                     if filters is not None and filters.online_only and not is_on:
                         continue
                     folders.append((f, full, is_on))
+                if sort_col == "filename" and not sort_asc:
+                    folders.reverse()
+            elif (
+                not include_sub
+                and filters is not None
+                and filters.collection_id is not None
+                and filters.collection_direct_only
+            ):
+                root_cache: dict[int, Any] = {}
+                for cf in self._store.list_collection_folders(int(filters.collection_id)):
+                    if cf.root_id not in root_cache:
+                        root_cache[cf.root_id] = self._store.get_root(cf.root_id)
+                    root_obj = root_cache[cf.root_id]
+                    root_path = root_obj.path if root_obj is not None else cf.root_path
+                    root_online = (
+                        root_obj.is_online if root_obj is not None else Path(root_path).exists()
+                    )
+                    full = (
+                        str(Path(root_path) / Path(cf.folder_rel_path))
+                        if cf.folder_rel_path and root_path
+                        else (cf.folder_rel_path or root_path)
+                    )
+                    is_on = root_online and bool(full) and Path(full).exists()
+                    if filters.online_only and not is_on:
+                        continue
+                    file_count = 0
+                    if cf.folder_id is not None:
+                        f_obj = self._store.get_folder(cf.folder_id)
+                        file_count = int(f_obj.file_count) if f_obj is not None else 0
+                    elif root_obj is not None:
+                        file_count = int(root_obj.file_count)
+                    folders.append(
+                        (
+                            MountedFolderNode(
+                                id=cf.folder_id,
+                                root_id=cf.root_id,
+                                parent_id=None,
+                                rel_path=cf.folder_rel_path,
+                                name=cf.label,
+                                file_count=file_count,
+                                collection_entry_id=cf.id,
+                                collection_id=cf.collection_id,
+                            ),
+                            full,
+                            is_on,
+                        )
+                    )
                 if sort_col == "filename" and not sort_asc:
                     folders.reverse()
             total = self._store.query_count(
@@ -473,6 +539,7 @@ class _AiSearchWorker:
         self._cond = threading.Condition()
         self._pending: tuple[Any, int, str, dict[str, Any]] | None = None
         self._custom_queue: list[tuple[Any, Any, Any]] = []
+        self._warmup: tuple[Any, dict[str, Any]] | None = None
         self._latest_gen = 0
         self._stop = False
         self._close_engine: Any | None = None
@@ -518,12 +585,39 @@ class _AiSearchWorker:
             self._latest_gen = max(self._latest_gen, generation)
             self._pending = None
 
+    def submit_warmup(
+        self,
+        engine: Any,
+        *,
+        include_text: bool = True,
+        include_audio: bool = True,
+        cancel_check: Any = None,
+    ) -> None:
+        with self._cond:
+            if self._stop:
+                return
+            self._warmup = (
+                engine,
+                {
+                    "include_text": bool(include_text),
+                    "include_audio": bool(include_audio),
+                    "cancel_check": cancel_check,
+                },
+            )
+            self._ensure_thread_locked()
+            self._cond.notify()
+
+    def cancel_warmup(self) -> None:
+        with self._cond:
+            self._warmup = None
+
     def shutdown(self, engine_to_close: Any | None = None, timeout: float = 2.0) -> None:
         thread: threading.Thread | None
         with self._cond:
             thread = self._thread
             self._pending = None
             self._custom_queue.clear()
+            self._warmup = None
             self._close_engine = engine_to_close
             self._stop = True
             self._cond.notify()
@@ -539,7 +633,12 @@ class _AiSearchWorker:
     def _run(self) -> None:
         while True:
             with self._cond:
-                while self._pending is None and not self._custom_queue and not self._stop:
+                while (
+                    self._pending is None
+                    and not self._custom_queue
+                    and self._warmup is None
+                    and not self._stop
+                ):
                     self._cond.wait()
                 if self._stop:
                     close_engine = self._close_engine
@@ -548,11 +647,18 @@ class _AiSearchWorker:
                 if self._custom_queue:
                     custom_job = self._custom_queue.pop(0)
                     job = None
-                else:
+                    warmup_job = None
+                elif self._pending is not None:
                     custom_job = None
                     job = self._pending
                     self._pending = None
                     latest_gen = self._latest_gen
+                    warmup_job = None
+                else:
+                    custom_job = None
+                    job = None
+                    warmup_job = self._warmup
+                    self._warmup = None
 
             if custom_job is not None:
                 fn, on_done, on_error = custom_job
@@ -567,6 +673,16 @@ class _AiSearchWorker:
                     try:
                         self._signals.customDone.emit(on_done, result)
                     except RuntimeError:
+                        pass
+                continue
+
+            if warmup_job is not None:
+                w_engine, w_kwargs = warmup_job
+                cancel_cb = w_kwargs.get("cancel_check")
+                if not (callable(cancel_cb) and cancel_cb()):
+                    try:
+                        w_engine.warmup(**w_kwargs)
+                    except Exception:
                         pass
                 continue
 
@@ -669,6 +785,7 @@ class BrowserWindow(QMainWindow):
         self._ui_scale = normalize_ui_scale(self._settings.ui_scale)
         self._output_device_name = str(self._settings.output_device_name or "").strip()
         self._index_video_files = bool(self._settings.index_video_files)
+        self._ai_warmup_on_startup = bool(self._settings.ai_warmup_on_startup)
         if app_inst is not None:
             apply_theme(app_inst, self._ui_scale)
         self._settings_ready = False
@@ -705,6 +822,8 @@ class BrowserWindow(QMainWindow):
         self._ai_index_thread: threading.Thread | None = None
         self._ai_prune_running = False
         self._ai_auto_pruned = False
+        self._ai_warmup_cancel = threading.Event()
+        self._ai_warmup_started = False
         self._ai_index_signals = _AiIndexSignals(self)
         self._ai_index_signals.progress.connect(self._on_ai_index_progress)
         self._ai_index_signals.done.connect(self._on_ai_index_done)
@@ -732,7 +851,8 @@ class BrowserWindow(QMainWindow):
         self._peak_signals.failed.connect(self._on_peaks_failed)
 
         self._location = TreeLocation(None, None, "", "全部素材")
-        self._history: list[TreeLocation] = [self._location]
+        self._collection_browse_ctx: _CollectionBrowseContext | None = None
+        self._history: list[_NavHistoryEntry] = [_NavHistoryEntry(self._location)]
         self._history_idx = 0
         self._current_file: FileRecord | None = None
         self._selection: tuple[float, float] | None = None
@@ -785,6 +905,11 @@ class BrowserWindow(QMainWindow):
         self._save_settings_timer.setInterval(400)
         self._save_settings_timer.timeout.connect(self._flush_saved_settings)
 
+        self._ai_warmup_timer = QTimer(self)
+        self._ai_warmup_timer.setSingleShot(True)
+        self._ai_warmup_timer.setInterval(1500)
+        self._ai_warmup_timer.timeout.connect(self._schedule_ai_warmup)
+
         self._silent_video_state: str = "empty"
         self._silent_video_pos: float = 0.0
         self._silent_video_anchor_mono: float = 0.0
@@ -817,6 +942,8 @@ class BrowserWindow(QMainWindow):
         if is_frozen():
             QTimer.singleShot(3500, self._schedule_silent_update_check)
         self._dispatch_query()
+        if self._ai_warmup_on_startup:
+            self._ai_warmup_timer.start()
 
     # -- UI construction ---------------------------------------------------
     def _build_ui(self) -> None:
@@ -1398,6 +1525,7 @@ class BrowserWindow(QMainWindow):
         self.exclude_same_pkg_btn.setChecked(s.exclude_same_package_similar)
         self.apply_ui_scale(s.ui_scale, persist=False)
         self._index_video_files = bool(s.index_video_files)
+        self._ai_warmup_on_startup = bool(s.ai_warmup_on_startup)
 
     @staticmethod
     def _merge_column_order(saved_order_raw: list[str]) -> list[str]:
@@ -1625,6 +1753,7 @@ class BrowserWindow(QMainWindow):
             ui_scale=self._ui_scale,
             output_device_name=self._output_device_name,
             index_video_files=self._index_video_files,
+            ai_warmup_on_startup=self._ai_warmup_on_startup,
         )
 
     def _wire_signals(self) -> None:
@@ -1730,6 +1859,7 @@ class BrowserWindow(QMainWindow):
         self.table_view.navigateUpRequested.connect(self.go_up)
         self.table_view.folderRelocateRequested.connect(self._on_relocate_folder)
         self.table_view.folderAddToCollectionRequested.connect(self._on_add_folder_to_collection)
+        self.table_view.collectionFolderRemoveRequested.connect(self._on_remove_collection_folder)
         self.table_view.navigateToFileFolderRequested.connect(self._on_navigate_to_file_folder)
         self.table_model.inlineMetadataEdited.connect(self._on_inline_metadata_edited)
         self.table_view.editMetadataRequested.connect(self._on_edit_metadata_requested)
@@ -1881,6 +2011,60 @@ class BrowserWindow(QMainWindow):
                 self.ai_load_more_btn.setVisible(False)
         return True
 
+    def _collection_name_by_id(self, collection_id: int) -> str:
+        for coll in self.store.list_collections():
+            if int(coll.id) == int(collection_id):
+                return coll.name
+        return "我的合集"
+
+    def _push_nav_history(
+        self,
+        loc: TreeLocation,
+        *,
+        sidebar: SidebarViewTarget | None,
+        collection_ctx: _CollectionBrowseContext | None,
+    ) -> None:
+        entry = _NavHistoryEntry(loc, sidebar=sidebar, collection_ctx=collection_ctx)
+        if 0 <= self._history_idx < len(self._history) and self._history[self._history_idx] == entry:
+            return
+        del self._history[self._history_idx + 1 :]
+        self._history.append(entry)
+        self._history_idx = len(self._history) - 1
+
+    def _restore_nav_history_entry(self, entry: _NavHistoryEntry) -> None:
+        prev_sig = (self._location, self._active_sidebar, self._collection_browse_ctx)
+        next_sig = (entry.location, entry.sidebar, entry.collection_ctx)
+        self._active_sidebar = entry.sidebar
+        self._collection_browse_ctx = entry.collection_ctx
+        self._location = entry.location
+        if entry.sidebar is not None:
+            self.folder_tree.select_target(entry.sidebar)
+        else:
+            self.folder_tree.select_location(entry.location.root_id, entry.location.folder_id)
+        if next_sig != prev_sig:
+            self.table_model.clear_played_marks()
+        self.path_edit.setText(entry.location.display_path)
+        if entry.sidebar is not None and entry.sidebar.kind == KIND_RECENT:
+            if self._saved_sort_before_recent is None:
+                self._saved_sort_before_recent = (self._sort_column, self._sort_asc)
+            self._sort_column = "played_at"
+            self._sort_asc = False
+        else:
+            self._leave_recent_sort_if_needed()
+        if entry.sidebar is not None and entry.sidebar.kind == KIND_DUPLICATES:
+            self._update_nav_buttons()
+            self._enter_duplicate_mode()
+            return
+        if self._dup_mode:
+            self._dup_mode = False
+            self.dup_banner.setVisible(False)
+            self._apply_col_layout(
+                "ai" if (self._ai_mode or self._similar_request is not None) else "keyword",
+                snapshot_previous=False,
+            )
+        self._update_nav_buttons()
+        self._refresh_active_view(from_navigation=True)
+
     def _set_location(
         self,
         loc: TreeLocation,
@@ -1899,9 +2083,11 @@ class BrowserWindow(QMainWindow):
         self._location = loc
         self.path_edit.setText(loc.display_path)
         if record_history:
-            del self._history[self._history_idx + 1 :]
-            self._history.append(loc)
-            self._history_idx = len(self._history) - 1
+            self._push_nav_history(
+                loc,
+                sidebar=self._active_sidebar,
+                collection_ctx=self._collection_browse_ctx,
+            )
         self._update_nav_buttons()
         self._refresh_active_view(from_navigation=True, reveal_file_id=reveal_file_id)
 
@@ -1932,45 +2118,97 @@ class BrowserWindow(QMainWindow):
     def _update_nav_buttons(self) -> None:
         self.back_btn.setEnabled(self._history_idx > 0)
         self.forward_btn.setEnabled(self._history_idx < len(self._history) - 1)
-        self.up_btn.setEnabled(self._location.root_id is not None)
+        at_top_sidebar = self._active_sidebar is not None and self._active_sidebar.kind in (
+            KIND_COLLECTION,
+            KIND_FAVORITES,
+            KIND_RECENT,
+            KIND_DUPLICATES,
+        )
+        self.up_btn.setEnabled(self._location.root_id is not None and not at_top_sidebar)
 
     @Slot()
     def go_back(self) -> None:
         if self._history_idx <= 0:
             return
         self._history_idx -= 1
-        loc = self._history[self._history_idx]
-        was_sidebar = self._active_sidebar is not None
-        self._active_sidebar = None
-        self.folder_tree.select_location(loc.root_id, loc.folder_id)
-        if loc == self._location and was_sidebar:
-            self.table_model.clear_played_marks()
-            self.path_edit.setText(loc.display_path)
-            self._update_nav_buttons()
-            self._refresh_active_view(from_navigation=True)
-            return
-        self._set_location(loc, record_history=False)
+        self._restore_nav_history_entry(self._history[self._history_idx])
 
     @Slot()
     def go_forward(self) -> None:
         if self._history_idx >= len(self._history) - 1:
             return
         self._history_idx += 1
-        loc = self._history[self._history_idx]
-        was_sidebar = self._active_sidebar is not None
-        self._active_sidebar = None
-        self.folder_tree.select_location(loc.root_id, loc.folder_id)
-        if loc == self._location and was_sidebar:
-            self.table_model.clear_played_marks()
-            self.path_edit.setText(loc.display_path)
-            self._update_nav_buttons()
-            self._refresh_active_view(from_navigation=True)
-            return
-        self._set_location(loc, record_history=False)
+        self._restore_nav_history_entry(self._history[self._history_idx])
 
     @Slot()
     def go_up(self) -> None:
         loc = self._location
+        if (
+            self._collection_browse_ctx is not None
+            and self._active_sidebar is not None
+            and self._active_sidebar.kind == KIND_COLLECTION_FOLDER
+        ):
+            ctx = self._collection_browse_ctx
+            at_mount_entry = (
+                loc.root_id == ctx.mount_root_id
+                and loc.folder_id == ctx.mount_folder_id
+                and loc.folder_rel_path == ctx.mount_rel_path
+            )
+            if at_mount_entry:
+                home_target = SidebarViewTarget(
+                    kind=KIND_COLLECTION,
+                    collection_id=ctx.collection_id,
+                    display_path=ctx.collection_name,
+                )
+                self._collection_browse_ctx = None
+                self._active_sidebar = home_target
+                self.table_model.clear_played_marks()
+                home_loc = TreeLocation(None, None, "", ctx.collection_name)
+                self._location = home_loc
+                self.path_edit.setText(ctx.collection_name)
+                self.folder_tree.select_target(home_target)
+                self._push_nav_history(home_loc, sidebar=home_target, collection_ctx=None)
+                self._update_nav_buttons()
+                self._refresh_active_view(from_navigation=True)
+                return
+
+            folder = self.store.get_folder(loc.folder_id) if loc.folder_id is not None else None
+            if folder is None or folder.parent_id is None:
+                parent_fid = ctx.mount_folder_id if ctx.mount_folder_id is not None else None
+                parent_rel = ctx.mount_rel_path if ctx.mount_folder_id is not None else ""
+            else:
+                parent = self.store.get_folder(folder.parent_id)
+                if parent is None:
+                    parent_fid = ctx.mount_folder_id
+                    parent_rel = ctx.mount_rel_path
+                else:
+                    parent_fid = parent.id
+                    parent_rel = parent.rel_path
+
+            if ctx.mount_rel_path and parent_rel.startswith(ctx.mount_rel_path + "/"):
+                tail = parent_rel[len(ctx.mount_rel_path) + 1 :]
+                disp = f"{ctx.collection_name} / {ctx.mount_label} / {tail}"
+            elif parent_rel and not ctx.mount_rel_path:
+                disp = f"{ctx.collection_name} / {ctx.mount_label} / {parent_rel}"
+            else:
+                disp = f"{ctx.collection_name} / {ctx.mount_label}"
+
+            parent_target = SidebarViewTarget(
+                kind=KIND_COLLECTION_FOLDER,
+                collection_id=ctx.collection_id,
+                root_id=ctx.mount_root_id,
+                folder_id=parent_fid,
+                folder_rel_path=parent_rel,
+                display_path=disp,
+            )
+            self._active_sidebar = parent_target
+            self.folder_tree.select_target(parent_target)
+            self._set_location(
+                TreeLocation(ctx.mount_root_id, parent_fid, parent_rel, disp),
+                record_history=True,
+            )
+            return
+
         if loc.root_id is None:
             return
         if loc.folder_id is None:
@@ -1990,11 +2228,13 @@ class BrowserWindow(QMainWindow):
                     display = str(Path(root.path) / Path(parent.rel_path)) if root else parent.rel_path
                     target = TreeLocation(loc.root_id, parent.id, parent.rel_path, display)
         was_sidebar = self._active_sidebar is not None
+        self._collection_browse_ctx = None
         self._active_sidebar = None
         self.folder_tree.select_location(target.root_id, target.folder_id)
         if target == self._location and was_sidebar:
             self.table_model.clear_played_marks()
             self.path_edit.setText(target.display_path)
+            self._push_nav_history(target, sidebar=None, collection_ctx=None)
             self._update_nav_buttons()
             self._refresh_active_view(from_navigation=True)
             return
@@ -2005,6 +2245,7 @@ class BrowserWindow(QMainWindow):
         self._leave_recent_sort_if_needed()
         was_cleared = self._clear_search_for_directory_browse() if loc.root_id is not None else False
         was_sidebar = self._active_sidebar is not None
+        self._collection_browse_ctx = None
         self._active_sidebar = None
         was_dup = self._dup_mode
         if self._dup_mode:
@@ -2017,6 +2258,7 @@ class BrowserWindow(QMainWindow):
         if loc == self._location:
             if was_sidebar or was_dup or was_cleared:
                 self.table_model.clear_played_marks()
+                self._push_nav_history(loc, sidebar=None, collection_ctx=None)
             self.path_edit.setText(loc.display_path)
             self._update_nav_buttons()
             self._refresh_active_view(from_navigation=True)
@@ -2178,6 +2420,23 @@ class BrowserWindow(QMainWindow):
             or filters.collection_id is not None
         )
 
+    def _is_collection_browse_mode(self, filters: QueryFilter, *, is_global: bool) -> bool:
+        if is_global or self._similar_request is not None or self._dup_mode:
+            return False
+        if self._active_sidebar is None or self._active_sidebar.kind != KIND_COLLECTION:
+            return False
+        if self._active_sidebar.collection_id is None:
+            return False
+        if (not self._ai_mode) and self.search_input.text().strip():
+            return False
+        return not (
+            filters.ext
+            or filters.min_duration is not None
+            or filters.max_duration is not None
+            or filters.favorites_only
+            or filters.recent_only
+        )
+
     def _dispatch_query(self, *, reveal_file_id: int | None = None) -> None:
         if self._dup_mode:
             self._load_duplicate_table()
@@ -2190,7 +2449,11 @@ class BrowserWindow(QMainWindow):
         is_global = self._is_global_search_active(for_search=False) or is_abs_path
         scope = self._current_scope_args(global_override=is_global)
         filters = self._current_filters(ignore_sidebar_scope=is_global)
-        include_sub = not self._is_directory_browse_mode(scope, filters)
+        if self._is_collection_browse_mode(filters, is_global=is_global):
+            filters = replace(filters, collection_direct_only=True)
+            include_sub = False
+        else:
+            include_sub = not self._is_directory_browse_mode(scope, filters)
         params = (
             query_text,
             scope["root_id"],
@@ -2533,10 +2796,76 @@ class BrowserWindow(QMainWindow):
 
     @Slot(object)
     def _on_table_folder_activated(self, folder: Any) -> None:
-        root = self.store.get_root(folder.root_id)
-        disp = str(Path(root.path) / Path(folder.rel_path)) if root is not None else folder.rel_path
         self._leave_recent_sort_if_needed()
         self._clear_search_for_directory_browse()
+        if (
+            self._active_sidebar is not None
+            and self._active_sidebar.kind == KIND_COLLECTION
+            and self._active_sidebar.collection_id is not None
+        ):
+            coll_id = int(self._active_sidebar.collection_id)
+            coll_name = self._collection_name_by_id(coll_id)
+            mount_label = str(getattr(folder, "name", "") or "目录")
+            mount_rel = str(getattr(folder, "rel_path", "") or "")
+            mount_fid = getattr(folder, "id", None)
+            self._collection_browse_ctx = _CollectionBrowseContext(
+                collection_id=coll_id,
+                collection_name=coll_name,
+                mount_root_id=int(folder.root_id),
+                mount_folder_id=mount_fid,
+                mount_rel_path=mount_rel,
+                mount_label=mount_label,
+            )
+            disp = f"{coll_name} / {mount_label}"
+            target = SidebarViewTarget(
+                kind=KIND_COLLECTION_FOLDER,
+                collection_id=coll_id,
+                root_id=int(folder.root_id),
+                folder_id=mount_fid,
+                folder_rel_path=mount_rel,
+                display_path=disp,
+            )
+            self._active_sidebar = target
+            self.folder_tree.select_target(target)
+            self._set_location(
+                TreeLocation(int(folder.root_id), mount_fid, mount_rel, disp),
+                record_history=True,
+            )
+            return
+
+        if (
+            self._collection_browse_ctx is not None
+            and self._active_sidebar is not None
+            and self._active_sidebar.kind == KIND_COLLECTION_FOLDER
+        ):
+            ctx = self._collection_browse_ctx
+            if ctx.mount_rel_path and folder.rel_path.startswith(ctx.mount_rel_path + "/"):
+                tail = folder.rel_path[len(ctx.mount_rel_path) + 1 :]
+            else:
+                tail = folder.rel_path
+            disp = (
+                f"{ctx.collection_name} / {ctx.mount_label} / {tail}"
+                if tail
+                else f"{ctx.collection_name} / {ctx.mount_label}"
+            )
+            target = SidebarViewTarget(
+                kind=KIND_COLLECTION_FOLDER,
+                collection_id=ctx.collection_id,
+                root_id=int(folder.root_id),
+                folder_id=folder.id,
+                folder_rel_path=folder.rel_path,
+                display_path=disp,
+            )
+            self._active_sidebar = target
+            self._set_location(
+                TreeLocation(int(folder.root_id), folder.id, folder.rel_path, disp),
+                record_history=True,
+            )
+            return
+
+        root = self.store.get_root(folder.root_id)
+        disp = str(Path(root.path) / Path(folder.rel_path)) if root is not None else folder.rel_path
+        self._collection_browse_ctx = None
         self._active_sidebar = None
         self.folder_tree.select_location(folder.root_id, folder.id)
         self._set_location(
@@ -2572,6 +2901,7 @@ class BrowserWindow(QMainWindow):
         self._search_timer.stop()
         self._history_record_timer.stop()
         self._leave_recent_sort_if_needed()
+        self._collection_browse_ctx = None
         self._active_sidebar = None
         if self._dup_mode:
             self._dup_mode = False
@@ -2889,6 +3219,17 @@ class BrowserWindow(QMainWindow):
 
     def set_index_video_files(self, enabled: bool, *, persist: bool = True) -> None:
         self._index_video_files = bool(enabled)
+        if persist:
+            self._schedule_save_settings()
+
+    def set_ai_warmup_on_startup(self, enabled: bool, *, persist: bool = True) -> None:
+        self._ai_warmup_on_startup = bool(enabled)
+        if not self._ai_warmup_on_startup:
+            self._ai_warmup_timer.stop()
+            self._ai_warmup_cancel.set()
+            self._ai_worker.cancel_warmup()
+        elif not self._ai_warmup_started:
+            self._ai_warmup_timer.start()
         if persist:
             self._schedule_save_settings()
 
@@ -3365,6 +3706,31 @@ class BrowserWindow(QMainWindow):
 
         self._ai_engine = AiSearchEngine(self.store, idx)
         return self._ai_engine
+
+    @Slot()
+    def _schedule_ai_warmup(self) -> bool:
+        if not self._ai_warmup_on_startup or self._ai_warmup_started:
+            return False
+        if self._ai_index_thread is not None and self._ai_index_thread.is_alive():
+            return False
+        idx = self._ensure_ai_index()
+        if idx is None:
+            return False
+        cov = idx.coverage(self.store.total_file_count())
+        if cov.text_files <= 0 and cov.audio_files <= 0:
+            return False
+        engine = self._ensure_ai_engine()
+        if engine is None or not hasattr(engine, "warmup"):
+            return False
+        self._ai_warmup_cancel.clear()
+        self._ai_warmup_started = True
+        self._ai_worker.submit_warmup(
+            engine,
+            include_text=cov.text_files > 0,
+            include_audio=cov.audio_files > 0,
+            cancel_check=self._ai_warmup_cancel.is_set,
+        )
+        return True
 
     def _refresh_ai_coverage(self) -> None:
         idx = self._ensure_ai_index()
@@ -3868,20 +4234,64 @@ class BrowserWindow(QMainWindow):
         if target != self._active_sidebar:
             self.table_model.clear_played_marks()
         self._active_sidebar = target
-        self.path_edit.setText(target.display_path or "我的合集")
 
         if target.kind == KIND_COLLECTION_FOLDER and target.root_id is not None:
+            coll_id = int(target.collection_id) if target.collection_id is not None else 0
+            coll_name = self._collection_name_by_id(coll_id) if coll_id > 0 else "我的合集"
+            cfs = self.store.list_collection_folders(coll_id) if coll_id > 0 else []
+            matched_cf = next(
+                (
+                    cf
+                    for cf in cfs
+                    if cf.root_id == target.root_id and cf.folder_rel_path == target.folder_rel_path
+                ),
+                None,
+            )
+            mount_fid = matched_cf.folder_id if matched_cf is not None else target.folder_id
+            mount_rel = (
+                matched_cf.folder_rel_path if matched_cf is not None else target.folder_rel_path
+            )
+            if matched_cf is not None and matched_cf.label:
+                mount_label = matched_cf.label
+            elif target.folder_rel_path:
+                mount_label = Path(target.folder_rel_path).name
+            else:
+                root_obj = self.store.get_root(target.root_id)
+                mount_label = root_obj.label if root_obj is not None else "根目录"
+            self._collection_browse_ctx = _CollectionBrowseContext(
+                collection_id=coll_id,
+                collection_name=coll_name,
+                mount_root_id=int(target.root_id),
+                mount_folder_id=mount_fid,
+                mount_rel_path=mount_rel,
+                mount_label=mount_label,
+            )
+            disp = target.display_path or f"{coll_name} / {mount_label}"
+            self.path_edit.setText(disp)
             loc = TreeLocation(
                 target.root_id,
                 target.folder_id,
                 target.folder_rel_path,
-                target.display_path or "",
+                disp,
             )
-            if loc != self._location:
-                self._location = loc
-                del self._history[self._history_idx + 1 :]
-                self._history.append(loc)
-                self._history_idx = len(self._history) - 1
+            self._location = loc
+            self._push_nav_history(
+                loc,
+                sidebar=target,
+                collection_ctx=self._collection_browse_ctx,
+            )
+            self._update_nav_buttons()
+        else:
+            self._collection_browse_ctx = None
+            disp = target.display_path or (
+                self._collection_name_by_id(int(target.collection_id))
+                if target.collection_id is not None
+                else "我的合集"
+            )
+            self.path_edit.setText(disp)
+            loc = TreeLocation(None, None, "", disp)
+            self._location = loc
+            self._push_nav_history(loc, sidebar=target, collection_ctx=None)
             self._update_nav_buttons()
 
         if target.kind == KIND_RECENT:
@@ -4353,6 +4763,9 @@ class BrowserWindow(QMainWindow):
 
         from audiosearch.ai.indexer import VectorIndexer
 
+        self._ai_warmup_timer.stop()
+        self._ai_warmup_cancel.set()
+        self._ai_worker.cancel_warmup()
         indexer = VectorIndexer(self.store.db_path, profile=self._settings.ai_profile)
         self._ai_indexer = indexer
         self.ai_index_btn.setText("暂停建库")
@@ -4454,6 +4867,9 @@ class BrowserWindow(QMainWindow):
         self._reaper_timer.stop()
         self._online_timer.stop()
         self._save_settings_timer.stop()
+        self._ai_warmup_timer.stop()
+        self._ai_warmup_cancel.set()
+        self._ai_worker.cancel_warmup()
         self._silent_video_timer.stop()
         self.inspector.flush_pending_note()
         self._flush_saved_settings()
