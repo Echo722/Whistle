@@ -131,8 +131,7 @@ class VideoFrameWorker(QObject):
             self._pending_time = None
             self._cond.notify()
 
-    def shutdown(self, timeout: float = 1.5) -> None:
-        thread: threading.Thread | None
+    def begin_shutdown(self) -> threading.Thread | None:
         with self._cond:
             thread = self._thread
             self._gen += 1
@@ -140,6 +139,10 @@ class VideoFrameWorker(QObject):
             self._pending_time = None
             self._stop = True
             self._cond.notify_all()
+        return thread
+
+    def shutdown(self, timeout: float = 1.5) -> None:
+        thread = self.begin_shutdown()
         if thread is not None and thread.is_alive():
             thread.join(timeout=timeout)
 

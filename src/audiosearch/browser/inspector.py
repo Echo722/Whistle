@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import html
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -91,19 +92,25 @@ class _CoverTask(QRunnable):
         audio_path: Path,
         generation: int,
         signals: _CoverSignals,
+        cancel_event: threading.Event | None = None,
     ) -> None:
         super().__init__()
         self._resolver = resolver
         self._audio_path = audio_path
         self._generation = generation
         self._signals = signals
+        self._cancel_event = cancel_event
 
     @Slot()
     def run(self) -> None:
+        if self._cancel_event is not None and self._cancel_event.is_set():
+            return
         try:
             cover = self._resolver.resolve(self._audio_path)
         except Exception:
             cover = None
+        if self._cancel_event is not None and self._cancel_event.is_set():
+            return
         try:
             self._signals.resolved.emit(self._generation, cover)
         except RuntimeError:
@@ -131,6 +138,8 @@ class InspectorPanel(QFrame):
 
         self._resolver = CoverResolver()
         self._pool = QThreadPool.globalInstance()
+        self._closed = False
+        self._cancel_event = threading.Event()
         self._cover_gen = 0
         self._video_gen = 0
         self._current_is_video = False
@@ -629,9 +638,15 @@ class InspectorPanel(QFrame):
             self.cover_label.setPixmap(
                 _build_cover_placeholder(COVER_SIZE, "加载封面…" if rec.is_available else "文件离线")
             )
-            if rec.is_available:
+            if rec.is_available and not self._closed:
                 self._pool.start(
-                    _CoverTask(self._resolver, rec.full_path, self._cover_gen, self._signals)
+                    _CoverTask(
+                        self._resolver,
+                        rec.full_path,
+                        self._cover_gen,
+                        self._signals,
+                        cancel_event=self._cancel_event,
+                    )
                 )
 
     @staticmethod
@@ -738,12 +753,21 @@ class InspectorPanel(QFrame):
         super().hideEvent(event)
         self._video_worker.set_active(self._should_decode_video())
 
-    def shutdown(self) -> None:
+    def begin_shutdown(self) -> list[threading.Thread]:
+        """Cancel pending cover/video work and return worker threads without blocking."""
+        self._closed = True
+        self._cancel_event.set()
+        self._note_timer.stop()
         if self._popout_dialog is not None:
             try:
                 self._popout_dialog.close()
             except Exception:
                 pass
+        thread = self._video_worker.begin_shutdown()
+        return [thread] if thread is not None else []
+
+    def shutdown(self) -> None:
+        self.begin_shutdown()
         self._video_worker.shutdown()
 
     @Slot(int, object)

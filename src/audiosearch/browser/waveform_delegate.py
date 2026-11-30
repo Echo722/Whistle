@@ -582,7 +582,8 @@ class ThumbnailManager(QObject):
                     worker.start()
                 self._cond.notify_all()
 
-    def shutdown(self, timeout_ms: int = 1500) -> None:
+    def begin_shutdown(self) -> list[threading.Thread]:
+        """Signal all thumbnail workers to stop immediately without blocking."""
         with self._cond:
             self._closed = True
             self._pending.clear()
@@ -590,6 +591,10 @@ class ThumbnailManager(QObject):
             self._ready_ids.clear()
             threads = list(self._threads)
             self._cond.notify_all()
+        return threads
+
+    def shutdown(self, timeout_ms: int = 1500) -> None:
+        threads = self.begin_shutdown()
         deadline = time.monotonic() + max(0.0, timeout_ms / 1000.0)
         for worker in threads:
             rem = max(0.0, deadline - time.monotonic())
@@ -675,9 +680,9 @@ class ThumbnailManager(QObject):
                     write_buffer.clear()
                     self._flush_batch(batch)
         finally:
-            if write_buffer:
+            if write_buffer and not self._closed:
                 self._flush_batch(list(write_buffer))
-                write_buffer.clear()
+            write_buffer.clear()
 
     def _flush_batch(self, batch: list[tuple[int, int, bytes, bytes | None]]) -> None:
         if not batch:

@@ -251,6 +251,7 @@ class _QueryTask(QRunnable):
         signals: _QuerySignals,
         *,
         reveal_file_id: int | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> None:
         super().__init__()
         self._store = store
@@ -258,9 +259,15 @@ class _QueryTask(QRunnable):
         self._params = params
         self._signals = signals
         self._reveal_file_id = reveal_file_id
+        self._cancel_event = cancel_event
+
+    def _cancelled(self) -> bool:
+        return self._cancel_event is not None and self._cancel_event.is_set()
 
     @Slot()
     def run(self) -> None:
+        if self._cancelled():
+            return
         query, root_id, folder_id, rel_path, include_sub, sort_col, sort_asc, filters = self._params
         try:
             folders: list[tuple[Any, str, bool]] = []
@@ -269,6 +276,8 @@ class _QueryTask(QRunnable):
                 root_path = root_obj.path if root_obj is not None else ""
                 root_online = root_obj.is_online if root_obj is not None else False
                 for f in self._store.list_folders(root_id, parent_id=folder_id):
+                    if self._cancelled():
+                        return
                     full = str(Path(root_path) / Path(f.rel_path)) if root_path else f.rel_path
                     is_on = root_online and Path(full).exists()
                     if filters is not None and filters.online_only and not is_on:
@@ -284,6 +293,8 @@ class _QueryTask(QRunnable):
             ):
                 root_cache: dict[int, Any] = {}
                 for cf in self._store.list_collection_folders(int(filters.collection_id)):
+                    if self._cancelled():
+                        return
                     if cf.root_id not in root_cache:
                         root_cache[cf.root_id] = self._store.get_root(cf.root_id)
                     root_obj = root_cache[cf.root_id]
@@ -323,6 +334,8 @@ class _QueryTask(QRunnable):
                     )
                 if sort_col == "filename" and not sort_asc:
                     folders.reverse()
+            if self._cancelled():
+                return
             total = self._store.query_count(
                 query=query,
                 root_id=root_id,
@@ -331,6 +344,8 @@ class _QueryTask(QRunnable):
                 include_subfolders=include_sub,
                 filters=filters,
             )
+            if self._cancelled():
+                return
             first_page = self._store.query_page(
                 offset=0,
                 limit=PAGE_SIZE,
@@ -345,7 +360,7 @@ class _QueryTask(QRunnable):
                 total_count=total,
             )
             reveal_payload: tuple[int, int, dict[int, list[FileRecord]]] | None = None
-            if self._reveal_file_id is not None:
+            if self._reveal_file_id is not None and not self._cancelled():
                 target_id = int(self._reveal_file_id)
                 file_pos: int | None = None
                 for idx, rec in enumerate(first_page):
@@ -353,7 +368,7 @@ class _QueryTask(QRunnable):
                         file_pos = idx
                         break
                 extra_pages: dict[int, list[FileRecord]] = {}
-                if file_pos is None:
+                if file_pos is None and not self._cancelled():
                     file_pos = self._store.query_file_position(
                         target_id,
                         query=query,
@@ -365,7 +380,7 @@ class _QueryTask(QRunnable):
                         sort_asc=sort_asc,
                         filters=filters,
                     )
-                    if file_pos is not None:
+                    if file_pos is not None and not self._cancelled():
                         page_idx = file_pos // PAGE_SIZE
                         if page_idx > 0:
                             target_page = self._store.query_page(
@@ -385,10 +400,14 @@ class _QueryTask(QRunnable):
                 if file_pos is not None:
                     reveal_payload = (target_id, file_pos, extra_pages)
         except Exception as exc:
+            if self._cancelled():
+                return
             try:
                 self._signals.failed.emit(self._generation, str(exc))
             except RuntimeError:
                 pass
+            return
+        if self._cancelled():
             return
         try:
             self._signals.finished.emit(
@@ -406,38 +425,6 @@ class _DupSignals(QObject):
 
 class _OnlineSignals(QObject):
     finished = Signal(bool)  # changed
-
-
-class _OnlineTask(QRunnable):
-    def __init__(
-        self,
-        store: LibraryStore,
-        signals: _OnlineSignals,
-        *,
-        active_folder: tuple[int, str] | None = None,
-    ) -> None:
-        super().__init__()
-        self._store = store
-        self._signals = signals
-        self._active_folder = active_folder
-
-    @Slot()
-    def run(self) -> None:
-        try:
-            before = {r.id: r.is_online for r in self._store.list_roots()}
-            after_roots = self._store.refresh_roots_online()
-            after = {r.id: r.is_online for r in after_roots}
-            changed = before != after
-            if self._active_folder is not None:
-                rid, rel = self._active_folder
-                if self._store.refresh_folder_online(rid, rel):
-                    changed = True
-        except Exception:
-            changed = False
-        try:
-            self._signals.finished.emit(changed)
-        except RuntimeError:
-            pass
 
 
 class _PeakSignals(QObject):
@@ -458,6 +445,7 @@ class _PeakTask(QRunnable):
         start_seconds: float = 0.0,
         end_seconds: float | None = None,
         require_spectral: bool = False,
+        cancel_event: threading.Event | None = None,
     ) -> None:
         super().__init__()
         self._store = store
@@ -469,15 +457,23 @@ class _PeakTask(QRunnable):
         self._start_seconds = start_seconds
         self._end_seconds = end_seconds
         self._require_spectral = require_spectral
+        self._cancel_event = cancel_event
+
+    def _cancelled(self) -> bool:
+        return self._cancel_event is not None and self._cancel_event.is_set()
 
     @Slot()
     def run(self) -> None:
+        if self._cancelled():
+            return
         is_overview = self._start_seconds <= 1e-4 and self._end_seconds is None
         try:
             if is_overview:
                 cached = self._store.get_cached_peaks(
                     self._file_id, self._mtime_ns, OVERVIEW_POINTS
                 )
+                if self._cancelled():
+                    return
                 if cached is not None and (
                     not self._require_spectral or cached.spectral is not None
                 ):
@@ -487,6 +483,8 @@ class _PeakTask(QRunnable):
                         pass
                     return
 
+            if self._cancelled():
+                return
             data = compute_file_peaks(
                 self._path,
                 points=OVERVIEW_POINTS,
@@ -494,6 +492,8 @@ class _PeakTask(QRunnable):
                 start_seconds=self._start_seconds,
                 end_seconds=self._end_seconds,
             )
+            if self._cancelled():
+                return
             if is_overview:
                 self._store.save_cached_peaks(
                     self._file_id,
@@ -502,10 +502,14 @@ class _PeakTask(QRunnable):
                     requested_points=OVERVIEW_POINTS,
                 )
         except Exception as exc:
+            if self._cancelled():
+                return
             try:
                 self._signals.failed.emit(self._generation, self._file_id, str(exc))
             except RuntimeError:
                 pass
+            return
+        if self._cancelled():
             return
         try:
             self._signals.loaded.emit(self._generation, self._file_id, data)
@@ -611,7 +615,7 @@ class _AiSearchWorker:
         with self._cond:
             self._warmup = None
 
-    def shutdown(self, engine_to_close: Any | None = None, timeout: float = 2.0) -> None:
+    def begin_shutdown(self, engine_to_close: Any | None = None) -> threading.Thread | None:
         thread: threading.Thread | None
         with self._cond:
             thread = self._thread
@@ -627,8 +631,13 @@ class _AiSearchWorker:
                     engine_to_close.close()
                 except Exception:
                     pass
-            return
-        thread.join(timeout=timeout)
+            return None
+        return thread
+
+    def shutdown(self, engine_to_close: Any | None = None, timeout: float = 2.0) -> None:
+        thread = self.begin_shutdown(engine_to_close=engine_to_close)
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=timeout)
 
     def _run(self) -> None:
         while True:
@@ -734,20 +743,6 @@ class _SilentUpdateSignals(QObject):
     finished = Signal(object)  # UpdateCheckResult
 
 
-class _SilentUpdateTask(QRunnable):
-    def __init__(self, signals: _SilentUpdateSignals) -> None:
-        super().__init__()
-        self._signals = signals
-
-    @Slot()
-    def run(self) -> None:
-        res = check_for_updates(timeout=5.0)
-        try:
-            self._signals.finished.emit(res)
-        except RuntimeError:
-            pass
-
-
 class BrowserWindow(QMainWindow):
     """Main standalone audio browser modeled on REAPER Media Explorer."""
 
@@ -804,6 +799,13 @@ class BrowserWindow(QMainWindow):
             device_name=self._output_device_name,
             parent=self,
         )
+        self._closing = False
+        self._closing_event = threading.Event()
+        self._has_lingering_workers = False
+        self._ai_prune_thread: threading.Thread | None = None
+        self._online_thread: threading.Thread | None = None
+        self._update_thread: threading.Thread | None = None
+
         self._spot_client = spot_client or ReaperSpotClient()
         self._ai_index = ai_index
         self._ai_engine = ai_engine
@@ -910,6 +912,11 @@ class BrowserWindow(QMainWindow):
         self._ai_warmup_timer.setInterval(1500)
         self._ai_warmup_timer.timeout.connect(self._schedule_ai_warmup)
 
+        self._silent_update_timer = QTimer(self)
+        self._silent_update_timer.setSingleShot(True)
+        self._silent_update_timer.setInterval(3500)
+        self._silent_update_timer.timeout.connect(self._schedule_silent_update_check)
+
         self._silent_video_state: str = "empty"
         self._silent_video_pos: float = 0.0
         self._silent_video_anchor_mono: float = 0.0
@@ -940,10 +947,14 @@ class BrowserWindow(QMainWindow):
         self._settings_ready = True
         mark_patch_boot_healthy()
         if is_frozen():
-            QTimer.singleShot(3500, self._schedule_silent_update_check)
+            self._silent_update_timer.start()
         self._dispatch_query()
         if self._ai_warmup_on_startup:
             self._ai_warmup_timer.start()
+
+    @property
+    def has_lingering_workers(self) -> bool:
+        return self._has_lingering_workers
 
     # -- UI construction ---------------------------------------------------
     def _build_ui(self) -> None:
@@ -2438,6 +2449,8 @@ class BrowserWindow(QMainWindow):
         )
 
     def _dispatch_query(self, *, reveal_file_id: int | None = None) -> None:
+        if self._closing:
+            return
         if self._dup_mode:
             self._load_duplicate_table()
             return
@@ -2471,6 +2484,7 @@ class BrowserWindow(QMainWindow):
                 params,
                 self._query_signals,
                 reveal_file_id=reveal_file_id,
+                cancel_event=self._closing_event,
             )
         )
 
@@ -2484,7 +2498,7 @@ class BrowserWindow(QMainWindow):
         params: tuple,
         reveal_payload: object = None,
     ) -> None:
-        if generation != self._query_gen or self._dup_mode:
+        if self._closing or generation != self._query_gen or self._dup_mode:
             return
         query, root_id, folder_id, rel_path, include_sub, sort_col, sort_asc, filters = params
         extra_pages = (
@@ -2780,6 +2794,8 @@ class BrowserWindow(QMainWindow):
             return True
 
         self.waveform.set_loading(rec.duration_sec, "正在读取波形…")
+        if self._closing:
+            return False
         self._peak_gen += 1
         self._pool.start(
             _PeakTask(
@@ -2790,6 +2806,7 @@ class BrowserWindow(QMainWindow):
                 rec.mtime_ns,
                 self._peak_signals,
                 require_spectral=self.spectral_peaks_btn.isChecked(),
+                cancel_event=self._closing_event,
             )
         )
         return True
@@ -3240,10 +3257,29 @@ class BrowserWindow(QMainWindow):
 
     @Slot()
     def _schedule_silent_update_check(self) -> None:
-        self._pool.start(_SilentUpdateTask(self._update_signals))
+        if self._closing:
+            return
+        if self._update_thread is not None and self._update_thread.is_alive():
+            return
+
+        def _run_check() -> None:
+            res = check_for_updates(timeout=5.0)
+            if self._closing_event.is_set():
+                return
+            try:
+                self._update_signals.finished.emit(res)
+            except RuntimeError:
+                pass
+
+        self._update_thread = threading.Thread(
+            target=_run_check, name="WhistleSilentUpdate", daemon=True
+        )
+        self._update_thread.start()
 
     @Slot(object)
     def _on_silent_update_checked(self, result: UpdateCheckResult) -> None:
+        if self._closing:
+            return
         self._latest_update_result = result
         if result.status in ("patch_available", "full_update_required") and result.manifest is not None:
             self.status_version.setText(f"↑ v{result.manifest.version}")
@@ -3401,6 +3437,8 @@ class BrowserWindow(QMainWindow):
             return
         overview = self.waveform._overview_peaks
         if overview is not None and overview.spectral is None:
+            if self._closing:
+                return
             self._peak_gen += 1
             self._pool.start(
                 _PeakTask(
@@ -3411,6 +3449,7 @@ class BrowserWindow(QMainWindow):
                     rec.mtime_ns,
                     self._peak_signals,
                     require_spectral=True,
+                    cancel_event=self._closing_event,
                 )
             )
             return
@@ -3425,6 +3464,8 @@ class BrowserWindow(QMainWindow):
 
     @Slot()
     def _load_zoom_peaks(self) -> None:
+        if self._closing:
+            return
         rec = self._current_file
         if rec is None or self._pending_zoom is None or not rec.is_available:
             return
@@ -3441,6 +3482,7 @@ class BrowserWindow(QMainWindow):
                 start_seconds=s0,
                 end_seconds=s1,
                 require_spectral=self.spectral_peaks_btn.isChecked(),
+                cancel_event=self._closing_event,
             )
         )
 
@@ -3709,7 +3751,7 @@ class BrowserWindow(QMainWindow):
 
     @Slot()
     def _schedule_ai_warmup(self) -> bool:
-        if not self._ai_warmup_on_startup or self._ai_warmup_started:
+        if self._closing or not self._ai_warmup_on_startup or self._ai_warmup_started:
             return False
         if self._ai_index_thread is not None and self._ai_index_thread.is_alive():
             return False
@@ -3773,7 +3815,7 @@ class BrowserWindow(QMainWindow):
             self._update_ai_banner_idle()
 
     def _schedule_ai_orphan_prune(self) -> None:
-        if self._ai_prune_running:
+        if self._closing or self._ai_prune_running:
             return
         idx = self._ensure_ai_index()
         if idx is None or not hasattr(idx, "prune_missing_file_ids"):
@@ -3784,8 +3826,12 @@ class BrowserWindow(QMainWindow):
         def _prune() -> None:
             worker_store: LibraryStore | None = None
             try:
+                if self._closing_event.is_set():
+                    return
                 worker_store = LibraryStore(db_path)
                 valid_ids = worker_store.all_file_ids()
+                if self._closing_event.is_set():
+                    return
                 idx.prune_missing_file_ids(valid_ids)
             except Exception:
                 pass
@@ -3795,12 +3841,16 @@ class BrowserWindow(QMainWindow):
                         worker_store.close()
                     except Exception:
                         pass
-                try:
-                    self._ai_index_signals.coverageChanged.emit()
-                except RuntimeError:
-                    pass
+                if not self._closing_event.is_set():
+                    try:
+                        self._ai_index_signals.coverageChanged.emit()
+                    except RuntimeError:
+                        pass
 
-        threading.Thread(target=_prune, daemon=True, name="ai-orphan-prune").start()
+        self._ai_prune_thread = threading.Thread(
+            target=_prune, daemon=True, name="ai-orphan-prune"
+        )
+        self._ai_prune_thread.start()
 
     def _current_ai_limit(self) -> int:
         if hasattr(self, "ai_limit_combo"):
@@ -4660,7 +4710,9 @@ class BrowserWindow(QMainWindow):
 
     @Slot()
     def _schedule_online_check(self) -> None:
-        if self._online_checking:
+        if self._closing or self._online_checking:
+            return
+        if self._online_thread is not None and self._online_thread.is_alive():
             return
         self._online_checking = True
         active_folder = (
@@ -4668,11 +4720,43 @@ class BrowserWindow(QMainWindow):
             if self._location.root_id is not None and self._location.folder_rel_path
             else None
         )
-        self._pool.start(_OnlineTask(self.store, self._online_signals, active_folder=active_folder))
+
+        def _run_online() -> None:
+            changed = False
+            try:
+                if self._closing_event.is_set():
+                    return
+                before = {r.id: r.is_online for r in self.store.list_roots()}
+                after_roots = self.store.refresh_roots_online(cancel_event=self._closing_event)
+                if self._closing_event.is_set():
+                    return
+                after = {r.id: r.is_online for r in after_roots}
+                changed = before != after
+                if active_folder is not None and not self._closing_event.is_set():
+                    rid, rel = active_folder
+                    if self.store.refresh_folder_online(
+                        rid, rel, cancel_event=self._closing_event
+                    ):
+                        changed = True
+            except Exception:
+                changed = False
+            if self._closing_event.is_set():
+                return
+            try:
+                self._online_signals.finished.emit(changed)
+            except RuntimeError:
+                pass
+
+        self._online_thread = threading.Thread(
+            target=_run_online, name="WhistleOnlineCheck", daemon=True
+        )
+        self._online_thread.start()
 
     @Slot(bool)
     def _on_online_check_finished(self, changed: bool) -> None:
         self._online_checking = False
+        if self._closing:
+            return
         if changed:
             self.folder_tree.reload(
                 keep_location=self._location, keep_target=self._active_sidebar
@@ -4837,6 +4921,8 @@ class BrowserWindow(QMainWindow):
             self.title_bar.set_maximized(self.isMaximized())
 
     def nativeEvent(self, event_type, message):  # noqa: N802
+        if getattr(self, "_closing", False):
+            return super().nativeEvent(event_type, message)
         if self._use_native_frameless and hasattr(self, "title_bar"):
             res = handle_win32_native_event(self, self.title_bar, event_type, message)
             if res is not None:
@@ -4858,43 +4944,114 @@ class BrowserWindow(QMainWindow):
 
     # -- Shutdown ----------------------------------------------------------
     def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
+        if self._closing:
+            event.accept()
+            return
+        self._closing = True
+        self._closing_event.set()
+
         app = QApplication.instance()
         if app is not None:
             app.removeEventFilter(self)
-        self._search_timer.stop()
-        self._history_record_timer.stop()
-        self._zoom_timer.stop()
-        self._reaper_timer.stop()
-        self._online_timer.stop()
-        self._save_settings_timer.stop()
-        self._ai_warmup_timer.stop()
+        for timer in (
+            self._search_timer,
+            self._history_record_timer,
+            self._zoom_timer,
+            self._reaper_timer,
+            self._online_timer,
+            self._save_settings_timer,
+            self._ai_warmup_timer,
+            self._silent_update_timer,
+            self._silent_video_timer,
+        ):
+            timer.stop()
+
         self._ai_warmup_cancel.set()
         self._ai_worker.cancel_warmup()
-        self._silent_video_timer.stop()
+
+        # Persist user edits & window geometry before hiding the window.
         self.inspector.flush_pending_note()
         self._flush_saved_settings()
+        self._settings_ready = False
+
+        # Hide window and abort audio output immediately so Windows never ghosts the UI.
+        inspector_threads = self.inspector.begin_shutdown()
+        self.hide()
+        self.audition.close()
+
+        # Phase 1: broadcast non-blocking cancellation to every background subsystem.
         if self._scanner is not None:
             self._scanner.cancel()
-        if self._scan_thread is not None and self._scan_thread.is_alive():
-            self._scan_thread.join(timeout=1.5)
         if self._dup_scanner is not None:
             self._dup_scanner.cancel()
-        if self._dup_thread is not None and self._dup_thread.is_alive():
-            self._dup_thread.join(timeout=1.5)
         if self._ai_indexer is not None:
             self._ai_indexer.cancel()
-        if self._ai_index_thread is not None and self._ai_index_thread.is_alive():
-            self._ai_index_thread.join(timeout=2.0)
         engine_to_close = self._ai_engine if self._ai_owns_engine else None
-        self._ai_worker.shutdown(engine_to_close=engine_to_close, timeout=2.0)
+        ai_worker_thread = self._ai_worker.begin_shutdown(engine_to_close=engine_to_close)
+        table_threads = self.table_model.begin_shutdown()
+        thumb_threads = self.thumbnail_manager.begin_shutdown()
+        self._pool.clear()
+        self.store.interrupt_all()
+        if (
+            self._ai_owns_index
+            and self._ai_index is not None
+            and hasattr(self._ai_index, "interrupt_all")
+        ):
+            self._ai_index.interrupt_all()
+
+        # Phase 2: converge all workers under one shared short deadline.
+        deadline = time.monotonic() + 0.5
+        fast_candidates = [
+            *table_threads,
+            *thumb_threads,
+            *inspector_threads,
+            self._scan_thread,
+            self._dup_thread,
+            self._ai_index_thread,
+            self._online_thread,
+            self._ai_prune_thread,
+            self._update_thread,
+        ]
+        seen_threads: set[int] = set()
+        fast_threads: list[threading.Thread] = []
+        for th in fast_candidates:
+            if th is not None and id(th) not in seen_threads:
+                seen_threads.add(id(th))
+                fast_threads.append(th)
+
+        for th in fast_threads:
+            if th.is_alive():
+                rem = max(0.0, deadline - time.monotonic())
+                th.join(timeout=rem)
+
+        rem_ms = max(0, int((deadline - time.monotonic()) * 1000))
+        self._pool.waitForDone(rem_ms)
+
+        if ai_worker_thread is not None and ai_worker_thread.is_alive():
+            rem = max(0.0, deadline - time.monotonic())
+            ai_worker_thread.join(timeout=rem)
+
+        all_threads = list(fast_threads)
+        if ai_worker_thread is not None and id(ai_worker_thread) not in seen_threads:
+            all_threads.append(ai_worker_thread)
+        lingering_tids: set[int] = {
+            int(th.ident)
+            for th in all_threads
+            if th.is_alive() and th.ident is not None
+        }
+        pool_busy = self._pool.activeThreadCount() > 0
+        self._has_lingering_workers = bool(lingering_tids or pool_busy)
+
+        # Phase 3: close SQLite connections safely without blocking on lingering threads.
         if self._ai_owns_index and self._ai_index is not None and hasattr(self._ai_index, "close"):
-            self._ai_index.close()
-        self.inspector.shutdown()
-        self.audition.close()
-        self.table_model.shutdown()
-        self.thumbnail_manager.shutdown()
-        self._pool.waitForDone(1500)
-        self.store.close()
+            try:
+                self._ai_index.close(skip_thread_ids=lingering_tids)
+            except TypeError:
+                if not lingering_tids:
+                    self._ai_index.close()
+        self.store.close(skip_thread_ids=lingering_tids, only_current_thread=pool_busy)
+
+        event.accept()
         super().closeEvent(event)
 
     # -- R5a: Metadata Editing, UCS & Safe Write-Back ----------------------

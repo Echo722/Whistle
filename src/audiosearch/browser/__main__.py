@@ -6,12 +6,15 @@ import argparse
 import faulthandler
 import importlib
 import json
+import os
 import sys
 import threading
 import traceback
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+
+from PySide6.QtCore import QThreadPool
 
 from audiosearch.browser.main_window import BrowserWindow, create_app
 from audiosearch.browser.reaper_setup import find_bundled_spot_script
@@ -139,24 +142,59 @@ def run_smoke_test(db_path: Path | None = None) -> tuple[int, dict[str, Any]]:
     return (0 if core_all_ok else 1), report
 
 
+def _has_lingering_exit_blockers(window: Any | None = None) -> bool:
+    """Return True if background threads or Qt pool workers would stall interpreter exit."""
+    if window is not None and bool(getattr(window, "has_lingering_workers", False)):
+        return True
+    try:
+        if QThreadPool.globalInstance().activeThreadCount() > 0:
+            return True
+    except Exception:
+        pass
+    main_th = threading.main_thread()
+    for th in threading.enumerate():
+        if th is main_th or not th.is_alive():
+            continue
+        name = str(th.name or "")
+        if not th.daemon:
+            return True
+        if name.startswith(("ThreadPoolExecutor-", "AudioSearchAiWorker")):
+            return True
+    return False
+
+
 def launch_browser(
     *,
     db_path: Path | None = None,
     add_root: Path | None = None,
     argv: list[str] | None = None,
+    fast_exit_if_lingering: bool = True,
 ) -> int:
     resolved_db = Path(db_path) if db_path is not None else default_db_path()
     log_path = resolved_db.parent / "logs" / "browser-crash.log"
     cleanup = _install_crash_logging(log_path)
+    window: BrowserWindow | None = None
+    force_exit = False
+    rc = 0
     try:
         app = create_app(argv)
         window = BrowserWindow(db_path=resolved_db)
         window.show()
         if add_root is not None:
             window.add_and_scan_root(add_root)
-        return app.exec()
+        rc = int(app.exec())
+        force_exit = bool(fast_exit_if_lingering and _has_lingering_exit_blockers(window))
+        return rc
     finally:
         cleanup()
+        if force_exit:
+            for stream in (sys.stdout, sys.stderr):
+                if stream is not None:
+                    try:
+                        stream.flush()
+                    except Exception:
+                        pass
+            os._exit(rc)
 
 
 def main(argv: list[str] | None = None) -> int:

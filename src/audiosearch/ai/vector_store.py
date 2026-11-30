@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import sqlite3
 import threading
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -166,8 +166,9 @@ class LibraryVectorIndex:
         self.audio_vec_path = self.directory / "audio.f16"
 
         self._lock = threading.RLock()
+        self._conns_lock = threading.Lock()
         self._local = threading.local()
-        self._conns: list[sqlite3.Connection] = []
+        self._conns: list[tuple[int, sqlite3.Connection]] = []
 
         self._text_cache_sig: tuple[int, int, int] | None = None
         self._text_meta_rev: tuple[int, int] | None = None
@@ -199,8 +200,9 @@ class LibraryVectorIndex:
             conn.execute("PRAGMA journal_mode = WAL")
             conn.execute("PRAGMA synchronous = NORMAL")
             self._local.conn = conn
-            with self._lock:
-                self._conns.append(conn)
+            tid = threading.get_ident()
+            with self._conns_lock:
+                self._conns.append((tid, conn))
         return conn
 
     def _init_storage(self) -> None:
@@ -224,11 +226,30 @@ class LibraryVectorIndex:
         if not self.audio_vec_path.exists():
             self.audio_vec_path.touch()
 
-    def close(self) -> None:
-        with self._lock:
-            conns, self._conns = self._conns, []
-        self._local = threading.local()
+    def interrupt_all(self) -> None:
+        """Interrupt any in-flight SQLite operations across tracked connections."""
+        with self._conns_lock:
+            conns = [conn for _, conn in self._conns]
         for conn in conns:
+            try:
+                conn.interrupt()
+            except sqlite3.Error:
+                pass
+
+    def close(self, *, skip_thread_ids: set[int] | None = None) -> None:
+        self.interrupt_all()
+        skip = skip_thread_ids or set()
+        to_close: list[sqlite3.Connection] = []
+        kept: list[tuple[int, sqlite3.Connection]] = []
+        with self._conns_lock:
+            for tid, conn in self._conns:
+                if tid in skip:
+                    kept.append((tid, conn))
+                else:
+                    to_close.append(conn)
+            self._conns = kept
+        self._local = threading.local()
+        for conn in to_close:
             try:
                 conn.close()
             except sqlite3.Error:
@@ -888,20 +909,39 @@ class LibraryVectorIndex:
         *,
         include_text: bool = True,
         include_audio: bool = True,
+        cancel_check: Callable[[], bool] | None = None,
     ) -> dict[str, Any]:
         """Preload index metadata caches and initialize the CUDA runtime workspace."""
+
+        def _cancelled() -> bool:
+            return bool(cancel_check and cancel_check())
+
         text_rows = 0
         audio_rows = 0
         cuda_ready = False
+        if _cancelled():
+            return {
+                "text_rows": 0,
+                "audio_rows": 0,
+                "cuda_ready": False,
+                "cancelled": True,
+            }
         with self._lock:
-            if include_text:
+            if include_text and not _cancelled():
                 fids, _ = self._ensure_text_meta()
                 text_rows = int(fids.shape[0])
-            if include_audio:
+            if include_audio and not _cancelled():
                 afids, _, _, _ = self._ensure_audio_meta()
                 audio_rows = int(afids.shape[0])
+        if _cancelled():
+            return {
+                "text_rows": text_rows,
+                "audio_rows": audio_rows,
+                "cuda_ready": False,
+                "cancelled": True,
+            }
         torch_mod = _try_cuda_torch()
-        if torch_mod is not None:
+        if torch_mod is not None and not _cancelled():
             try:
                 with torch_mod.inference_mode():
                     mat = torch_mod.zeros(
@@ -922,6 +962,7 @@ class LibraryVectorIndex:
             "text_rows": text_rows,
             "audio_rows": audio_rows,
             "cuda_ready": cuda_ready,
+            "cancelled": _cancelled(),
         }
 
 
