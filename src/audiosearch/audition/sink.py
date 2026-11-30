@@ -179,7 +179,11 @@ def _close_stream(stream: object | None) -> None:
     if stream is None:
         return
     try:
-        stream.stop()  # type: ignore[attr-defined]
+        abort = getattr(stream, "abort", None)
+        if callable(abort):
+            abort()
+        else:
+            stream.stop()  # type: ignore[attr-defined]
         stream.close()  # type: ignore[attr-defined]
     except Exception:  # a stream already torn down by the device
         pass

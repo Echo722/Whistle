@@ -186,12 +186,16 @@ class _PageLoader:
             self._latest_gen = max(self._latest_gen, gen)
             self._queue.clear()
 
-    def shutdown(self, timeout: float = 1.5) -> None:
+    def begin_shutdown(self) -> threading.Thread | None:
         with self._cond:
             thread = self._thread
             self._stop = True
             self._queue.clear()
             self._cond.notify_all()
+        return thread
+
+    def shutdown(self, timeout: float = 1.5) -> None:
+        thread = self.begin_shutdown()
         if thread is not None and thread.is_alive():
             thread.join(timeout=timeout)
 
@@ -263,7 +267,7 @@ class _IdIndexBuilder:
             if self._active_cancel is not None:
                 self._active_cancel.set()
 
-    def shutdown(self, timeout: float = 1.5) -> None:
+    def begin_shutdown(self) -> threading.Thread | None:
         with self._cond:
             thread = self._thread
             self._stop = True
@@ -271,6 +275,10 @@ class _IdIndexBuilder:
             if self._active_cancel is not None:
                 self._active_cancel.set()
             self._cond.notify_all()
+        return thread
+
+    def shutdown(self, timeout: float = 1.5) -> None:
+        thread = self.begin_shutdown()
         if thread is not None and thread.is_alive():
             thread.join(timeout=timeout)
 
@@ -681,6 +689,13 @@ class FileTableModel(QAbstractTableModel):
                 self.index(end_row, len(COLUMNS) - 1),
             )
         self.pageReady.emit(page_idx)
+
+    def begin_shutdown(self) -> list[threading.Thread]:
+        threads: list[threading.Thread] = []
+        for th in (self._id_builder.begin_shutdown(), self._loader.begin_shutdown()):
+            if th is not None:
+                threads.append(th)
+        return threads
 
     def shutdown(self) -> None:
         self._id_builder.shutdown()

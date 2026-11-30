@@ -223,7 +223,7 @@ class LibraryStore:
         self.db_path = Path(db_path)
         self._local = threading.local()
         self._lock = threading.Lock()
-        self._conns: list[sqlite3.Connection] = []
+        self._conns: list[tuple[int, sqlite3.Connection]] = []
         self._index_version = 0
         ensure_schema(self._conn())
 
@@ -242,15 +242,41 @@ class LibraryStore:
         if conn is None:
             conn = open_connection(self.db_path)
             self._local.conn = conn
+            tid = threading.get_ident()
             with self._lock:
-                self._conns.append(conn)
+                self._conns.append((tid, conn))
         return conn
 
-    def close(self) -> None:
+    def interrupt_all(self) -> None:
+        """Interrupt any in-flight SQLite operations across tracked connections."""
         with self._lock:
-            conns, self._conns = self._conns, []
-        self._local = threading.local()
+            conns = [conn for _, conn in self._conns]
         for conn in conns:
+            try:
+                conn.interrupt()
+            except sqlite3.Error:
+                pass
+
+    def close(
+        self,
+        *,
+        skip_thread_ids: set[int] | None = None,
+        only_current_thread: bool = False,
+    ) -> None:
+        self.interrupt_all()
+        cur_tid = threading.get_ident()
+        skip = skip_thread_ids or set()
+        to_close: list[sqlite3.Connection] = []
+        kept: list[tuple[int, sqlite3.Connection]] = []
+        with self._lock:
+            for tid, conn in self._conns:
+                if (only_current_thread and tid != cur_tid) or (tid in skip):
+                    kept.append((tid, conn))
+                else:
+                    to_close.append(conn)
+            self._conns = kept
+        self._local = threading.local()
+        for conn in to_close:
             try:
                 conn.close()
             except sqlite3.Error:
@@ -332,11 +358,15 @@ class LibraryStore:
         row = self._conn().execute("SELECT * FROM roots WHERE id = ?", (root_id,)).fetchone()
         return None if row is None else _row_to_root(row)
 
-    def refresh_roots_online(self) -> list[RootRecord]:
+    def refresh_roots_online(
+        self, *, cancel_event: threading.Event | None = None
+    ) -> list[RootRecord]:
         conn = self._conn()
         roots = self.list_roots()
         changed = False
         for root in roots:
+            if cancel_event is not None and cancel_event.is_set():
+                return roots
             online_now = Path(root.path).exists()
             if online_now != root.is_online:
                 changed = True
@@ -349,6 +379,8 @@ class LibraryStore:
                     "UPDATE files SET is_available = ? WHERE root_id = ?",
                     (1 if online_now else 0, root.id),
                 )
+        if cancel_event is not None and cancel_event.is_set():
+            return roots
         if changed:
             conn.commit()
         return self.list_roots() if changed else roots
@@ -396,24 +428,40 @@ class LibraryStore:
             return True
         return False
 
-    def refresh_folder_online(self, root_id: int, folder_rel_path: str) -> bool:
+    def refresh_folder_online(
+        self,
+        root_id: int,
+        folder_rel_path: str,
+        *,
+        cancel_event: threading.Event | None = None,
+    ) -> bool:
+        if cancel_event is not None and cancel_event.is_set():
+            return False
         rp = folder_rel_path.strip("/")
         root = self.get_root(root_id)
         if root is None:
             return False
         root_p = Path(root.path)
         root_online_now = root_p.exists()
+        if cancel_event is not None and cancel_event.is_set():
+            return False
         if not root_online_now or not rp:
             before = root.is_online
-            self.refresh_roots_online()
+            self.refresh_roots_online(cancel_event=cancel_event)
+            if cancel_event is not None and cancel_event.is_set():
+                return False
             after_root = self.get_root(root_id)
             if after_root is None or not after_root.is_online:
                 return bool(after_root is not None and before != after_root.is_online)
             conn = self._conn()
-            return self._sync_root_files_availability(conn, after_root, folder_prefix="")
+            return self._sync_root_files_availability(
+                conn, after_root, folder_prefix="", cancel_event=cancel_event
+            )
 
         conn = self._conn()
-        return self._sync_root_files_availability(conn, root, folder_prefix=rp)
+        return self._sync_root_files_availability(
+            conn, root, folder_prefix=rp, cancel_event=cancel_event
+        )
 
     def refresh_root_folders_online(self, root_id: int | None = None) -> bool:
         before_roots = {r.id: r.is_online for r in self.list_roots()}
@@ -444,7 +492,10 @@ class LibraryStore:
         root: RootRecord,
         *,
         folder_prefix: str = "",
+        cancel_event: threading.Event | None = None,
     ) -> bool:
+        if cancel_event is not None and cancel_event.is_set():
+            return False
         root_p = Path(root.path)
         if folder_prefix:
             prefix = f"{folder_prefix}/"
@@ -472,10 +523,14 @@ class LibraryStore:
 
         dir_entries: dict[int | None, set[str] | None] = {}
         if not folder_prefix:
+            if cancel_event is not None and cancel_event.is_set():
+                return False
             dir_entries[None] = self._listdir_names(root_p)
 
         missing_prefixes: list[str] = []
         for row in folder_rows:
+            if cancel_event is not None and cancel_event.is_set():
+                return False
             fid = int(row["id"])
             rp = str(row["rel_path"]).strip("/")
             if any(rp.startswith(mp + "/") for mp in missing_prefixes):
@@ -489,6 +544,8 @@ class LibraryStore:
         to_off: list[int] = []
         to_on: list[int] = []
         for fr in file_rows:
+            if cancel_event is not None and cancel_event.is_set():
+                return False
             fid = None if fr["folder_id"] is None else int(fr["folder_id"])
             entries = dir_entries.get(fid)
             exists_now = entries is not None and str(fr["filename"]).casefold() in entries
@@ -499,6 +556,8 @@ class LibraryStore:
                 to_off.append(int(fr["id"]))
 
         if not to_off and not to_on:
+            return False
+        if cancel_event is not None and cancel_event.is_set():
             return False
 
         with conn:

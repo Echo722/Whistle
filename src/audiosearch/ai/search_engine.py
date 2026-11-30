@@ -206,10 +206,23 @@ class AiSearchEngine:
 
         if not _cancelled() and hasattr(self.index, "warmup"):
             try:
-                index_stats = dict(
-                    self.index.warmup(include_text=include_text, include_audio=include_audio)
-                    or {}
-                )
+                try:
+                    index_stats = dict(
+                        self.index.warmup(
+                            include_text=include_text,
+                            include_audio=include_audio,
+                            cancel_check=cancel_check,
+                        )
+                        or {}
+                    )
+                except TypeError:
+                    index_stats = dict(
+                        self.index.warmup(
+                            include_text=include_text,
+                            include_audio=include_audio,
+                        )
+                        or {}
+                    )
             except Exception as exc:
                 errors["index"] = str(exc)
 
@@ -218,8 +231,9 @@ class AiSearchEngine:
                 with self._lock:
                     if not _cancelled():
                         enc = self._get_text_encoder()
-                        enc.encode_queries(["warmup"])
-                        text_ready = True
+                        if not _cancelled():
+                            enc.encode_queries(["warmup"])
+                            text_ready = True
             except Exception as exc:
                 errors["text"] = str(exc)
 
@@ -228,8 +242,9 @@ class AiSearchEngine:
                 with self._lock:
                     if not _cancelled():
                         enc = self._get_audio_encoder()
-                        enc.encode_texts(["warmup"])
-                        audio_ready = True
+                        if not _cancelled():
+                            enc.encode_texts(["warmup"])
+                            audio_ready = True
             except Exception as exc:
                 errors["audio"] = str(exc)
 
