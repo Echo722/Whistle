@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "audiosearch-tool"
-version = "0.2.1"
+version = "0.2.2"
 description = "Whistle — standalone desktop sound-effect browser with local AI semantic & audio-similarity search"
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
