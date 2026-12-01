@@ -19,6 +19,18 @@ class SpotBridgeStatus:
     project_name: str = ""
     track_name: str = ""
     cursor_sec: float = 0.0
+    copyimpmedia: int | None = None
+    miscopts: int | None = None
+
+
+def _parse_optional_int(raw: str | None) -> int | None:
+    text = (raw or "").strip()
+    if not text:
+        return None
+    try:
+        return int(text)
+    except ValueError:
+        return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -85,6 +97,8 @@ class ReaperSpotClient:
             project_name=fields.get("project", ""),
             track_name=fields.get("track_name", ""),
             cursor_sec=cursor,
+            copyimpmedia=_parse_optional_int(fields.get("copyimpmedia")),
+            miscopts=_parse_optional_int(fields.get("miscopts")),
         )
 
     def spot(

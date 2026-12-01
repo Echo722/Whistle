@@ -101,7 +101,8 @@ Whistle（口哨）独立桌面版 · 快速启动说明
 3. REAPER 联动与快捷方式迁移：
    - 点击底部状态栏「REAPER 未连接」→「一键安装 / 更新脚本」，即可启用双击 / Enter 无破坏插入（Spot）；
    - 在左侧栏空白处或状态栏 REAPER 弹窗里点击「从 REAPER 导入快捷方式…」，可将 REAPER Media Explorer 分组与快捷方式一键迁入；
-   - 平时也可直接从列表或波形选区拖拽音频文件到 REAPER、剪映、Premiere 等软件。
+   - 平时也可直接从列表或波形选区拖拽音频文件到 REAPER、剪映、Premiere 等软件；
+   - 【必看防丢轨提示】拖出波形选区或「应用调音」片段会写入 data\renders\（仅保留最新 50 个 WAV，超出自动删旧）。使用前请务必在 REAPER 按 Ctrl+P -> Media -> Import 勾选「Copy imported media to project media directory」，同时检查 Alt+Enter -> Media 中「On import of media to project」不要设为「Do not copy」（避免单工程覆盖全局），并在未保存新工程首次保存时勾选「Copy all media into project directory」（切勿选 Move），或优先使用双击 / Enter 无损 Spot（不经过 data\renders\）。
 4. 在线增量更新：
    - 点击右下角状态栏版本号（如 v0.1.0）可检查 GitHub 最新版本并下载 <1 MB 热更新补丁，升级全程不改动本地 data\ 与 models\。
 "@

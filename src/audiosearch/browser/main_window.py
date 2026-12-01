@@ -94,6 +94,11 @@ from audiosearch.browser.metadata_tools_dialogs import (
     CsvMetadataDialog,
 )
 from audiosearch.browser.reaper_dialog import ReaperSetupDialog
+from audiosearch.browser.reaper_setup import (
+    ReaperMediaCopyState,
+    default_reaper_resource_dir,
+    resolve_reaper_media_copy_state,
+)
 from audiosearch.browser.reaper_shortcuts import default_reaper_ini_path
 from audiosearch.browser.reaper_shortcuts_dialog import ReaperShortcutsImportDialog
 from audiosearch.browser.reaper_spot import ReaperSpotClient
@@ -781,6 +786,8 @@ class BrowserWindow(QMainWindow):
         self._output_device_name = str(self._settings.output_device_name or "").strip()
         self._index_video_files = bool(self._settings.index_video_files)
         self._ai_warmup_on_startup = bool(self._settings.ai_warmup_on_startup)
+        self._reaper_copy_tip_dismissed = bool(self._settings.reaper_copy_tip_dismissed)
+        self._reaper_resource_dir = str(self._settings.reaper_resource_dir or "").strip()
         if app_inst is not None:
             apply_theme(app_inst, self._ui_scale)
         self._settings_ready = False
@@ -1265,6 +1272,36 @@ class BrowserWindow(QMainWindow):
         dup_layout.addWidget(self.dup_exit_btn)
         self.dup_banner.setVisible(False)
 
+        # Non-blocking REAPER copy-imported-media reminder banner
+        self.reaper_copy_banner = QWidget(self)
+        self.reaper_copy_banner.setObjectName("reaperCopyBanner")
+        reaper_copy_layout = QHBoxLayout(self.reaper_copy_banner)
+        reaper_copy_layout.setContentsMargins(10, 6, 10, 6)
+        reaper_copy_layout.setSpacing(8)
+        self.reaper_copy_banner_label = QLabel("")
+        self.reaper_copy_banner_label.setSizePolicy(
+            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred
+        )
+        self.reaper_copy_banner_label.setMinimumWidth(0)
+        self.reaper_copy_banner_label.setWordWrap(True)
+        self.reaper_copy_banner_label.setStyleSheet("color: #F0B879; background: transparent;")
+        self.reaper_copy_open_setup_btn = QPushButton("检查 REAPER 设置")
+        self.reaper_copy_open_setup_btn.setProperty("variant", "secondary")
+        self.reaper_copy_open_setup_btn.clicked.connect(self._open_reaper_setup_dialog)
+        self.reaper_copy_dismiss_btn = QPushButton("不再提示")
+        self.reaper_copy_dismiss_btn.setProperty("variant", "chip")
+        self.reaper_copy_dismiss_btn.clicked.connect(self._dismiss_reaper_copy_reminder)
+        self.reaper_copy_close_btn = QPushButton("关闭")
+        self.reaper_copy_close_btn.setProperty("variant", "chip")
+        self.reaper_copy_close_btn.clicked.connect(
+            lambda: self.reaper_copy_banner.setVisible(False)
+        )
+        reaper_copy_layout.addWidget(self.reaper_copy_banner_label, 1)
+        reaper_copy_layout.addWidget(self.reaper_copy_open_setup_btn)
+        reaper_copy_layout.addWidget(self.reaper_copy_dismiss_btn)
+        reaper_copy_layout.addWidget(self.reaper_copy_close_btn)
+        self.reaper_copy_banner.setVisible(False)
+
         # Main vertical splitter: top (sidebar | table+context bars | inspector) + bottom (transport + waveform)
         self.v_splitter = QSplitter(Qt.Orientation.Vertical)
         self.v_splitter.setHandleWidth(1)
@@ -1286,6 +1323,7 @@ class BrowserWindow(QMainWindow):
         center_layout.addWidget(self.table_view, 1)
         center_layout.addWidget(self.ai_banner)
         center_layout.addWidget(self.dup_banner)
+        center_layout.addWidget(self.reaper_copy_banner)
 
         self.inspector = InspectorPanel()
 
@@ -1537,6 +1575,8 @@ class BrowserWindow(QMainWindow):
         self.apply_ui_scale(s.ui_scale, persist=False)
         self._index_video_files = bool(s.index_video_files)
         self._ai_warmup_on_startup = bool(s.ai_warmup_on_startup)
+        self._reaper_copy_tip_dismissed = bool(s.reaper_copy_tip_dismissed)
+        self._reaper_resource_dir = str(s.reaper_resource_dir or "").strip()
 
     @staticmethod
     def _merge_column_order(saved_order_raw: list[str]) -> list[str]:
@@ -1765,6 +1805,8 @@ class BrowserWindow(QMainWindow):
             output_device_name=self._output_device_name,
             index_video_files=self._index_video_files,
             ai_warmup_on_startup=self._ai_warmup_on_startup,
+            reaper_copy_tip_dismissed=self._reaper_copy_tip_dismissed,
+            reaper_resource_dir=self._reaper_resource_dir,
         )
 
     def _wire_signals(self) -> None:
@@ -2581,6 +2623,7 @@ class BrowserWindow(QMainWindow):
                 preserve_pitch=self.preserve_pitch_btn.isChecked(),
             )
             prune_render_dir(self._render_dir, max_files=50)
+            self._maybe_show_reaper_copy_reminder()
             return rendered
         except Exception as exc:
             self.status_audio.setText(f"拖出烘焙失败: {exc}")
@@ -3324,16 +3367,72 @@ class BrowserWindow(QMainWindow):
         if app is not None:
             app.quit()
 
+    def _resolved_reaper_dir(self) -> Path | None:
+        raw = self._reaper_resource_dir.strip()
+        return Path(raw) if raw else None
+
+    def _current_reaper_media_copy_state(self) -> ReaperMediaCopyState:
+        return resolve_reaper_media_copy_state(
+            self._resolved_reaper_dir(),
+            spot_status=self._spot_client.status(),
+        )
+
+    @Slot()
+    def _dismiss_reaper_copy_reminder(self) -> None:
+        self._reaper_copy_tip_dismissed = True
+        self.reaper_copy_banner.setVisible(False)
+        self._schedule_save_settings()
+
+    def _maybe_show_reaper_copy_reminder(self) -> None:
+        if self._reaper_copy_tip_dismissed:
+            return
+        state = self._current_reaper_media_copy_state()
+        if state.status == "enabled":
+            self.reaper_copy_banner.setVisible(False)
+            return
+        if state.status == "disabled":
+            if state.reason == "project_force_no_copy":
+                self.reaper_copy_banner_label.setText(
+                    "⚠ 当前 REAPER 工程设为「Do not copy media to project path」（已覆盖全局设置）："
+                    "本次拖出的渲染 WAV 存于 data/renders（满 50 个自动删旧），"
+                    "请按 Alt+Enter → Media 改为「Use global preference」或「Copy media to project path」，"
+                    "或改用 Enter 无损插入。"
+                )
+            else:
+                self.reaper_copy_banner_label.setText(
+                    "⚠ 检测到 REAPER 未开启「导入时复制媒体」："
+                    "本次拖出的渲染 WAV 存于 data/renders（满 50 个自动删旧），"
+                    "建议在 REAPER 按 Ctrl+P → Media → Import 勾选 "
+                    "Copy imported media to project media directory，或改用 Enter 无损插入。"
+                )
+        else:
+            self.reaper_copy_banner_label.setText(
+                "⚠ 本次拖出的渲染 WAV 存于 data/renders（满 50 个自动删旧）："
+                "请确保 REAPER 已开启 Ctrl+P → Media → Import → "
+                "Copy imported media to project media directory，避免旧工程媒体离线。"
+            )
+        self.reaper_copy_banner.setVisible(True)
+
     @Slot()
     def _open_reaper_setup_dialog(self) -> None:
         dlg = ReaperSetupDialog(
             self._spot_client,
+            reaper_dir=self._resolved_reaper_dir(),
             on_import_shortcuts=lambda reaper_dir: self._on_import_reaper_shortcuts(
                 reaper_dir=reaper_dir
             ),
             parent=self,
         )
         dlg.exec()
+        chosen_dir = dlg.selected_reaper_dir()
+        default_dir = default_reaper_resource_dir()
+        new_dir = str(chosen_dir) if chosen_dir != default_dir and chosen_dir.is_dir() else ""
+        if new_dir != self._reaper_resource_dir:
+            self._reaper_resource_dir = new_dir
+            self._schedule_save_settings()
+        copy_state = self._current_reaper_media_copy_state()
+        if copy_state.status == "enabled":
+            self.reaper_copy_banner.setVisible(False)
         self._refresh_reaper_status()
 
     def _refresh_reaper_status(self) -> None:
@@ -3421,6 +3520,7 @@ class BrowserWindow(QMainWindow):
             self.status_audio.setText(f"选区渲染失败: {exc}")
             return
         start_file_drag(self.waveform, rendered)
+        self._maybe_show_reaper_copy_reminder()
 
     @Slot(bool)
     def _on_spectral_peaks_toggled(self, enabled: bool) -> None:

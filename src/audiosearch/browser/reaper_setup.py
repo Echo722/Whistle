@@ -7,6 +7,7 @@ import re
 import sys
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 SCRIPT_FILENAME = "audiosearch_spot_bridge.lua"
 SCRIPT_SUBDIR = "AudioSearchTool"
@@ -45,6 +46,18 @@ class ReaperBridgeInstallState:
     script_up_to_date: bool
     startup_lua_path: Path
     startup_registered: bool
+
+
+@dataclass(frozen=True, slots=True)
+class ReaperMediaCopyState:
+    ini_path: Path
+    ini_exists: bool
+    status: str  # "enabled" | "disabled" | "unknown"
+    copyimpmedia_raw: int | None = None
+    miscopts_raw: int | None = None
+    project_override: str = "global"  # "global" | "force_copy" | "force_no_copy" | "unknown"
+    source: str = "ini"  # "live_bridge" | "ini" | "none"
+    reason: str = ""
 
 
 def find_bundled_spot_script() -> Path | None:
@@ -244,16 +257,164 @@ def uninstall_reaper_bridge(
     return inspect_reaper_install(resolved_dir, source_script=source_script)
 
 
+def evaluate_reaper_media_copy(
+    copyimpmedia: int | None,
+    miscopts: int | None,
+) -> tuple[str, str, str]:
+    """Evaluate effective media-copy status from ``copyimpmedia`` and ``miscopts`` bitfields."""
+    if miscopts is not None:
+        proj_mode = (miscopts >> 1) & 3
+        if proj_mode == 1:
+            return ("enabled", "force_copy", "project_force_copy")
+        if proj_mode == 2:
+            return ("disabled", "force_no_copy", "project_force_no_copy")
+
+    override = "unknown" if miscopts is None else "global"
+    if copyimpmedia is None:
+        return ("unknown", override, "unknown")
+    if bool(copyimpmedia & 1):
+        return ("enabled", override, "global_enabled")
+    return ("disabled", override, "global_disabled")
+
+
+def inspect_reaper_copy_imported_media(
+    reaper_dir: Path | None = None,
+) -> ReaperMediaCopyState:
+    """Read-only check of ``copyimpmedia`` and ``miscopts`` in ``reaper.ini``."""
+    resolved_dir = Path(reaper_dir) if reaper_dir is not None else default_reaper_resource_dir()
+    ini_path = resolved_dir / "reaper.ini"
+    if not ini_path.is_file():
+        return ReaperMediaCopyState(
+            ini_path=ini_path,
+            ini_exists=False,
+            status="unknown",
+            copyimpmedia_raw=None,
+            miscopts_raw=None,
+            project_override="unknown",
+            source="none",
+            reason="missing_ini",
+        )
+    try:
+        text = ini_path.read_text(encoding="utf-8-sig", errors="replace")
+    except OSError:
+        return ReaperMediaCopyState(
+            ini_path=ini_path,
+            ini_exists=False,
+            status="unknown",
+            copyimpmedia_raw=None,
+            miscopts_raw=None,
+            project_override="unknown",
+            source="none",
+            reason="missing_ini",
+        )
+
+    in_reaper = False
+    saw_reaper_section = False
+    copy_seen = False
+    copy_raw: int | None = None
+    copy_invalid = False
+    misc_seen = False
+    misc_raw: int | None = None
+    misc_invalid = False
+
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            in_reaper = line.casefold() == "[reaper]"
+            if in_reaper:
+                saw_reaper_section = True
+            continue
+        if not in_reaper or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        kl = key.strip().casefold()
+        if kl == "copyimpmedia":
+            copy_seen = True
+            try:
+                copy_raw = int(value.strip())
+                copy_invalid = False
+            except ValueError:
+                copy_raw = None
+                copy_invalid = True
+        elif kl == "miscopts":
+            misc_seen = True
+            try:
+                misc_raw = int(value.strip())
+                misc_invalid = False
+            except ValueError:
+                misc_raw = None
+                misc_invalid = True
+
+    if not saw_reaper_section:
+        return ReaperMediaCopyState(
+            ini_path=ini_path,
+            ini_exists=True,
+            status="unknown",
+            copyimpmedia_raw=None,
+            miscopts_raw=None,
+            project_override="unknown",
+            source="ini",
+            reason="invalid_ini",
+        )
+
+    eff_copy = None if copy_invalid else (copy_raw if copy_seen else 0)
+    eff_misc = None if misc_invalid else (misc_raw if misc_seen else 0)
+    status, project_override, reason = evaluate_reaper_media_copy(eff_copy, eff_misc)
+    return ReaperMediaCopyState(
+        ini_path=ini_path,
+        ini_exists=True,
+        status=status,
+        copyimpmedia_raw=eff_copy,
+        miscopts_raw=eff_misc,
+        project_override=project_override,
+        source="ini",
+        reason=reason,
+    )
+
+
+def resolve_reaper_media_copy_state(
+    reaper_dir: Path | None = None,
+    *,
+    spot_status: Any | None = None,
+) -> ReaperMediaCopyState:
+    """Resolve effective media-copy state, preferring live Spot bridge values when connected."""
+    ini_state = inspect_reaper_copy_imported_media(reaper_dir)
+    if spot_status is not None and getattr(spot_status, "connected", False):
+        live_copy = getattr(spot_status, "copyimpmedia", None)
+        live_misc = getattr(spot_status, "miscopts", None)
+        if live_copy is not None or live_misc is not None:
+            eff_copy = live_copy if live_copy is not None else ini_state.copyimpmedia_raw
+            eff_misc = live_misc if live_misc is not None else ini_state.miscopts_raw
+            status, project_override, reason = evaluate_reaper_media_copy(eff_copy, eff_misc)
+            return ReaperMediaCopyState(
+                ini_path=ini_state.ini_path,
+                ini_exists=ini_state.ini_exists,
+                status=status,
+                copyimpmedia_raw=eff_copy,
+                miscopts_raw=eff_misc,
+                project_override=project_override,
+                source="live_bridge",
+                reason=reason,
+            )
+    return ini_state
+
+
 __all__ = [
     "ReaperBridgeInstallState",
+    "ReaperMediaCopyState",
     "SCRIPT_FILENAME",
     "SCRIPT_SUBDIR",
     "STARTUP_MARKER_BEGIN",
     "STARTUP_MARKER_END",
     "STARTUP_SNIPPET",
     "default_reaper_resource_dir",
+    "evaluate_reaper_media_copy",
     "find_bundled_spot_script",
+    "inspect_reaper_copy_imported_media",
     "inspect_reaper_install",
     "install_reaper_bridge",
+    "resolve_reaper_media_copy_state",
     "uninstall_reaper_bridge",
 ]

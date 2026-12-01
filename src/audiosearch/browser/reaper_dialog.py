@@ -24,10 +24,12 @@ from PySide6.QtWidgets import (
 from audiosearch.browser.reaper_setup import (
     SCRIPT_FILENAME,
     ReaperBridgeInstallState,
+    ReaperMediaCopyState,
     default_reaper_resource_dir,
     find_bundled_spot_script,
     inspect_reaper_install,
     install_reaper_bridge,
+    resolve_reaper_media_copy_state,
     uninstall_reaper_bridge,
 )
 from audiosearch.browser.reaper_spot import ReaperSpotClient
@@ -47,12 +49,13 @@ class ReaperSetupDialog(QDialog):
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("REAPER 桥接配置与一键安装")
-        self.resize(620, 440)
+        self.resize(640, 540)
         self._spot_client = spot_client
         self._source_script = source_script
         self._on_import_shortcuts = on_import_shortcuts
         self._startup_pref_initialized = False
         self._last_state: ReaperBridgeInstallState | None = None
+        self._last_media_copy_state: ReaperMediaCopyState | None = None
 
         root = QVBoxLayout(self)
         root.setContentsMargins(16, 16, 16, 16)
@@ -152,6 +155,20 @@ class ReaperSetupDialog(QDialog):
         self.feedback_label.setStyleSheet("background: transparent; color: #A5A096; font-size: 12px;")
         root.addWidget(self.feedback_label)
 
+        # REAPER copy-imported-media health check card
+        self.media_copy_card = QFrame()
+        self.media_copy_card.setObjectName("reaperCopyCard")
+        media_copy_layout = QVBoxLayout(self.media_copy_card)
+        media_copy_layout.setContentsMargins(10, 8, 10, 8)
+        media_copy_layout.setSpacing(4)
+        self.media_copy_status_label = QLabel("")
+        self.media_copy_status_label.setWordWrap(True)
+        self.media_copy_status_label.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+        )
+        media_copy_layout.addWidget(self.media_copy_status_label)
+        root.addWidget(self.media_copy_card)
+
         # Instructions box
         tip_box = QLabel(
             "使用说明：\n"
@@ -194,6 +211,10 @@ class ReaperSetupDialog(QDialog):
     def _current_reaper_dir(self) -> Path:
         raw = self.reaper_dir_edit.text().strip()
         return Path(raw) if raw else default_reaper_resource_dir()
+
+    def selected_reaper_dir(self) -> Path:
+        """Return the currently selected REAPER resource directory."""
+        return self._current_reaper_dir()
 
     @Slot()
     def refresh_state(self) -> None:
@@ -243,6 +264,85 @@ class ReaperSetupDialog(QDialog):
         self.open_dir_btn.setEnabled(
             info.script_dest.parent.is_dir() or (bundled is not None and bundled.parent.is_dir())
         )
+
+        copy_state = resolve_reaper_media_copy_state(reaper_dir, spot_status=st)
+        self._last_media_copy_state = copy_state
+        if copy_state.status == "enabled":
+            self.media_copy_card.setStyleSheet(
+                "QFrame#reaperCopyCard { border: 1px solid #2D4A38; "
+                "background-color: #16211B; border-radius: 7px; }"
+            )
+            self.media_copy_status_label.setStyleSheet(
+                "background: transparent; color: #7EC89B; font-size: 12px;"
+            )
+            if copy_state.source == "live_bridge":
+                self.media_copy_status_label.setText(
+                    "✓ 防丢轨体检通过：当前 REAPER 工程已启用「导入时复制媒体到工程目录」\n"
+                    "拖拽波形选区或调音片段进 REAPER 时会自动复制到工程目录，"
+                    "不会因 data/renders 满 50 个自动清理而变 Offline"
+                    "（未保存的新工程请在首次保存时勾选 Copy all media）。"
+                )
+            else:
+                self.media_copy_status_label.setText(
+                    "✓ 全局配置体检通过：REAPER 全局已开启「导入时复制媒体到工程目录」\n"
+                    "注意：单工程设置（Alt+Enter → Media → On import of media to project）"
+                    "若被单独设为「Do not copy media to project path」会覆盖全局设置。"
+                    "更新并连接上方桥接脚本后可实时检测当前打开工程。"
+                )
+        elif copy_state.status == "disabled":
+            self.media_copy_card.setStyleSheet(
+                "QFrame#reaperCopyCard { border: 1px solid #6E4B2A; "
+                "background-color: #251D15; border-radius: 7px; }"
+            )
+            self.media_copy_status_label.setStyleSheet(
+                "background: transparent; color: #F0B879; font-size: 12px;"
+            )
+            if copy_state.reason == "project_force_no_copy":
+                scope_label = (
+                    "当前 REAPER 工程"
+                    if copy_state.source == "live_bridge"
+                    else "REAPER 默认工程"
+                )
+                self.media_copy_status_label.setText(
+                    f"⚠ 检测到{scope_label}设为「Do not copy media to project path」"
+                    "（已覆盖全局设置，拖选区易丢轨）\n"
+                    "• 按 Alt+Enter（Project Settings）→ Media → 将「On import of media to project」"
+                    "改为「Use global preference」或「Copy media to project path」\n"
+                    "• 如需对之后新建的所有工程生效，请顺手点击该窗口右下角"
+                    "「Save as default project settings」\n"
+                    "• 保存兜底：未保存新工程首次保存时勾选"
+                    "「Copy all media into project directory」（切勿选 Move）\n"
+                    "提示：安装上方桥接后，直接双击 / Enter 无损插入（Spot）引用原文件，"
+                    "不经过 data/renders。"
+                )
+            else:
+                self.media_copy_status_label.setText(
+                    "⚠ 检测到 REAPER 未开启「导入时复制媒体到工程目录」（拖选区易丢轨）\n"
+                    "波形选区或「应用调音」拖出会在 data/renders 生成临时 WAV"
+                    "（仅保留最新 50 个，超出自动删旧），请按以下路径开启：\n"
+                    "• 全局：Ctrl+P → Media → Import → 勾选"
+                    "「Copy imported media to project media directory」\n"
+                    "• 单工程：Alt+Enter → Media →「On import of media to project」"
+                    "设为「Use global preference」或「Copy media to project path」\n"
+                    "• 保存兜底：Save project as 勾选"
+                    "「Copy all media into project directory」（切勿选 Move）\n"
+                    "提示：安装上方桥接后，直接双击 / Enter 无损插入（Spot）引用原文件，"
+                    "不经过 data/renders。"
+                )
+        else:
+            self.media_copy_card.setStyleSheet(
+                "QFrame#reaperCopyCard { border: 1px solid #34322E; "
+                "background-color: #1B1A18; border-radius: 7px; }"
+            )
+            self.media_copy_status_label.setStyleSheet(
+                "background: transparent; color: #A5A096; font-size: 12px;"
+            )
+            self.media_copy_status_label.setText(
+                "ℹ 未检测到 reaper.ini，无法自动确认 REAPER「导入时复制媒体」状态\n"
+                "若使用便携版 REAPER，请在上方选择含 reaper.ini 的根目录；并确认 REAPER 已开启 "
+                "Ctrl+P → Media → Import →「Copy imported media to project media directory」，"
+                "防止 data/renders 满 50 个清理后媒体离线。"
+            )
 
     @Slot()
     def _on_browse_dir(self) -> None:

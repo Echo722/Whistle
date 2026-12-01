@@ -32,6 +32,47 @@ def test_reaper_spot_status_fresh_stale_and_closed(tmp_path: Path):
     assert st.project_name == "测试工程.rpp"
     assert st.track_name == "SFX_01"
     assert abs(st.cursor_sec - 12.5) < 1e-6
+    assert st.copyimpmedia is None
+    assert st.miscopts is None
+
+    # Live media copy config vars in heartbeat are parsed tolerantly
+    atomic_write(
+        client.heartbeat_path,
+        encode_message(
+            {
+                "protocol": SPOT_PROTOCOL,
+                "epoch": time.time(),
+                "project": "Demo.rpp",
+                "track_name": "SFX_02",
+                "cursor": 3.0,
+                "copyimpmedia": "17",
+                "miscopts": "4",
+            }
+        ),
+    )
+    st_cfg = client.status()
+    assert st_cfg.connected is True
+    assert st_cfg.copyimpmedia == 17
+    assert st_cfg.miscopts == 4
+
+    atomic_write(
+        client.heartbeat_path,
+        encode_message(
+            {
+                "protocol": SPOT_PROTOCOL,
+                "epoch": time.time(),
+                "project": "Demo.rpp",
+                "track_name": "SFX_02",
+                "cursor": 3.0,
+                "copyimpmedia": "invalid",
+                "miscopts": "",
+            }
+        ),
+    )
+    st_bad = client.status()
+    assert st_bad.connected is True
+    assert st_bad.copyimpmedia is None
+    assert st_bad.miscopts is None
 
     # Closed protocol or stale timestamp => disconnected
     atomic_write(

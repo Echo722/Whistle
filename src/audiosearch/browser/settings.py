@@ -46,6 +46,8 @@ class BrowserSettings:
     output_device_name: str = ""
     index_video_files: bool = True
     ai_warmup_on_startup: bool = True
+    reaper_copy_tip_dismissed: bool = False
+    reaper_resource_dir: str = ""
 
 
 def settings_path_for_db(db_path: Path) -> Path:
@@ -140,6 +142,12 @@ def load_settings(path: Path) -> BrowserSettings:
             ai_warmup_on_startup=bool(
                 raw.get("ai_warmup_on_startup", defaults.ai_warmup_on_startup)
             ),
+            reaper_copy_tip_dismissed=bool(
+                raw.get("reaper_copy_tip_dismissed", defaults.reaper_copy_tip_dismissed)
+            ),
+            reaper_resource_dir=str(
+                raw.get("reaper_resource_dir", defaults.reaper_resource_dir) or ""
+            ).strip(),
         )
     except Exception:
         return BrowserSettings()
