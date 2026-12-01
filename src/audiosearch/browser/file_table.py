@@ -886,18 +886,18 @@ class FileTableModel(QAbstractTableModel):
                     self.dataChanged.emit(idx_mark, idx_mark, [Qt.ItemDataRole.ForegroundRole])
 
     def thumbnail_for(self, rec: FileRecord) -> bytes | None:
-        if rec.thumb_blob is not None:
-            return rec.thumb_blob
         if self._thumbnail_manager is not None:
-            return self._thumbnail_manager.get_cached(rec.id, rec.mtime_ns)
-        return None
+            cached = self._thumbnail_manager.get_cached(rec.id, rec.mtime_ns)
+            if cached is not None:
+                return cached
+        return rec.thumb_blob
 
     def spectral_thumbnail_for(self, rec: FileRecord) -> bytes | None:
-        if rec.spectral_thumb_blob is not None:
-            return rec.spectral_thumb_blob
         if self._thumbnail_manager is not None:
-            return self._thumbnail_manager.get_cached_spectral(rec.id, rec.mtime_ns)
-        return None
+            cached = self._thumbnail_manager.get_cached_spectral(rec.id, rec.mtime_ns)
+            if cached is not None:
+                return cached
+        return rec.spectral_thumb_blob
 
     def rowCount(self, parent: QModelIndex | None = None) -> int:  # noqa: N802
         if parent is not None and parent.isValid():

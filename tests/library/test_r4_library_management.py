@@ -41,7 +41,7 @@ def test_schema_v4_and_spectral_peaks_preserved(tmp_path: Path) -> None:
     try:
         conn = store._conn()
         version = int(conn.execute("PRAGMA user_version").fetchone()[0])
-        assert version == 4
+        assert version >= 4
         cols = {row[1] for row in conn.execute("PRAGMA table_info(waveform_thumbs)").fetchall()}
         assert "spectral_blob" in cols
         tables = {

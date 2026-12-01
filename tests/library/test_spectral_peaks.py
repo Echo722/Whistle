@@ -321,3 +321,151 @@ def test_store_v2_to_v3_migration_preserves_thumbs_and_upgrades(tmp_path):
         assert upgraded_rows[0].spectral_thumb_blob is not None
     finally:
         store.close()
+
+
+def test_high_sample_rate_thumbnail_matches_full_peaks_spectral(tmp_path):
+    sr = 96000
+    assert spectral_fft_size(sr) == 2048
+
+    # 2.5s stereo 96 kHz: 80 Hz low tone in first half, 6000 Hz high tone in second half.
+    n = int(2.5 * sr)
+    t = np.arange(n, dtype=np.float32) / sr
+    tone = np.where(
+        t < 1.25,
+        0.55 * np.sin(2.0 * np.pi * 80.0 * t),
+        0.55 * np.sin(2.0 * np.pi * 6000.0 * t),
+    )
+    stereo = np.stack([tone, tone], axis=1)
+    wav_path = tmp_path / "hi_sr_mixed.wav"
+    _write_pcm16_wav(wav_path, stereo, rate=sr)
+
+    peak_data = compute_file_peaks(wav_path, points=2048)
+    expected_spec = decode_thumbnail_spectral(peaks_to_thumbnail_spectral(peak_data))
+    _, thumb_spec_bytes = compute_thumbnail_with_spectral(wav_path)
+    thumb_spec = decode_thumbnail_spectral(thumb_spec_bytes)
+
+    assert thumb_spec.shape == (THUMBNAIL_POINTS, 2)
+    low_slice = slice(16, THUMBNAIL_POINTS // 2 - 16)
+    med_expected = float(np.median(expected_spec[low_slice, 0]))
+    med_thumb = float(np.median(thumb_spec[low_slice, 0]))
+    assert med_thumb < 60.0
+    assert abs(med_thumb - med_expected) <= 8.0
+
+    # Large-WAV stride path at 96 kHz must also fetch >= 2048 samples so low-end matches.
+    stride_frames = 64 * 2048
+    t_s = np.arange(stride_frames, dtype=np.float32) / sr
+    low_only = 0.55 * np.sin(2.0 * np.pi * 80.0 * t_s)
+    stride_wav = tmp_path / "hi_sr_stride.wav"
+    _write_pcm16_wav(stride_wav, np.stack([low_only, low_only], axis=1), rate=sr)
+
+    stride_peaks = compute_file_peaks(stride_wav, points=2048)
+    stride_expected = decode_thumbnail_spectral(
+        peaks_to_thumbnail_spectral(stride_peaks, points=64)
+    )
+    _, stride_spec_bytes = compute_thumbnail_with_spectral(
+        stride_wav, points=64, stride_threshold_bytes=1024
+    )
+    stride_spec = decode_thumbnail_spectral(stride_spec_bytes)
+    assert stride_spec.shape == (64, 2)
+    med_stride_exp = float(np.median(stride_expected[:, 0]))
+    med_stride_got = float(np.median(stride_spec[:, 0]))
+    assert med_stride_got < 60.0
+    assert abs(med_stride_got - med_stride_exp) <= 8.0
+
+
+def test_schema_v4_to_v5_invalidates_stale_spectral_and_backfills_from_cache(tmp_path):
+    sfx = tmp_path / "sfx"
+    sr = 96000
+    t = np.arange(sr // 2, dtype=np.float32) / sr
+    tone = 0.5 * np.sin(2.0 * np.pi * 80.0 * t)
+    p1 = sfx / "one.wav"
+    p2 = sfx / "two.wav"
+    _write_pcm16_wav(p1, tone, rate=sr)
+    _write_pcm16_wav(p2, tone, rate=sr)
+
+    db_path = tmp_path / "v4_upgrade.sqlite3"
+    store = LibraryStore(db_path)
+    try:
+        root = store.add_root(sfx)
+        conn = store._conn()
+        with conn:
+            for name, p in [("one.wav", p1), ("two.wav", p2)]:
+                st = p.stat()
+                conn.execute(
+                    """
+                    INSERT INTO files(
+                        root_id, folder_id, rel_path, filename, ext, size_bytes, mtime_ns,
+                        duration_sec, sample_rate, channels, bit_depth, is_available
+                    ) VALUES (?, NULL, ?, ?, 'wav', ?, ?, 0.5, 96000, 1, 16, 1)
+                    """,
+                    (root.id, name, name, st.st_size, st.st_mtime_ns),
+                )
+        rows = store.query_page(offset=0, limit=10)
+        f1, f2 = rows[0], rows[1]
+
+        peak_data = compute_file_peaks(f1.full_path, points=2048, mtime_ns=f1.mtime_ns)
+        expected_spec = peaks_to_thumbnail_spectral(peak_data)
+        store.save_cached_peaks(f1.id, f1.mtime_ns, peak_data, requested_points=2048)
+
+        thumb1 = peaks_to_thumbnail(peak_data)
+        thumb2 = encode_thumbnail_amplitudes(np.full(THUMBNAIL_POINTS, 0.3, dtype=np.float32))
+        stale_spec = b"\x50\xff" * THUMBNAIL_POINTS
+        with conn:
+            conn.execute(
+                """
+                INSERT INTO waveform_thumbs(file_id, mtime_ns, thumb_blob, spectral_blob)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(file_id) DO UPDATE SET
+                    mtime_ns = excluded.mtime_ns,
+                    thumb_blob = excluded.thumb_blob,
+                    spectral_blob = excluded.spectral_blob
+                """,
+                (f1.id, f1.mtime_ns, thumb1, stale_spec),
+            )
+            conn.execute(
+                """
+                INSERT INTO waveform_thumbs(file_id, mtime_ns, thumb_blob, spectral_blob)
+                VALUES (?, ?, ?, ?)
+                """,
+                (f2.id, f2.mtime_ns, thumb2, stale_spec),
+            )
+            conn.execute("PRAGMA user_version = 4")
+
+        ensure_schema(conn)
+        assert int(conn.execute("PRAGMA user_version").fetchone()[0]) == 5
+
+        after_rows = {r.id: r for r in store.query_page(offset=0, limit=10)}
+        assert after_rows[f1.id].thumb_blob == thumb1
+        assert after_rows[f2.id].thumb_blob == thumb2
+        assert after_rows[f1.id].spectral_thumb_blob is None
+        assert after_rows[f2.id].spectral_thumb_blob is None
+
+        # File 1 has waveform_cache v2 -> get_cached_thumbnail_entry backfills spectral_blob.
+        entry1 = store.get_cached_thumbnail_entry(f1.id, f1.mtime_ns)
+        assert entry1 == (thumb1, expected_spec)
+        # File 2 lacks waveform_cache -> keeps thumb_blob with spectral_blob=None until worker runs.
+        assert store.get_cached_thumbnail_entry(f2.id, f2.mtime_ns) == (thumb2, None)
+
+        # Delayed save_cached_thumbnail_entries must NOT overwrite existing non-NULL spectral_blob.
+        store.save_cached_thumbnail_entries([(f1.id, f1.mtime_ns, thumb1, stale_spec)])
+        assert store.get_cached_thumbnail_entry(f1.id, f1.mtime_ns) == (thumb1, expected_spec)
+
+        # Explicit save_cached_peaks DOES upgrade/overwrite spectral_blob for the same mtime_ns.
+        new_spec = np.full((1, 2048, 2), 21, dtype=np.uint8)
+        updated_peaks = PeakData(
+            duration_seconds=peak_data.duration_seconds,
+            sample_rate_hz=peak_data.sample_rate_hz,
+            channel_count=peak_data.channel_count,
+            points=peak_data.points,
+            peaks=peak_data.peaks,
+            start_seconds=peak_data.start_seconds,
+            end_seconds=peak_data.end_seconds,
+            spectral=new_spec,
+        )
+        store.save_cached_peaks(f1.id, f1.mtime_ns, updated_peaks, requested_points=2048)
+        assert store.get_cached_thumbnail_entry(f1.id, f1.mtime_ns) == (
+            peaks_to_thumbnail(updated_peaks),
+            peaks_to_thumbnail_spectral(updated_peaks),
+        )
+    finally:
+        store.close()

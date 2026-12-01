@@ -2129,8 +2129,25 @@ class LibraryStore:
             (file_id, mtime_ns),
         ).fetchone()
         if row is not None:
-            spec = None if row["spectral_blob"] is None else bytes(row["spectral_blob"])
-            return (bytes(row["thumb_blob"]), spec)
+            thumb_bytes = bytes(row["thumb_blob"])
+            if row["spectral_blob"] is not None:
+                return (thumb_bytes, bytes(row["spectral_blob"]))
+            cache_row = conn.execute(
+                "SELECT peaks_blob FROM waveform_cache WHERE file_id = ? AND mtime_ns = ?",
+                (file_id, mtime_ns),
+            ).fetchone()
+            if cache_row is not None:
+                try:
+                    data = deserialize_peaks(bytes(cache_row["peaks_blob"]))
+                    spec_thumb = peaks_to_thumbnail_spectral(data) or None
+                except Exception:
+                    spec_thumb = None
+                if spec_thumb is not None:
+                    self.save_cached_thumbnail_entries(
+                        [(file_id, mtime_ns, thumb_bytes, spec_thumb)]
+                    )
+                    return (thumb_bytes, spec_thumb)
+            return (thumb_bytes, None)
         cache_row = conn.execute(
             "SELECT peaks_blob FROM waveform_cache WHERE file_id = ? AND mtime_ns = ?",
             (file_id, mtime_ns),
@@ -2168,7 +2185,7 @@ class LibraryStore:
                     thumb_blob = excluded.thumb_blob,
                     spectral_blob = CASE
                         WHEN waveform_thumbs.mtime_ns = excluded.mtime_ns
-                        THEN COALESCE(excluded.spectral_blob, waveform_thumbs.spectral_blob)
+                        THEN COALESCE(waveform_thumbs.spectral_blob, excluded.spectral_blob)
                         ELSE excluded.spectral_blob
                     END
                 """,

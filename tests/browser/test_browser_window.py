@@ -1312,3 +1312,53 @@ def test_spectral_peaks_toggle_upgrade_and_persistence(tmp_path):
         s_off.spectral_peaks = False
         save_settings(sp, s_off)
         assert load_settings(sp).spectral_peaks is False
+
+
+def test_file_table_model_prefers_injected_thumbnail_over_stale_record_blob(tmp_path):
+    create_app([])
+    from dataclasses import replace
+
+    sfx = tmp_path / "sfx"
+    sr = 48000
+    t = np.arange(sr // 4, dtype=np.float32) / sr
+    tone = 0.5 * np.sin(2.0 * np.pi * 120.0 * t)
+    wav_path = sfx / "hit.wav"
+    wav_path.parent.mkdir(parents=True, exist_ok=True)
+    with wave.open(str(wav_path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(np.clip(np.rint(tone * 32767.0), -32768, 32767).astype("<i2").tobytes())
+
+    db_path = tmp_path / "thumb_priority.sqlite3"
+    store = LibraryStore(db_path)
+    root = store.add_root(sfx)
+    LibraryScanner(db_path).scan_root(root.id)
+    base_rec = store.query_page(offset=0, limit=10)[0]
+
+    stale_thumb = b"\x22" * 512
+    stale_spec = b"\x55\xff" * 512
+    fresh_thumb = b"\x44" * 512
+    fresh_spec = b"\x18\xee" * 512
+
+    rec = replace(base_rec, thumb_blob=stale_thumb, spectral_thumb_blob=stale_spec)
+    mgr = file_table_mod.ThumbnailManager(store)
+    model = file_table_mod.FileTableModel(store, thumbnail_manager=mgr)
+    try:
+        # Before inject -> falls back to record's blobs.
+        assert model.thumbnail_for(rec) == stale_thumb
+        assert model.spectral_thumbnail_for(rec) == stale_spec
+
+        # If ThumbnailManager only has amplitude thumb (spectral=None),
+        # keep record's spectral_thumb_blob fallback.
+        mgr.inject(rec.id, rec.mtime_ns, fresh_thumb, spectral_blob=None)
+        assert model.thumbnail_for(rec) == fresh_thumb
+        assert model.spectral_thumbnail_for(rec) == stale_spec
+
+        # Once fresh spectral_blob is injected, it overrides the stale record blob.
+        mgr.inject(rec.id, rec.mtime_ns, fresh_thumb, spectral_blob=fresh_spec)
+        assert model.thumbnail_for(rec) == fresh_thumb
+        assert model.spectral_thumbnail_for(rec) == fresh_spec
+    finally:
+        mgr.shutdown()
+        store.close()
