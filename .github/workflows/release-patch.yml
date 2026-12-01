@@ -55,7 +55,8 @@ jobs:
 
           NOTES="${INPUT_NOTES}"
           if [ -z "${NOTES}" ]; then
-            NOTES="$(git tag -l --format='%(contents)' "${RELEASE_TAG}" | sed '/^$/d' || true)"
+            git fetch origin --force "refs/tags/${RELEASE_TAG}:refs/tags/${RELEASE_TAG}" >/dev/null 2>&1 || true
+            NOTES="$(git for-each-ref --format='%(contents)' "refs/tags/${RELEASE_TAG}" | sed '1s/^\xEF\xBB\xBF//' | sed '/^$/d' || true)"
           fi
           if [ -z "${NOTES}" ]; then
             NOTES="$(git log -1 --pretty=%s)"
