@@ -286,4 +286,9 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
         conn.execute("PRAGMA user_version = 3")
     if user_version < 4:
         conn.execute("PRAGMA user_version = 4")
+    if user_version < 5:
+        conn.execute(
+            "UPDATE waveform_thumbs SET spectral_blob = NULL WHERE spectral_blob IS NOT NULL"
+        )
+        conn.execute("PRAGMA user_version = 5")
     conn.commit()

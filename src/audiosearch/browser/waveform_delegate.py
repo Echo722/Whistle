@@ -657,17 +657,22 @@ class ThumbnailManager(QObject):
                 should_notify = False
                 with self._cond:
                     self._in_flight.discard(key)
+                    closed = self._closed
                     if blob is None:
                         self._mark_failed_locked(key)
                     else:
-                        self._put_mem_cache_locked(key, (blob, spec_blob))
-                    closed = self._closed
-                    if blob is not None and not closed:
-                        if not from_db:
-                            write_buffer.append((file_id, mtime_ns, blob, spec_blob))
-                        if file_id not in self._ready_ids:
-                            self._ready_ids.add(file_id)
-                            should_notify = len(self._ready_ids) == 1
+                        existing = self._mem_cache.get(key)
+                        already_populated = existing is not None and (
+                            existing[1] is not None or spec_blob is None
+                        )
+                        if not already_populated:
+                            self._put_mem_cache_locked(key, (blob, spec_blob))
+                            if not closed:
+                                if not from_db:
+                                    write_buffer.append((file_id, mtime_ns, blob, spec_blob))
+                                if file_id not in self._ready_ids:
+                                    self._ready_ids.add(file_id)
+                                    should_notify = len(self._ready_ids) == 1
 
                 if should_notify:
                     try:

@@ -806,7 +806,8 @@ def _slice_mono_fft_window(block: np.ndarray, n_fft: int) -> np.ndarray:
         return mono[start : start + n_fft].astype(np.float32, copy=False)
     win = np.zeros(n_fft, dtype=np.float32)
     if n > 0:
-        win[:n] = mono
+        offset = (n_fft - n) // 2
+        win[offset : offset + n] = mono
     return win
 
 
@@ -819,7 +820,7 @@ def _compute_mono_thumb_and_spectral_from_chunks(
 ) -> tuple[bytes, bytes]:
     amps = np.zeros(buckets, dtype=np.float32)
     spectral = np.zeros((buckets, 2), dtype=np.uint8)
-    n_fft = min(512, spectral_fft_size(sample_rate))
+    n_fft = spectral_fft_size(sample_rate)
     half = n_fft // 2
     dense_mode = (total_frames / buckets) <= n_fft
 
@@ -992,13 +993,13 @@ def compute_thumbnail_with_spectral(
                 buckets = min(points, total_frames)
                 if wav.info.data_bytes > stride_threshold_bytes:
                     amps = np.zeros(buckets, dtype=np.float32)
-                    n_fft = min(512, spectral_fft_size(sample_rate))
+                    n_fft = spectral_fft_size(sample_rate)
                     windows = np.zeros((buckets, n_fft), dtype=np.float32)
                     for bucket in range(buckets):
                         f0 = (bucket * total_frames) // buckets
                         f1 = ((bucket + 1) * total_frames) // buckets
                         span = max(1, f1 - f0)
-                        take = min(1024, span)
+                        take = min(max(1024, n_fft), span)
                         start = f0 + max(0, (span - take) // 2)
                         block = wav.read_frames(start, take)
                         if block.shape[0] > 0:
@@ -1026,14 +1027,14 @@ def compute_thumbnail_with_spectral(
             duration = total_frames / sample_rate
             if (not is_video_path(file_path)) and duration > LARGE_COMPRESSED_SECONDS and handle.seekable():
                 amps = np.zeros(buckets, dtype=np.float32)
-                n_fft = min(512, spectral_fft_size(sample_rate))
+                n_fft = spectral_fft_size(sample_rate)
                 windows = np.zeros((buckets, n_fft), dtype=np.float32)
                 try:
                     for bucket in range(buckets):
                         f0 = (bucket * total_frames) // buckets
                         f1 = ((bucket + 1) * total_frames) // buckets
                         span = max(1, f1 - f0)
-                        take = min(1024, span)
+                        take = min(max(1024, n_fft), span)
                         start = f0 + max(0, (span - take) // 2)
                         handle.seek(start)
                         block = handle.read(frames=take, dtype="float32", always_2d=True)
