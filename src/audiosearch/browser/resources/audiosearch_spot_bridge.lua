@@ -95,14 +95,40 @@ local function project_label(proj)
   return "(未命名工程)"
 end
 
+local function read_int_config_var(name)
+  if r.get_config_var_string then
+    local ok, val = r.get_config_var_string(name)
+    if ok then
+      local n = tonumber(val)
+      if n then return math.floor(n) end
+    end
+  end
+  if r.SNM_GetIntConfigVar then
+    local sentinel = -2147483648
+    local n = r.SNM_GetIntConfigVar(name, sentinel)
+    if n and n ~= sentinel then return math.floor(n) end
+  end
+  return nil
+end
+
 local function write_heartbeat(alive)
   local proj = 0
+  local copy_val = nil
+  local misc_val = nil
+  if alive then
+    local ok1, v1 = pcall(read_int_config_var, "copyimpmedia")
+    if ok1 then copy_val = v1 end
+    local ok2, v2 = pcall(read_int_config_var, "miscopts")
+    if ok2 then misc_val = v2 end
+  end
   write_kv(HEARTBEAT_PATH, {
     "protocol", alive and PROTOCOL or "closed",
     "epoch", os.time(),
     "project", project_label(proj),
     "track_name", selected_track_label(proj),
     "cursor", r.GetCursorPositionEx(proj),
+    "copyimpmedia", copy_val or "",
+    "miscopts", misc_val or "",
   })
 end
 

@@ -258,6 +258,10 @@ QWidget#aiBanner, QWidget#dupBanner {
     background-color: #1F1E1B;
     border-top: 1px solid #34322E;
 }
+QWidget#reaperCopyBanner {
+    background-color: #261E16;
+    border-top: 1px solid #6E4B2A;
+}
 QLabel[role="muted"] {
     color: #A5A096;
     font-size: __SMALL_PX__px;

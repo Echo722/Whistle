@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
 )
 
 from audiosearch.browser import theme
+from audiosearch.browser.reaper_setup import resolve_reaper_media_copy_state
 
 _TAB_ORDER: tuple[tuple[str, str], ...] = (
     ("appearance", "外观与显示"),
@@ -418,15 +419,33 @@ class SettingsDialog(QDialog):
             )
 
     def _refresh_reaper_label(self) -> None:
+        st = None
         try:
             st = self._window._spot_client.status()
             if st.connected:
                 track = st.track_name or "(新建轨道)"
-                self.reaper_status_label.setText(f"当前状态：已连接 REAPER · 目标轨 {track}")
+                base_text = f"当前状态：已连接 REAPER · 目标轨 {track}"
             else:
-                self.reaper_status_label.setText("当前状态：REAPER 未连接（可直接拖拽音频进轨道）")
+                base_text = "当前状态：REAPER 未连接（可直接拖拽音频进轨道）"
         except Exception:
-            self.reaper_status_label.setText("当前状态：REAPER 未连接")
+            base_text = "当前状态：REAPER 未连接"
+        try:
+            reaper_dir = self._window._resolved_reaper_dir()
+            copy_state = resolve_reaper_media_copy_state(reaper_dir, spot_status=st)
+            if copy_state.status == "disabled":
+                if copy_state.reason == "project_force_no_copy":
+                    base_text += (
+                        "\n⚠ 检测到 REAPER 工程设为「Do not copy media to project path」"
+                        "（已覆盖全局设置），点击右侧配置查看修改指引"
+                    )
+                else:
+                    base_text += (
+                        "\n⚠ 检测到 REAPER 未开启「导入时复制媒体到工程目录」，"
+                        "点击右侧配置查看修改指引"
+                    )
+        except Exception:
+            pass
+        self.reaper_status_label.setText(base_text)
 
     @Slot(str)
     def _on_scale_clicked(self, scale_key: str) -> None:

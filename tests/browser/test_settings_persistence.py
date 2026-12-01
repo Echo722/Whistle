@@ -276,6 +276,8 @@ def test_ui_scale_and_output_device_persist_across_restart(tmp_path: Path):
     saved = load_settings(settings_path)
     assert saved.ui_scale == "large"
     assert saved.output_device_name == "Scarlett 4i4 USB"
+    assert saved.reaper_copy_tip_dismissed is False
+    assert saved.reaper_resource_dir == ""
 
     win2 = BrowserWindow(db_path, audition=_FakeAudition())
     win2.show()
@@ -285,5 +287,41 @@ def test_ui_scale_and_output_device_persist_across_restart(tmp_path: Path):
         assert win2._output_device_name == "Scarlett 4i4 USB"
         assert win2.table_view.verticalHeader().defaultSectionSize() == 33
         assert win2.folder_tree.indentation() == 21
+    finally:
+        win2.close()
+
+
+def test_reaper_guard_settings_persist_across_restart(tmp_path: Path):
+    create_app([])
+    db_path = tmp_path / "reaper_guard_persist.sqlite3"
+    store = LibraryStore(db_path)
+    store.close()
+
+    settings_path = db_path.parent / "browser-settings.json"
+    assert load_settings(settings_path).reaper_copy_tip_dismissed is False
+    assert load_settings(settings_path).reaper_resource_dir == ""
+
+    custom_reaper = tmp_path / "CustomREAPER"
+    custom_reaper.mkdir(parents=True)
+    win = BrowserWindow(db_path, audition=_FakeAudition())
+    win.show()
+    _pump_for(0.05)
+    try:
+        win._reaper_resource_dir = str(custom_reaper)
+        win._dismiss_reaper_copy_reminder()
+    finally:
+        win.close()
+
+    saved = load_settings(settings_path)
+    assert saved.reaper_copy_tip_dismissed is True
+    assert saved.reaper_resource_dir == str(custom_reaper)
+
+    win2 = BrowserWindow(db_path, audition=_FakeAudition())
+    win2.show()
+    _pump_for(0.05)
+    try:
+        assert win2._reaper_copy_tip_dismissed is True
+        assert win2._reaper_resource_dir == str(custom_reaper)
+        assert win2._resolved_reaper_dir() == custom_reaper
     finally:
         win2.close()
