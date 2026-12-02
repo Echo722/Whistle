@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import base64
 import os
-import struct
+import threading
 from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
@@ -63,6 +63,7 @@ class CoverImage:
     data: bytes
     media_type: str
     source: str  # folder-named | embedded | folder-nearby
+    source_path: Path | None = None
 
 
 def _score_name(stem: str, audio_stem: str) -> int:
@@ -76,22 +77,25 @@ def _score_name(stem: str, audio_stem: str) -> int:
     return 1
 
 
-def _image_files(directory: Path) -> list[Path]:
+def _scan_dir_entries(directory: Path) -> tuple[list[Path], list[Path]]:
+    """Single-pass directory scan returning ``(image_files, subdirectories)``."""
+    images: list[Path] = []
+    subdirs: list[Path] = []
     try:
-        return [
-            entry
-            for entry in directory.iterdir()
-            if entry.is_file() and entry.suffix.lower() in IMAGE_EXTENSIONS
-        ]
+        with os.scandir(directory) as it:
+            for entry in it:
+                try:
+                    _, ext = os.path.splitext(entry.name)
+                    if ext.lower() in IMAGE_EXTENSIONS and entry.is_file():
+                        images.append(Path(entry.path))
+                        continue
+                    if entry.is_dir(follow_symlinks=False):
+                        subdirs.append(Path(entry.path))
+                except OSError:
+                    continue
     except OSError:
-        return []
-
-
-def _subdirectories(directory: Path) -> list[Path]:
-    try:
-        return [entry for entry in directory.iterdir() if entry.is_dir()]
-    except OSError:
-        return []
+        return [], []
+    return images, subdirs
 
 
 def find_folder_image(audio_path: Path) -> tuple[Path | None, bool]:
@@ -106,9 +110,9 @@ def find_folder_image(audio_path: Path) -> tuple[Path | None, bool]:
     best_score = 0.0
     best_named = False
 
-    def scan(directory: Path, weight: float) -> None:
+    def score_images(images: list[Path], weight: float) -> None:
         nonlocal best_path, best_score, best_named
-        for image in _image_files(directory):
+        for image in images:
             raw = _score_name(image.stem.lower(), audio_stem)
             score = raw * weight
             if score > best_score:
@@ -116,21 +120,25 @@ def find_folder_image(audio_path: Path) -> tuple[Path | None, bool]:
                 best_path = image
                 best_named = raw >= 3
 
-    scan(audio_dir, 1.0)
-    for sub in _subdirectories(audio_dir):
-        scan(sub, 0.9 if sub.name.lower() in ASSET_FOLDER_NAMES else 0.7)
+    audio_images, audio_subdirs = _scan_dir_entries(audio_dir)
+    score_images(audio_images, 1.0)
+    for sub in audio_subdirs:
+        sub_images, _ = _scan_dir_entries(sub)
+        score_images(sub_images, 0.9 if sub.name.lower() in ASSET_FOLDER_NAMES else 0.7)
 
     current = audio_dir
     for dir_weight, asset_weight in ANCESTOR_WEIGHTS:
         parent = current.parent
         if parent == current:
             break
-        scan(parent, dir_weight)
+        parent_images, parent_subdirs = _scan_dir_entries(parent)
+        score_images(parent_images, dir_weight)
         # Only asset-named folders up here: a loose image in a sibling pack is
         # another pack's cover, not this one's.
-        for sub in _subdirectories(parent):
+        for sub in parent_subdirs:
             if sub.name.lower() in ASSET_FOLDER_NAMES:
-                scan(sub, asset_weight)
+                sub_images, _ = _scan_dir_entries(sub)
+                score_images(sub_images, asset_weight)
         current = parent
 
     return best_path, best_named
@@ -261,6 +269,34 @@ def _parse_flac_picture_block(block: bytes) -> tuple[bytes, str] | None:
         return block[offset : offset + data_len], mime
     except (IndexError, ValueError):
         return None
+
+
+def _read_flac_picture(handle: BinaryIO) -> tuple[bytes, str] | None:
+    """Stream-walk FLAC metadata blocks by seeking past non-picture blocks."""
+    handle.seek(0)
+    if handle.read(4) != b"fLaC":
+        return None
+    while True:
+        block_hdr = handle.read(4)
+        if len(block_hdr) < 4:
+            return None
+        header = block_hdr[0]
+        is_last = bool(header & 0x80)
+        block_type = header & 0x7F
+        length = int.from_bytes(block_hdr[1:4], "big")
+        if block_type == 6:
+            if length <= 0 or length > _MAX_ID3_CHUNK_BYTES:
+                return None
+            block = handle.read(length)
+            if len(block) < length:
+                return None
+            pic = _parse_flac_picture_block(block)
+            if pic is not None:
+                return pic
+        elif length > 0:
+            handle.seek(length, os.SEEK_CUR)
+        if is_last:
+            return None
 
 
 def _picture_from_flac(data: bytes) -> tuple[bytes, str] | None:
@@ -406,8 +442,7 @@ def embedded_picture(audio_path: Path) -> tuple[bytes, str] | None:
             if len(head) < 4:
                 return None
             if head[:4] == b"fLaC":
-                handle.seek(0)
-                return _picture_from_flac(handle.read())
+                return _read_flac_picture(handle)
             if head[:3] == b"ID3":
                 tag = _read_id3_header_and_body(handle)
                 if tag:
@@ -445,16 +480,28 @@ class CoverResolver:
     def __init__(self, *, cache_limit: int = 512) -> None:
         self._cache: OrderedDict[Path, tuple[Path | None, bool]] = OrderedDict()
         self._limit = cache_limit
+        self._lock = threading.Lock()
+
+    def peek_folder_image(self, audio_path: Path) -> tuple[Path | None, bool] | None:
+        directory = audio_path.parent
+        with self._lock:
+            hit = self._cache.get(directory)
+            if hit is not None:
+                self._cache.move_to_end(directory)
+            return hit
 
     def _folder_image(self, directory: Path, audio_path: Path) -> tuple[Path | None, bool]:
-        hit = self._cache.get(directory)
-        if hit is not None:
-            self._cache.move_to_end(directory)
-            return hit
+        with self._lock:
+            hit = self._cache.get(directory)
+            if hit is not None:
+                self._cache.move_to_end(directory)
+                return hit
         result = find_folder_image(audio_path)
-        self._cache[directory] = result
-        while len(self._cache) > self._limit:
-            self._cache.popitem(last=False)
+        with self._lock:
+            self._cache[directory] = result
+            self._cache.move_to_end(directory)
+            while len(self._cache) > self._limit:
+                self._cache.popitem(last=False)
         return result
 
     def resolve(self, audio_path: Path) -> CoverImage | None:
@@ -464,7 +511,12 @@ class CoverResolver:
         embedded = embedded_picture(audio_path)
         if embedded is not None:
             data, media_type = embedded
-            return CoverImage(data=data, media_type=media_type, source="embedded")
+            return CoverImage(
+                data=data,
+                media_type=media_type,
+                source="embedded",
+                source_path=audio_path,
+            )
         if folder_path is not None:
             return self._image_file(folder_path, "folder-nearby")
         return None
@@ -479,6 +531,7 @@ class CoverResolver:
             data=data,
             media_type=_MIME_BY_SUFFIX.get(path.suffix.lower(), "application/octet-stream"),
             source=source,
+            source_path=path,
         )
 
 

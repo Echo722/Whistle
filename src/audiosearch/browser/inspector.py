@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import html
 import threading
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import QObject, QPointF, QRectF, QRunnable, Qt, QThreadPool, QTimer, Signal, Slot
+from PySide6.QtCore import QObject, QPointF, QRectF, Qt, QTimer, Signal, Slot
 from PySide6.QtGui import QColor, QGuiApplication, QImage, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QFrame,
@@ -23,7 +24,7 @@ from PySide6.QtWidgets import (
 )
 
 from audiosearch.audioio.video import VideoProbeInfo, is_video_path
-from audiosearch.audition.covers import CoverImage, CoverResolver
+from audiosearch.audition.covers import CoverResolver
 from audiosearch.browser import theme
 from audiosearch.browser.formatting import (
     format_bit_depth,
@@ -42,10 +43,15 @@ from audiosearch.library.metadata_fields import extract_inspector_summary
 from audiosearch.library.store import FileRecord
 
 COVER_SIZE = 200
+_PLACEHOLDER_CACHE: dict[tuple[int, str], QPixmap] = {}
 
 
 def _build_cover_placeholder(size: int, caption: str) -> QPixmap:
-    """Paint a subtle warm vector waveform frame when no embedded cover is present."""
+    """Paint (and cache) a subtle warm vector waveform frame when no cover is shown."""
+    key = (int(size), str(caption))
+    cached = _PLACEHOLDER_CACHE.get(key)
+    if cached is not None:
+        return cached
     pm = QPixmap(size, size)
     pm.fill(Qt.GlobalColor.transparent)
     p = QPainter(pm)
@@ -78,43 +84,109 @@ def _build_cover_placeholder(size: int, caption: str) -> QPixmap:
     p.setPen(QColor("#736E66"))
     p.drawText(QRectF(8.0, cy + 26.0, size - 16.0, 22.0), Qt.AlignmentFlag.AlignCenter, caption)
     p.end()
+    _PLACEHOLDER_CACHE[key] = pm
     return pm
 
 
 class _CoverSignals(QObject):
-    resolved = Signal(int, object)  # (generation, CoverImage | None)
+    resolved = Signal(int, object, object)  # (generation, QImage | None, cache_key | None)
 
 
-class _CoverTask(QRunnable):
-    def __init__(
-        self,
-        resolver: CoverResolver,
-        audio_path: Path,
-        generation: int,
-        signals: _CoverSignals,
-        cancel_event: threading.Event | None = None,
-    ) -> None:
-        super().__init__()
+class _CoverWorker:
+    """Dedicated single-thread latest-wins cover resolver & off-thread image scaler."""
+
+    def __init__(self, resolver: CoverResolver, signals: _CoverSignals) -> None:
         self._resolver = resolver
-        self._audio_path = audio_path
-        self._generation = generation
         self._signals = signals
-        self._cancel_event = cancel_event
+        self._cond = threading.Condition()
+        self._pending: tuple[int, Path, int] | None = None
+        self._latest_gen = 0
+        self._stop = False
+        self._thread: threading.Thread | None = None
 
-    @Slot()
-    def run(self) -> None:
-        if self._cancel_event is not None and self._cancel_event.is_set():
-            return
-        try:
-            cover = self._resolver.resolve(self._audio_path)
-        except Exception:
-            cover = None
-        if self._cancel_event is not None and self._cancel_event.is_set():
-            return
-        try:
-            self._signals.resolved.emit(self._generation, cover)
-        except RuntimeError:
-            pass
+    def _ensure_thread_locked(self) -> None:
+        if self._thread is None:
+            self._thread = threading.Thread(
+                target=self._run, name="WhistleCoverWorker", daemon=True
+            )
+            self._thread.start()
+
+    def submit(self, generation: int, audio_path: Path, target_size: int) -> None:
+        with self._cond:
+            if self._stop or generation < self._latest_gen:
+                return
+            self._latest_gen = max(self._latest_gen, generation)
+            self._pending = (generation, audio_path, int(target_size))
+            self._ensure_thread_locked()
+            self._cond.notify()
+
+    def invalidate(self, generation: int) -> None:
+        with self._cond:
+            self._latest_gen = max(self._latest_gen, generation)
+            self._pending = None
+
+    def begin_shutdown(self) -> threading.Thread | None:
+        with self._cond:
+            self._stop = True
+            self._pending = None
+            th = self._thread
+            self._cond.notify_all()
+        return th
+
+    def shutdown(self, timeout: float = 1.5) -> None:
+        th = self.begin_shutdown()
+        if th is not None and th.is_alive():
+            th.join(timeout=timeout)
+
+    def _run(self) -> None:
+        while True:
+            with self._cond:
+                while self._pending is None and not self._stop:
+                    self._cond.wait()
+                if self._stop:
+                    return
+                gen, audio_path, size = self._pending
+                self._pending = None
+                if gen < self._latest_gen:
+                    continue
+
+            scaled_img: QImage | None = None
+            cache_key: tuple[str, int, int] | None = None
+            try:
+                cover = self._resolver.resolve(audio_path)
+            except Exception:
+                cover = None
+
+            with self._cond:
+                stale = self._stop or gen < self._latest_gen
+
+            if not stale and cover is not None:
+                try:
+                    image = QImage.fromData(cover.data)
+                    if not image.isNull():
+                        scaled_img = image.scaled(
+                            size,
+                            size,
+                            Qt.AspectRatioMode.KeepAspectRatio,
+                            Qt.TransformationMode.SmoothTransformation,
+                        )
+                        if cover.source_path is not None:
+                            try:
+                                mtime_ns = int(cover.source_path.stat().st_mtime_ns)
+                                cache_key = (str(cover.source_path), mtime_ns, size)
+                            except OSError:
+                                cache_key = None
+                except Exception:
+                    scaled_img = None
+                    cache_key = None
+
+            with self._cond:
+                stale = self._stop or gen < self._latest_gen
+            if not stale:
+                try:
+                    self._signals.resolved.emit(gen, scaled_img, cache_key)
+                except RuntimeError:
+                    return
 
 
 class InspectorPanel(QFrame):
@@ -137,11 +209,12 @@ class InspectorPanel(QFrame):
         self._mono_pills: list[QLabel] = []
 
         self._resolver = CoverResolver()
-        self._pool = QThreadPool.globalInstance()
+        self._pixmap_cache: OrderedDict[tuple[str, int, int], QPixmap] = OrderedDict()
         self._closed = False
         self._cancel_event = threading.Event()
         self._cover_gen = 0
         self._video_gen = 0
+        self._last_status_online: bool | None = None
         self._current_is_video = False
         self._current_title = ""
         self._current_video_meta = ""
@@ -157,6 +230,7 @@ class InspectorPanel(QFrame):
         self._note_timer.timeout.connect(self.flush_pending_note)
         self._signals = _CoverSignals()
         self._signals.resolved.connect(self._on_cover_resolved)
+        self._cover_worker = _CoverWorker(self._resolver, self._signals)
 
         self._video_worker = VideoFrameWorker(self)
         self._video_worker.videoLoaded.connect(self._on_video_loaded)
@@ -564,8 +638,11 @@ class InspectorPanel(QFrame):
         self._pill_dur.setText(format_duration(rec.duration_sec))
         self._pill_size.setText(format_size(rec.size_bytes))
         self._pill_status.setText(status)
-        self._pill_status.setProperty("pill", "statusOnline" if rec.is_available else "statusOffline")
-        self._repolish(self._pill_status)
+        online_now = bool(rec.is_available)
+        if online_now != self._last_status_online:
+            self._last_status_online = online_now
+            self._pill_status.setProperty("pill", "statusOnline" if online_now else "statusOffline")
+            self._repolish(self._pill_status)
         self.pills_container.setVisible(True)
 
         summary = extract_inspector_summary(rec, fields or [])
@@ -635,19 +712,17 @@ class InspectorPanel(QFrame):
             if self._popout_dialog is not None and self._popout_dialog.isVisible():
                 self._popout_dialog.close()
             self.cover_label.setText("")
-            self.cover_label.setPixmap(
-                _build_cover_placeholder(COVER_SIZE, "加载封面…" if rec.is_available else "文件离线")
-            )
-            if rec.is_available and not self._closed:
-                self._pool.start(
-                    _CoverTask(
-                        self._resolver,
-                        rec.full_path,
-                        self._cover_gen,
-                        self._signals,
-                        cancel_event=self._cancel_event,
-                    )
+            cached_pix = self._lookup_cached_folder_cover(rec.full_path) if rec.is_available else None
+            if cached_pix is not None:
+                self.cover_label.setPixmap(cached_pix)
+            else:
+                self.cover_label.setPixmap(
+                    _build_cover_placeholder(COVER_SIZE, "加载封面…" if rec.is_available else "文件离线")
                 )
+                if rec.is_available and not self._closed:
+                    self._cover_worker.submit(self._cover_gen, rec.full_path, COVER_SIZE)
+                elif not rec.is_available:
+                    self._cover_worker.invalidate(self._cover_gen)
 
     @staticmethod
     def _build_video_meta_from_fields(
@@ -753,6 +828,21 @@ class InspectorPanel(QFrame):
         super().hideEvent(event)
         self._video_worker.set_active(self._should_decode_video())
 
+    def _lookup_cached_folder_cover(self, audio_path: Path) -> QPixmap | None:
+        peek = self._resolver.peek_folder_image(audio_path)
+        if peek is None or peek[0] is None or not peek[1]:
+            return None
+        cover_path = peek[0]
+        try:
+            mtime_ns = int(cover_path.stat().st_mtime_ns)
+        except OSError:
+            return None
+        key = (str(cover_path), mtime_ns, COVER_SIZE)
+        pix = self._pixmap_cache.get(key)
+        if pix is not None:
+            self._pixmap_cache.move_to_end(key)
+        return pix
+
     def begin_shutdown(self) -> list[threading.Thread]:
         """Cancel pending cover/video work and return worker threads without blocking."""
         self._closed = True
@@ -763,31 +853,40 @@ class InspectorPanel(QFrame):
                 self._popout_dialog.close()
             except Exception:
                 pass
-        thread = self._video_worker.begin_shutdown()
-        return [thread] if thread is not None else []
+        threads: list[threading.Thread] = []
+        v_thread = self._video_worker.begin_shutdown()
+        if v_thread is not None:
+            threads.append(v_thread)
+        c_thread = self._cover_worker.begin_shutdown()
+        if c_thread is not None:
+            threads.append(c_thread)
+        return threads
 
     def shutdown(self) -> None:
-        self.begin_shutdown()
+        threads = self.begin_shutdown()
         self._video_worker.shutdown()
+        for th in threads:
+            if th.is_alive():
+                th.join(timeout=1.5)
 
-    @Slot(int, object)
-    def _on_cover_resolved(self, generation: int, cover: CoverImage | None) -> None:
+    @Slot(int, object, object)
+    def _on_cover_resolved(
+        self,
+        generation: int,
+        image: QImage | None,
+        cache_key: tuple[str, int, int] | None = None,
+    ) -> None:
         if generation != self._cover_gen:
             return
-        if cover is None:
+        if image is None or image.isNull():
             self.cover_label.setText("")
             self.cover_label.setPixmap(_build_cover_placeholder(COVER_SIZE, "无内嵌封面"))
             return
-        image = QImage.fromData(cover.data)
-        if image.isNull():
-            self.cover_label.setText("")
-            self.cover_label.setPixmap(_build_cover_placeholder(COVER_SIZE, "无内嵌封面"))
-            return
-        pix = QPixmap.fromImage(image).scaled(
-            COVER_SIZE,
-            COVER_SIZE,
-            Qt.AspectRatioMode.KeepAspectRatio,
-            Qt.TransformationMode.SmoothTransformation,
-        )
+        pix = QPixmap.fromImage(image)
+        if cache_key is not None:
+            self._pixmap_cache[cache_key] = pix
+            self._pixmap_cache.move_to_end(cache_key)
+            while len(self._pixmap_cache) > 128:
+                self._pixmap_cache.popitem(last=False)
         self.cover_label.setText("")
         self.cover_label.setPixmap(pix)

@@ -33,6 +33,15 @@ from audiosearch.library.search_syntax import (
     normalize_abs_path,
 )
 
+
+def safe_path_exists(path: str | Path) -> bool:
+    """Check filesystem existence safely without raising WinError / OSError on offline drives."""
+    try:
+        return Path(path).exists()
+    except OSError:
+        return False
+
+
 SORT_COLUMN_SQL: dict[str, str] = {
     "filename": "f.filename COLLATE NOCASE",
     "favorite": "COALESCE(um.favorite, 0)",
@@ -257,6 +266,46 @@ class LibraryStore:
             except sqlite3.Error:
                 pass
 
+    def close_current_thread(self) -> None:
+        """Close and untrack the calling thread's SQLite connection, if open."""
+        conn: sqlite3.Connection | None = getattr(self._local, "conn", None)
+        if conn is None:
+            return
+        self._local.conn = None
+        cur_tid = threading.get_ident()
+        with self._lock:
+            self._conns = [
+                (tid, c) for tid, c in self._conns if not (tid == cur_tid and c is conn)
+            ]
+        try:
+            conn.close()
+        except sqlite3.Error:
+            pass
+
+    def run_analyze_if_needed(self, *, force: bool = False) -> bool:
+        """Populate ``sqlite_stat1`` once if absent (or when forced) and run ``PRAGMA optimize``."""
+        conn = self._conn()
+        has_stat1 = (
+            conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sqlite_stat1'"
+            ).fetchone()
+            is not None
+        )
+        ran_full = False
+        if force or not has_stat1:
+            try:
+                conn.execute("PRAGMA analysis_limit = 1000")
+            except sqlite3.Error:
+                pass
+            conn.execute("ANALYZE")
+            ran_full = True
+        try:
+            conn.execute("PRAGMA optimize")
+        except sqlite3.Error:
+            pass
+        conn.commit()
+        return ran_full
+
     def close(
         self,
         *,
@@ -286,7 +335,7 @@ class LibraryStore:
     def add_root(self, path: str | Path, label: str | None = None) -> RootRecord:
         resolved = str(Path(path).resolve())
         display = label or Path(resolved).name or resolved
-        online = 1 if Path(resolved).exists() else 0
+        online = 1 if safe_path_exists(resolved) else 0
         conn = self._conn()
         existing = conn.execute("SELECT id FROM roots WHERE path = ?", (resolved,)).fetchone()
         if existing is None:
@@ -367,7 +416,7 @@ class LibraryStore:
         for root in roots:
             if cancel_event is not None and cancel_event.is_set():
                 return roots
-            online_now = Path(root.path).exists()
+            online_now = safe_path_exists(root.path)
             if online_now != root.is_online:
                 changed = True
                 status = "idle" if online_now else "offline"
@@ -441,8 +490,7 @@ class LibraryStore:
         root = self.get_root(root_id)
         if root is None:
             return False
-        root_p = Path(root.path)
-        root_online_now = root_p.exists()
+        root_online_now = safe_path_exists(root.path)
         if cancel_event is not None and cancel_event.is_set():
             return False
         if not root_online_now or not rp:
@@ -1122,16 +1170,16 @@ class LibraryStore:
                 ext_norm = filters.ext.strip().lower().lstrip(".")
                 if ext_norm == "__audio__":
                     where_parts.append(
-                        "LOWER(f.ext) NOT IN ('mp4', 'mov', 'mkv', 'webm', 'avi', 'm4v')"
+                        "f.ext COLLATE NOCASE NOT IN ('mp4', 'mov', 'mkv', 'webm', 'avi', 'm4v')"
                     )
                 elif ext_norm == "__video__":
                     where_parts.append(
-                        "LOWER(f.ext) IN ('mp4', 'mov', 'mkv', 'webm', 'avi', 'm4v')"
+                        "f.ext COLLATE NOCASE IN ('mp4', 'mov', 'mkv', 'webm', 'avi', 'm4v')"
                     )
                 elif ext_norm == "aif":
-                    where_parts.append("LOWER(f.ext) IN ('aif', 'aiff')")
+                    where_parts.append("f.ext COLLATE NOCASE IN ('aif', 'aiff')")
                 elif ext_norm:
-                    where_parts.append("LOWER(f.ext) = ?")
+                    where_parts.append("f.ext COLLATE NOCASE = ?")
                     typed_params.append(ext_norm)
             if filters.min_duration is not None:
                 where_parts.append("f.duration_sec >= ?")
@@ -1185,80 +1233,15 @@ class LibraryStore:
         include_subfolders: bool,
         filters: QueryFilter | None = None,
     ) -> tuple[str, list[Any]]:
-        abs_plan = self._resolve_absolute_path_query(query)
-        if abs_plan is not None:
-            join_fts, where_parts, params = abs_plan[0], list(abs_plan[1]), list(abs_plan[2])
-        else:
-            join_fts, where_parts, params = build_where_clause(query, alias="f")
-        from_sql = (
-            "FROM files f JOIN roots r ON r.id = f.root_id "
-            "LEFT JOIN user_meta um ON um.file_id = f.id "
-            "LEFT JOIN hidden_files hf ON hf.file_id = f.id"
+        return self._build_id_query_parts(
+            query=query,
+            root_id=root_id,
+            folder_id=folder_id,
+            folder_rel_path=folder_rel_path,
+            include_subfolders=include_subfolders,
+            sort_column="filename",
+            filters=filters,
         )
-        if join_fts:
-            from_sql += " JOIN files_fts ON files_fts.rowid = f.id"
-        if filters is not None and filters.recent_only:
-            from_sql += " JOIN recent_plays rp ON rp.file_id = f.id"
-
-        typed_params: list[Any] = list(params)
-        if filters is None or not filters.include_hidden:
-            where_parts.append("hf.file_id IS NULL")
-
-        if filters is not None:
-            if filters.favorites_only:
-                where_parts.append("COALESCE(um.favorite, 0) = 1")
-            if filters.online_only:
-                where_parts.append("f.is_available = 1 AND r.is_online = 1")
-            if filters.ext:
-                ext_norm = filters.ext.strip().lower().lstrip(".")
-                if ext_norm == "__audio__":
-                    where_parts.append(
-                        "LOWER(f.ext) NOT IN ('mp4', 'mov', 'mkv', 'webm', 'avi', 'm4v')"
-                    )
-                elif ext_norm == "__video__":
-                    where_parts.append(
-                        "LOWER(f.ext) IN ('mp4', 'mov', 'mkv', 'webm', 'avi', 'm4v')"
-                    )
-                elif ext_norm == "aif":
-                    where_parts.append("LOWER(f.ext) IN ('aif', 'aiff')")
-                elif ext_norm:
-                    where_parts.append("LOWER(f.ext) = ?")
-                    typed_params.append(ext_norm)
-            if filters.min_duration is not None:
-                where_parts.append("f.duration_sec >= ?")
-                typed_params.append(float(filters.min_duration))
-            if filters.max_duration is not None:
-                where_parts.append("f.duration_sec <= ?")
-                typed_params.append(float(filters.max_duration))
-            if filters.collection_id is not None:
-                self._append_collection_filter(
-                    where_parts,
-                    typed_params,
-                    int(filters.collection_id),
-                    direct_only=bool(filters.collection_direct_only),
-                )
-
-        if abs_plan is None and root_id is not None:
-            where_parts.append("f.root_id = ?")
-            typed_params.append(root_id)
-            if folder_rel_path:
-                if include_subfolders:
-                    # ASCII range trick: '/' (47) + 1 == '0' (48) gives an exact prefix scan.
-                    prefix = f"{folder_rel_path}/"
-                    upper = f"{folder_rel_path}0"
-                    where_parts.append("f.rel_path >= ? AND f.rel_path < ?")
-                    typed_params.extend([prefix, upper])
-                elif folder_id is not None:
-                    where_parts.append("f.folder_id = ?")
-                    typed_params.append(folder_id)
-            elif folder_id is not None:
-                where_parts.append("f.folder_id = ?")
-                typed_params.append(folder_id)
-            elif not include_subfolders:
-                where_parts.append("f.folder_id IS NULL")
-
-        where_sql = f" WHERE {' AND '.join(where_parts)}" if where_parts else ""
-        return from_sql + where_sql, typed_params
 
     def query_count(
         self,
@@ -2120,9 +2103,13 @@ class LibraryStore:
             fid: entry[0] for fid, entry in self.get_cached_thumbnail_entries(items).items()
         }
 
-    def get_cached_thumbnail_entry(
-        self, file_id: int, mtime_ns: int
-    ) -> tuple[bytes, bytes | None] | None:
+    def get_cached_thumbnail_entry_with_status(
+        self,
+        file_id: int,
+        mtime_ns: int,
+        *,
+        persist: bool = True,
+    ) -> tuple[tuple[bytes, bytes | None] | None, bool]:
         conn = self._conn()
         row = conn.execute(
             "SELECT thumb_blob, spectral_blob FROM waveform_thumbs WHERE file_id = ? AND mtime_ns = ?",
@@ -2131,7 +2118,7 @@ class LibraryStore:
         if row is not None:
             thumb_bytes = bytes(row["thumb_blob"])
             if row["spectral_blob"] is not None:
-                return (thumb_bytes, bytes(row["spectral_blob"]))
+                return (thumb_bytes, bytes(row["spectral_blob"])), False
             cache_row = conn.execute(
                 "SELECT peaks_blob FROM waveform_cache WHERE file_id = ? AND mtime_ns = ?",
                 (file_id, mtime_ns),
@@ -2143,27 +2130,39 @@ class LibraryStore:
                 except Exception:
                     spec_thumb = None
                 if spec_thumb is not None:
-                    self.save_cached_thumbnail_entries(
-                        [(file_id, mtime_ns, thumb_bytes, spec_thumb)]
-                    )
-                    return (thumb_bytes, spec_thumb)
-            return (thumb_bytes, None)
+                    if persist:
+                        self.save_cached_thumbnail_entries(
+                            [(file_id, mtime_ns, thumb_bytes, spec_thumb)]
+                        )
+                        return (thumb_bytes, spec_thumb), False
+                    return (thumb_bytes, spec_thumb), True
+            return (thumb_bytes, None), False
         cache_row = conn.execute(
             "SELECT peaks_blob FROM waveform_cache WHERE file_id = ? AND mtime_ns = ?",
             (file_id, mtime_ns),
         ).fetchone()
         if cache_row is None:
-            return None
+            return None, False
         try:
             data = deserialize_peaks(bytes(cache_row["peaks_blob"]))
             thumb = peaks_to_thumbnail(data)
             spec_thumb = peaks_to_thumbnail_spectral(data) or None
         except Exception:
-            return None
+            return None, False
         if thumb:
-            self.save_cached_thumbnail_entries([(file_id, mtime_ns, thumb, spec_thumb)])
-            return (thumb, spec_thumb)
-        return None
+            if persist:
+                self.save_cached_thumbnail_entries([(file_id, mtime_ns, thumb, spec_thumb)])
+                return (thumb, spec_thumb), False
+            return (thumb, spec_thumb), True
+        return None, False
+
+    def get_cached_thumbnail_entry(
+        self, file_id: int, mtime_ns: int, *, persist: bool = True
+    ) -> tuple[bytes, bytes | None] | None:
+        entry, _ = self.get_cached_thumbnail_entry_with_status(
+            file_id, mtime_ns, persist=persist
+        )
+        return entry
 
     def get_cached_thumbnail(self, file_id: int, mtime_ns: int) -> bytes | None:
         entry = self.get_cached_thumbnail_entry(file_id, mtime_ns)
@@ -2253,16 +2252,20 @@ class LibraryStore:
             )
 
     def favorite_count(self) -> int:
-        row = (
-            self._conn()
-            .execute(
+        if not self.has_hidden_files():
+            sql = (
                 "SELECT COUNT(*) AS c FROM user_meta um "
-                "JOIN files f ON f.id = um.file_id "
+                "CROSS JOIN files f ON f.id = um.file_id "
+                "WHERE um.favorite = 1"
+            )
+        else:
+            sql = (
+                "SELECT COUNT(*) AS c FROM user_meta um "
+                "CROSS JOIN files f ON f.id = um.file_id "
                 "LEFT JOIN hidden_files hf ON hf.file_id = f.id "
                 "WHERE um.favorite = 1 AND hf.file_id IS NULL"
             )
-            .fetchone()
-        )
+        row = self._conn().execute(sql).fetchone()
         return 0 if row is None else int(row["c"])
 
     # -- R4: recent plays --------------------------------------------------
@@ -2288,16 +2291,16 @@ class LibraryStore:
             )
 
     def recent_play_count(self) -> int:
-        row = (
-            self._conn()
-            .execute(
+        if not self.has_hidden_files():
+            sql = "SELECT COUNT(*) AS c FROM recent_plays rp CROSS JOIN files f ON f.id = rp.file_id"
+        else:
+            sql = (
                 "SELECT COUNT(*) AS c FROM recent_plays rp "
-                "JOIN files f ON f.id = rp.file_id "
+                "CROSS JOIN files f ON f.id = rp.file_id "
                 "LEFT JOIN hidden_files hf ON hf.file_id = f.id "
                 "WHERE hf.file_id IS NULL"
             )
-            .fetchone()
-        )
+        row = self._conn().execute(sql).fetchone()
         return 0 if row is None else int(row["c"])
 
     def clear_recent_plays(self) -> None:

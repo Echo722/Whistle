@@ -5,6 +5,7 @@ from __future__ import annotations
 import array
 import ctypes
 import os
+import sqlite3
 import subprocess
 import threading
 from collections import OrderedDict, deque
@@ -42,6 +43,7 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
+    QHeaderView,
     QMenu,
     QStyle,
     QStyledItemDelegate,
@@ -126,6 +128,18 @@ _INLINE_EDITABLE_COL_MAP: dict[str, str] = {
     "description": "description",
     "package": "library",
 }
+_COLOR_FOLDER_NAME = QColor("#ECE9E2")
+_COLOR_MARK_IDLE = QColor("#D5D0C7")
+_HANDLED_ROLES = frozenset(
+    {
+        Qt.ItemDataRole.DisplayRole,
+        Qt.ItemDataRole.EditRole,
+        Qt.ItemDataRole.FontRole,
+        Qt.ItemDataRole.TextAlignmentRole,
+        Qt.ItemDataRole.ForegroundRole,
+        Qt.ItemDataRole.DecorationRole,
+    }
+)
 
 
 class _PageLoaderSignals(QObject):
@@ -200,29 +214,32 @@ class _PageLoader:
             thread.join(timeout=timeout)
 
     def _run(self) -> None:
-        while True:
-            with self._cond:
-                while not self._queue and not self._stop:
-                    self._cond.wait()
-                if self._stop:
-                    return
-                gen, page_idx, params = self._queue.popleft()
-                if gen < self._latest_gen:
-                    continue
-            try:
-                if "page_ids" in params:
-                    records = self._store.query_page_by_ids(params["page_ids"])
-                else:
-                    records = self._store.query_page(**params)
-            except Exception:
-                records = []
-            with self._cond:
-                stale = self._stop or gen < self._latest_gen
-            if not stale:
+        try:
+            while True:
+                with self._cond:
+                    while not self._queue and not self._stop:
+                        self._cond.wait()
+                    if self._stop:
+                        return
+                    gen, page_idx, params = self._queue.popleft()
+                    if gen < self._latest_gen:
+                        continue
                 try:
-                    self._signals.pageLoaded.emit(gen, page_idx, records)
-                except RuntimeError:
-                    return
+                    if "page_ids" in params:
+                        records = self._store.query_page_by_ids(params["page_ids"])
+                    else:
+                        records = self._store.query_page(**params)
+                except Exception:
+                    records = []
+                with self._cond:
+                    stale = self._stop or gen < self._latest_gen
+                if not stale:
+                    try:
+                        self._signals.pageLoaded.emit(gen, page_idx, records)
+                    except RuntimeError:
+                        return
+        finally:
+            self._store.close_current_thread()
 
 
 class _IdIndexSignals(QObject):
@@ -238,9 +255,18 @@ class _IdIndexBuilder:
         self._cond = threading.Condition()
         self._pending: tuple[int, tuple[Any, ...], dict[str, Any]] | None = None
         self._active_cancel: threading.Event | None = None
+        self._active_conn: sqlite3.Connection | None = None
         self._latest_gen = 0
         self._stop = False
         self._thread: threading.Thread | None = None
+
+    @staticmethod
+    def _interrupt_conn(conn: sqlite3.Connection | None) -> None:
+        if conn is not None:
+            try:
+                conn.interrupt()
+            except sqlite3.Error:
+                pass
 
     def _ensure_thread_locked(self) -> None:
         if self._thread is None:
@@ -250,31 +276,40 @@ class _IdIndexBuilder:
             self._thread.start()
 
     def submit(self, gen: int, cache_key: tuple[Any, ...], params: dict[str, Any]) -> None:
+        conn_to_interrupt: sqlite3.Connection | None = None
         with self._cond:
             if self._stop or gen < self._latest_gen:
                 return
             self._latest_gen = max(self._latest_gen, gen)
             if self._active_cancel is not None:
                 self._active_cancel.set()
+            conn_to_interrupt = self._active_conn
             self._pending = (gen, cache_key, params)
             self._ensure_thread_locked()
             self._cond.notify()
+        self._interrupt_conn(conn_to_interrupt)
 
     def invalidate(self, gen: int) -> None:
+        conn_to_interrupt: sqlite3.Connection | None = None
         with self._cond:
             self._latest_gen = max(self._latest_gen, gen)
             self._pending = None
             if self._active_cancel is not None:
                 self._active_cancel.set()
+            conn_to_interrupt = self._active_conn
+        self._interrupt_conn(conn_to_interrupt)
 
     def begin_shutdown(self) -> threading.Thread | None:
+        conn_to_interrupt: sqlite3.Connection | None = None
         with self._cond:
             thread = self._thread
             self._stop = True
             self._pending = None
             if self._active_cancel is not None:
                 self._active_cancel.set()
+            conn_to_interrupt = self._active_conn
             self._cond.notify_all()
+        self._interrupt_conn(conn_to_interrupt)
         return thread
 
     def shutdown(self, timeout: float = 1.5) -> None:
@@ -283,31 +318,36 @@ class _IdIndexBuilder:
             thread.join(timeout=timeout)
 
     def _run(self) -> None:
-        while True:
-            with self._cond:
-                while self._pending is None and not self._stop:
-                    self._cond.wait()
-                if self._stop:
-                    return
-                gen, cache_key, params = self._pending
-                self._pending = None
-                if gen < self._latest_gen:
-                    continue
-                cancel_ev = threading.Event()
-                self._active_cancel = cancel_ev
-            try:
-                ids = self._store.query_sorted_id_array(**params, cancel_event=cancel_ev)
-            except Exception:
-                ids = None
-            with self._cond:
-                if self._active_cancel is cancel_ev:
-                    self._active_cancel = None
-                stale = self._stop or gen < self._latest_gen or cancel_ev.is_set()
-            if not stale and ids is not None:
+        try:
+            while True:
+                with self._cond:
+                    while self._pending is None and not self._stop:
+                        self._cond.wait()
+                    if self._stop:
+                        return
+                    gen, cache_key, params = self._pending
+                    self._pending = None
+                    if gen < self._latest_gen:
+                        continue
+                    cancel_ev = threading.Event()
+                    self._active_cancel = cancel_ev
+                    self._active_conn = self._store._conn()
                 try:
-                    self._signals.indexReady.emit(gen, cache_key, ids)
-                except RuntimeError:
-                    return
+                    ids = self._store.query_sorted_id_array(**params, cancel_event=cancel_ev)
+                except Exception:
+                    ids = None
+                with self._cond:
+                    if self._active_cancel is cancel_ev:
+                        self._active_cancel = None
+                    self._active_conn = None
+                    stale = self._stop or gen < self._latest_gen or cancel_ev.is_set()
+                if not stale and ids is not None:
+                    try:
+                        self._signals.indexReady.emit(gen, cache_key, ids)
+                    except RuntimeError:
+                        return
+        finally:
+            self._store.close_current_thread()
 
 
 class _FileRowDelegate(QStyledItemDelegate):
@@ -317,7 +357,9 @@ class _FileRowDelegate(QStyledItemDelegate):
         opt = QStyleOptionViewItem(option)
         self.initStyleOption(opt, index)
         opt.state &= ~QStyle.StateFlag.State_HasFocus
-        super().paint(painter, opt, index)
+        style = opt.widget.style() if opt.widget is not None else QApplication.style()
+        if style is not None:
+            style.drawControl(QStyle.ControlElement.CE_ItemViewItem, opt, painter, opt.widget)
         paint_selection_chrome(painter, opt, index)
 
 
@@ -1040,7 +1082,7 @@ class FileTableModel(QAbstractTableModel):
         return page[in_page]
 
     def data(self, index: QModelIndex, role: int = Qt.ItemDataRole.DisplayRole):
-        if not index.isValid():
+        if role not in _HANDLED_ROLES or not index.isValid():
             return None
         col = index.column()
         if not 0 <= col < len(COLUMNS):
@@ -1066,7 +1108,7 @@ class FileTableModel(QAbstractTableModel):
                 if not is_online:
                     return theme.OFFLINE
                 if col_key == "filename":
-                    return QColor("#ECE9E2")
+                    return _COLOR_FOLDER_NAME
                 if col_key in ("description", "ext", "rel_path"):
                     return theme.TEXT_DIM
                 return None
@@ -1156,7 +1198,7 @@ class FileTableModel(QAbstractTableModel):
             if col_key == MARK_COL_KEY:
                 if self._playing_file_id is not None and rec.id == self._playing_file_id:
                     return theme.PLAY
-                return QColor("#D5D0C7")
+                return _COLOR_MARK_IDLE
             if (
                 self._playing_file_id is not None
                 and rec.id == self._playing_file_id
@@ -1244,6 +1286,12 @@ class FileTableView(QTableView):
         self._drag_page_timer.setInterval(45)
         self._drag_page_timer.timeout.connect(self._on_drag_page_timeout)
 
+        self._pending_repeat_row: int = -1
+        self._key_repeat_audition_timer = QTimer(self)
+        self._key_repeat_audition_timer.setSingleShot(True)
+        self._key_repeat_audition_timer.setInterval(55)
+        self._key_repeat_audition_timer.timeout.connect(self._on_key_repeat_audition_timeout)
+
         self.setObjectName("fileTable")
         self.setModel(model)
         self.setItemDelegate(_FileRowDelegate(self))
@@ -1265,6 +1313,7 @@ class FileTableView(QTableView):
         self.viewport().setMouseTracking(True)
         self.verticalHeader().setVisible(False)
         spec = theme.ui_scale_spec()
+        self.verticalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
         self.verticalHeader().setDefaultSectionSize(spec.table_row_h)
 
         header = self.horizontalHeader()
@@ -1787,6 +1836,14 @@ class FileTableView(QTableView):
                     if rec is not None:
                         self.toggleFavoriteRequested.emit(rec.id)
 
+    def _on_key_repeat_audition_timeout(self) -> None:
+        row = self._pending_repeat_row
+        self._pending_repeat_row = -1
+        if row < 0:
+            row = self.currentIndex().row()
+        if row >= 0:
+            self.auditionRowRequested.emit(row)
+
     def keyPressEvent(self, event: QKeyEvent) -> None:  # noqa: N802
         key = event.key()
         if key in (Qt.Key.Key_Up, Qt.Key.Key_Down):
@@ -1794,7 +1851,13 @@ class FileTableView(QTableView):
             super().keyPressEvent(event)
             after = self.currentIndex().row()
             if after >= 0 and after != before:
-                self.auditionRowRequested.emit(after)
+                if event.isAutoRepeat():
+                    self._pending_repeat_row = after
+                    self._key_repeat_audition_timer.start()
+                else:
+                    self._key_repeat_audition_timer.stop()
+                    self._pending_repeat_row = -1
+                    self.auditionRowRequested.emit(after)
             event.accept()
             return
         if key == Qt.Key.Key_Backspace:

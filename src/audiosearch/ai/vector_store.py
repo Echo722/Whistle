@@ -125,8 +125,10 @@ CREATE TABLE IF NOT EXISTS audio_rows (
 
 CREATE INDEX IF NOT EXISTS idx_text_rows_file_active ON text_rows(file_id, active);
 CREATE INDEX IF NOT EXISTS idx_text_rows_active_row ON text_rows(active, row_idx);
+CREATE INDEX IF NOT EXISTS idx_text_rows_active_file ON text_rows(active, file_id);
 CREATE INDEX IF NOT EXISTS idx_audio_rows_file_active ON audio_rows(file_id, active);
 CREATE INDEX IF NOT EXISTS idx_audio_rows_active_row ON audio_rows(active, row_idx);
+CREATE INDEX IF NOT EXISTS idx_audio_rows_active_file ON audio_rows(active, file_id);
 """
 
 
@@ -166,6 +168,7 @@ class LibraryVectorIndex:
         self.audio_vec_path = self.directory / "audio.f16"
 
         self._lock = threading.RLock()
+        self._cov_lock = threading.Lock()
         self._conns_lock = threading.Lock()
         self._local = threading.local()
         self._conns: list[tuple[int, sqlite3.Connection]] = []
@@ -199,6 +202,11 @@ class LibraryVectorIndex:
             conn.execute("PRAGMA temp_store = MEMORY")
             conn.execute("PRAGMA journal_mode = WAL")
             conn.execute("PRAGMA synchronous = NORMAL")
+            try:
+                conn.execute("PRAGMA mmap_size = 268435456")
+                conn.execute("PRAGMA journal_size_limit = 67108864")
+            except sqlite3.Error:
+                pass
             self._local.conn = conn
             tid = threading.get_ident()
             with self._conns_lock:
@@ -236,6 +244,22 @@ class LibraryVectorIndex:
             except sqlite3.Error:
                 pass
 
+    def close_current_thread(self) -> None:
+        """Close and untrack the calling thread's SQLite connection, if open."""
+        conn: sqlite3.Connection | None = getattr(self._local, "conn", None)
+        if conn is None:
+            return
+        self._local.conn = None
+        cur_tid = threading.get_ident()
+        with self._conns_lock:
+            self._conns = [
+                (tid, c) for tid, c in self._conns if not (tid == cur_tid and c is conn)
+            ]
+        try:
+            conn.close()
+        except sqlite3.Error:
+            pass
+
     def close(self, *, skip_thread_ids: set[int] | None = None) -> None:
         self.interrupt_all()
         skip = skip_thread_ids or set()
@@ -257,11 +281,14 @@ class LibraryVectorIndex:
 
     def _db_revision(self, conn: sqlite3.Connection) -> tuple[int, int]:
         row = conn.execute("PRAGMA data_version").fetchone()
-        return self._write_epoch, (int(row[0]) if row is not None else 0)
+        with self._cov_lock:
+            epoch = self._write_epoch
+        return epoch, (int(row[0]) if row is not None else 0)
 
     def _invalidate_mem_caches(self, *, text: bool = False, audio: bool = False) -> None:
-        self._write_epoch += 1
-        self._coverage_cache = None
+        with self._cov_lock:
+            self._write_epoch += 1
+            self._coverage_cache = None
         if text:
             self._text_cache_sig = None
             self._text_meta_rev = None
@@ -271,31 +298,35 @@ class LibraryVectorIndex:
 
     # -- status & incremental maps ----------------------------------------
     def coverage(self, total_files: int) -> IndexCoverage:
-        with self._lock:
-            conn = self._conn()
-            rev = self._db_revision(conn)
+        conn = self._conn()
+        with self._cov_lock:
+            epoch = self._write_epoch
             cached = self._coverage_cache
-            if cached is not None and cached[0] == rev:
-                _, text_files, audio_files, audio_windows = cached
-            else:
-                text_files = int(
-                    conn.execute(
-                        "SELECT COUNT(DISTINCT file_id) FROM text_rows WHERE active = 1"
-                    ).fetchone()[0]
-                )
-                audio_row = conn.execute(
-                    "SELECT COUNT(DISTINCT file_id), COUNT(*) FROM audio_rows WHERE active = 1"
-                ).fetchone()
-                audio_files = int(audio_row[0])
-                audio_windows = int(audio_row[1])
-                self._coverage_cache = (rev, text_files, audio_files, audio_windows)
-            return IndexCoverage(
-                profile=self.profile.name,
-                total_files=max(0, int(total_files)),
-                text_files=text_files,
-                audio_files=audio_files,
-                audio_windows=audio_windows,
+        data_row = conn.execute("PRAGMA data_version").fetchone()
+        rev = (epoch, int(data_row[0]) if data_row is not None else 0)
+        if cached is not None and cached[0] == rev:
+            _, text_files, audio_files, audio_windows = cached
+        else:
+            text_files = int(
+                conn.execute(
+                    "SELECT COUNT(DISTINCT file_id) FROM text_rows WHERE active = 1"
+                ).fetchone()[0]
             )
+            audio_row = conn.execute(
+                "SELECT COUNT(DISTINCT file_id), COUNT(*) FROM audio_rows WHERE active = 1"
+            ).fetchone()
+            audio_files = int(audio_row[0])
+            audio_windows = int(audio_row[1])
+            with self._cov_lock:
+                if self._write_epoch == epoch:
+                    self._coverage_cache = (rev, text_files, audio_files, audio_windows)
+        return IndexCoverage(
+            profile=self.profile.name,
+            total_files=max(0, int(total_files)),
+            text_files=text_files,
+            audio_files=audio_files,
+            audio_windows=audio_windows,
+        )
 
     def indexed_text_map(self) -> dict[int, tuple[int, str]]:
         rows = (

@@ -47,7 +47,7 @@ from audiosearch.browser.collections_tree import (
     SidebarViewTarget,
 )
 from audiosearch.browser.file_drag import FILE_IDS_MIME
-from audiosearch.library.store import FolderRecord, LibraryStore, RootRecord
+from audiosearch.library.store import FolderRecord, LibraryStore, RootRecord, safe_path_exists
 
 _KIND_ROLE = Qt.ItemDataRole.UserRole
 _ROOT_ID_ROLE = Qt.ItemDataRole.UserRole + 1
@@ -513,10 +513,10 @@ class FolderTree(QTreeWidget):
                         root_online = (
                             root_obj.is_online
                             if root_obj is not None
-                            else Path(root_path).exists()
+                            else safe_path_exists(root_path)
                         )
                         folder_online = (
-                            root_online and Path(full).exists()
+                            root_online and safe_path_exists(full)
                             if verify_disk_each
                             else root_online
                         )
@@ -563,17 +563,29 @@ class FolderTree(QTreeWidget):
         finally:
             self._suppress_signal = False
 
+    def apply_quick_counts(
+        self, total: int, fav: int, recent: int, dup_groups: int
+    ) -> None:
+        changed = False
+        pairs = (
+            (self._all_item, f"{int(total):,}"),
+            (self._fav_item, f"{int(fav):,}"),
+            (self._recent_item, f"{int(recent):,}"),
+            (self._dup_item, f"{int(dup_groups):,} 组"),
+        )
+        for item, text in pairs:
+            if item is not None and item.data(0, _COUNT_ROLE) != text:
+                item.setData(0, _COUNT_ROLE, text)
+                changed = True
+        if changed:
+            self.viewport().update()
+
     def refresh_quick_counts(self) -> None:
-        if self._all_item is not None:
-            self._all_item.setData(0, _COUNT_ROLE, f"{self._store.total_file_count():,}")
-        if self._fav_item is not None:
-            self._fav_item.setData(0, _COUNT_ROLE, f"{self._store.favorite_count():,}")
-        if self._recent_item is not None:
-            self._recent_item.setData(0, _COUNT_ROLE, f"{self._store.recent_play_count():,}")
-        if self._dup_item is not None:
-            dup_groups, _, _, _ = self._store.duplicate_summary()
-            self._dup_item.setData(0, _COUNT_ROLE, f"{dup_groups:,} 组")
-        self.viewport().update()
+        total = self._store.total_file_count()
+        fav = self._store.favorite_count()
+        recent = self._store.recent_play_count()
+        dup_groups, _, _, _ = self._store.duplicate_summary()
+        self.apply_quick_counts(total, fav, recent, dup_groups)
 
     def find_local_divider_item(self) -> QTreeWidgetItem | None:
         return self._local_div
@@ -726,7 +738,7 @@ class FolderTree(QTreeWidget):
         self, folder: FolderRecord, root_path: str, *, root_online: bool = True
     ) -> QTreeWidgetItem:
         full = str(Path(root_path) / Path(folder.rel_path))
-        folder_online = root_online and Path(full).exists()
+        folder_online = root_online and safe_path_exists(full)
         item = QTreeWidgetItem([folder.name])
         item.setData(0, _KIND_ROLE, _KIND_FOLDER)
         item.setData(0, _ROOT_ID_ROLE, folder.root_id)
@@ -1711,7 +1723,7 @@ class FolderTree(QTreeWidget):
         if kind == KIND_COLLECTION_FOLDER:
             cf_id = int(item.data(0, _CF_ID_ROLE))
             full_path = str(item.data(0, _FULL_PATH_ROLE) or "")
-            if full_path and Path(full_path).exists():
+            if full_path and safe_path_exists(full_path):
                 open_act = QAction("在资源管理器中打开", menu)
                 open_act.triggered.connect(lambda _c=False, p=full_path: os.startfile(p))  # noqa: S606
                 menu.addAction(open_act)
@@ -1732,7 +1744,7 @@ class FolderTree(QTreeWidget):
         rel_path = str(item.data(0, _REL_PATH_ROLE) or "")
         folder_label = str(item.data(0, Qt.ItemDataRole.DisplayRole) or "")
 
-        if full_path and Path(full_path).exists():
+        if full_path and safe_path_exists(full_path):
             open_act = QAction("在资源管理器中打开", menu)
             open_act.triggered.connect(lambda _c=False, p=full_path: os.startfile(p))  # noqa: S606
             menu.addAction(open_act)

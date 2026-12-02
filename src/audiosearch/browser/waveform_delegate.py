@@ -21,7 +21,7 @@ from audiosearch.library.peaks import (
     shape_thumbnail_envelope,
     thumbnail_width_fraction,
 )
-from audiosearch.library.store import LibraryStore
+from audiosearch.library.store import LibraryStore, safe_path_exists
 
 PAD_X = 6
 PAD_Y = 3
@@ -97,9 +97,9 @@ class WaveformItemDelegate(QStyledItemDelegate):
     def __init__(self, parent: QWidget | None = None, *, max_pixmaps: int = 512) -> None:
         super().__init__(parent)
         self._max_pixmaps = max_pixmaps
-        self._pixmap_cache: OrderedDict[tuple[int, int, int, int, int, int, int, int, int], QPixmap] = (
-            OrderedDict()
-        )
+        self._pixmap_cache: OrderedDict[
+            tuple[int, int, int, int, int, int, int, int, int, int], QPixmap
+        ] = OrderedDict()
         self._playing_file_id: int | None = None
         self._playing_ratio: float | None = None
         self._hover_row: int = -1
@@ -203,51 +203,36 @@ class WaveformItemDelegate(QStyledItemDelegate):
             )
 
             if thumb_blob:
+                dpr = float(opt.widget.devicePixelRatioF()) if opt.widget is not None else 1.0
+                dpr = max(1.0, dpr)
                 if is_playing:
                     self._paint_playing_cell(
                         painter,
+                        rec.id,
+                        rec.mtime_ns,
                         wrect,
                         thumb_blob,
                         self._playing_ratio or 0.0,
+                        dpr=dpr,
                         is_selected=is_selected,
                         is_available=rec.is_available,
                         has_end_cap=has_end_cap,
                         spectral_blob=spectral_blob,
                     )
                 else:
-                    dpr = float(opt.widget.devicePixelRatioF()) if opt.widget is not None else 1.0
-                    dpr = max(1.0, dpr)
-                    dpr_int = max(100, int(round(dpr * 100)))
-                    state_key = 2 if not rec.is_available else (1 if is_selected else 0)
-                    has_spec_key = int(bool(spectral_blob)) if self._spectral_peaks else 0
-                    cache_key = (
+                    pixmap = self._get_or_render_pixmap(
                         rec.id,
                         rec.mtime_ns,
                         draw_w,
                         draw_h,
-                        state_key,
-                        dpr_int,
-                        int(has_end_cap),
-                        int(self._spectral_peaks),
-                        has_spec_key,
+                        thumb_blob,
+                        dpr=dpr,
+                        is_selected=is_selected,
+                        is_available=rec.is_available,
+                        has_end_cap=has_end_cap,
+                        spectral_blob=spectral_blob,
+                        played=False,
                     )
-                    pixmap = self._pixmap_cache.get(cache_key)
-                    if pixmap is None:
-                        pixmap = self._render_static_pixmap(
-                            draw_w,
-                            draw_h,
-                            thumb_blob,
-                            dpr=dpr,
-                            is_selected=is_selected,
-                            is_available=rec.is_available,
-                            has_end_cap=has_end_cap,
-                            spectral_blob=spectral_blob,
-                        )
-                        self._pixmap_cache[cache_key] = pixmap
-                        while len(self._pixmap_cache) > self._max_pixmaps:
-                            self._pixmap_cache.popitem(last=False)
-                    else:
-                        self._pixmap_cache.move_to_end(cache_key)
                     painter.drawPixmap(wrect.topLeft(), pixmap)
             else:
                 mid_y = wrect.top() + draw_h / 2.0
@@ -277,6 +262,56 @@ class WaveformItemDelegate(QStyledItemDelegate):
             painter.restore()
         paint_selection_chrome(painter, opt, index)
 
+    def _get_or_render_pixmap(
+        self,
+        file_id: int,
+        mtime_ns: int,
+        draw_w: int,
+        draw_h: int,
+        thumb_blob: bytes,
+        *,
+        dpr: float,
+        is_selected: bool,
+        is_available: bool,
+        has_end_cap: bool,
+        spectral_blob: bytes | None,
+        played: bool,
+    ) -> QPixmap:
+        dpr_int = max(100, int(round(dpr * 100)))
+        state_key = 2 if not is_available else (1 if is_selected else 0)
+        has_spec_key = int(bool(spectral_blob)) if self._spectral_peaks else 0
+        cache_key = (
+            file_id,
+            mtime_ns,
+            draw_w,
+            draw_h,
+            state_key,
+            dpr_int,
+            int(has_end_cap),
+            int(self._spectral_peaks),
+            has_spec_key,
+            int(played),
+        )
+        pixmap = self._pixmap_cache.get(cache_key)
+        if pixmap is None:
+            pixmap = self._render_static_pixmap(
+                draw_w,
+                draw_h,
+                thumb_blob,
+                dpr=dpr,
+                is_selected=is_selected,
+                is_available=is_available,
+                has_end_cap=has_end_cap,
+                spectral_blob=spectral_blob,
+                played=played,
+            )
+            self._pixmap_cache[cache_key] = pixmap
+            while len(self._pixmap_cache) > self._max_pixmaps:
+                self._pixmap_cache.popitem(last=False)
+        else:
+            self._pixmap_cache.move_to_end(cache_key)
+        return pixmap
+
     def _render_static_pixmap(
         self,
         width: int,
@@ -288,6 +323,7 @@ class WaveformItemDelegate(QStyledItemDelegate):
         is_available: bool,
         has_end_cap: bool,
         spectral_blob: bytes | None = None,
+        played: bool = False,
     ) -> QPixmap:
         px_w = max(1, int(round(width * dpr)))
         px_h = max(1, int(round(height * dpr)))
@@ -298,7 +334,7 @@ class WaveformItemDelegate(QStyledItemDelegate):
         p = QPainter()
         if p.begin(pixmap):
             try:
-                p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+                p.setRenderHint(QPainter.RenderHint.Antialiasing, dpr > 1.05)
                 pen_w = 1.0 / dpr
                 mid_y = height / 2.0
                 p.setPen(QPen(ZERO_LINE_SELECTED if is_selected else ZERO_LINE, pen_w))
@@ -315,7 +351,8 @@ class WaveformItemDelegate(QStyledItemDelegate):
                     samples, col_spec = resample_spectral_columns(envelope, spec_arr, px_w)
                     if samples.size > 0:
                         amp = max(height / 2.0 - 1.5, 2.0)
-                        normal_lut, _ = spectral_color_luts()
+                        normal_lut, played_lut = spectral_color_luts()
+                        lut = played_lut if played else normal_lut
                         last_key: tuple[int, int] | None = None
                         for col in range(px_w):
                             half = float(samples[col]) * amp
@@ -323,7 +360,7 @@ class WaveformItemDelegate(QStyledItemDelegate):
                                 key = (int(col_spec[col, 0]) >> 2, int(col_spec[col, 1]) >> 5)
                                 if key != last_key:
                                     last_key = key
-                                    p.setPen(QPen(normal_lut[key[0]][key[1]], pen_w))
+                                    p.setPen(QPen(lut[key[0]][key[1]], pen_w))
                                 xf = (col + 0.5) / dpr
                                 p.drawLine(QPointF(xf, mid_y - half), QPointF(xf, mid_y + half))
                 else:
@@ -331,9 +368,13 @@ class WaveformItemDelegate(QStyledItemDelegate):
                     if samples.size > 0:
                         amp = max(height / 2.0 - 1.5, 2.0)
                         color = (
-                            PEAK_OFFLINE
-                            if not is_available
-                            else (PEAK_SELECTED if is_selected else PEAK_NORMAL)
+                            PEAK_PLAYED
+                            if played
+                            else (
+                                PEAK_OFFLINE
+                                if not is_available
+                                else (PEAK_SELECTED if is_selected else PEAK_NORMAL)
+                            )
                         )
                         p.setPen(QPen(color, pen_w))
                         for col in range(px_w):
@@ -356,10 +397,13 @@ class WaveformItemDelegate(QStyledItemDelegate):
     def _paint_playing_cell(
         self,
         painter: QPainter,
+        file_id: int,
+        mtime_ns: int,
         wrect: QRect,
         thumb_blob: bytes,
         ratio: float,
         *,
+        dpr: float,
         is_selected: bool,
         is_available: bool,
         has_end_cap: bool,
@@ -367,78 +411,54 @@ class WaveformItemDelegate(QStyledItemDelegate):
     ) -> None:
         width = wrect.width()
         height = wrect.height()
-        dev = painter.device()
-        dpr = max(1.0, float(dev.devicePixelRatioF())) if dev is not None else 1.0
-        px_w = max(1, int(round(width * dpr)))
-        pen_w = 1.0 / dpr
-
-        painter.save()
-        try:
-            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-            mid_y = wrect.top() + height / 2.0
-            painter.setPen(QPen(ZERO_LINE_SELECTED if is_selected else ZERO_LINE, pen_w))
-            painter.drawLine(QPointF(wrect.left(), mid_y), QPointF(wrect.right(), mid_y))
-
-            play_x = min(
-                float(wrect.right()),
-                wrect.left() + max(0.0, min(1.0, ratio)) * width,
+        unplayed_pm = self._get_or_render_pixmap(
+            file_id,
+            mtime_ns,
+            width,
+            height,
+            thumb_blob,
+            dpr=dpr,
+            is_selected=is_selected,
+            is_available=is_available,
+            has_end_cap=has_end_cap,
+            spectral_blob=spectral_blob,
+            played=False,
+        )
+        played_pm = self._get_or_render_pixmap(
+            file_id,
+            mtime_ns,
+            width,
+            height,
+            thumb_blob,
+            dpr=dpr,
+            is_selected=is_selected,
+            is_available=is_available,
+            has_end_cap=has_end_cap,
+            spectral_blob=spectral_blob,
+            played=True,
+        )
+        play_x = min(
+            float(wrect.right()),
+            wrect.left() + max(0.0, min(1.0, ratio)) * width,
+        )
+        right_edge = float(wrect.left() + width)
+        if play_x <= wrect.left():
+            painter.drawPixmap(wrect.topLeft(), unplayed_pm)
+        elif play_x >= right_edge:
+            painter.drawPixmap(wrect.topLeft(), played_pm)
+        else:
+            split_w = max(0.0, play_x - wrect.left())
+            painter.save()
+            painter.setClipRect(QRectF(wrect.left(), wrect.top(), split_w, height))
+            painter.drawPixmap(wrect.topLeft(), played_pm)
+            painter.setClipRect(
+                QRectF(play_x, wrect.top(), max(0.0, right_edge - play_x), height)
             )
-            envelope = shape_thumbnail_envelope(thumb_blob)
-            spec_arr = (
-                decode_thumbnail_spectral(spectral_blob)
-                if (self._spectral_peaks and is_available and spectral_blob)
-                else np.zeros((0, 2), dtype=np.uint8)
-            )
-            use_spectral = envelope.shape[0] > 0 and spec_arr.shape[0] == envelope.shape[0]
-            if use_spectral:
-                samples, col_spec = resample_spectral_columns(envelope, spec_arr, px_w)
-                if samples.size > 0:
-                    amp = max(height / 2.0 - 1.5, 2.0)
-                    normal_lut, played_lut = spectral_color_luts()
-                    last_spec_key: tuple[int, int, bool] | None = None
-                    for col in range(px_w):
-                        x = float(wrect.left()) + (col + 0.5) / dpr
-                        is_played = x <= play_x
-                        half = float(samples[col]) * amp
-                        if half >= 0.35:
-                            key = (int(col_spec[col, 0]) >> 2, int(col_spec[col, 1]) >> 5, is_played)
-                            if key != last_spec_key:
-                                last_spec_key = key
-                                color = (played_lut if is_played else normal_lut)[key[0]][key[1]]
-                                painter.setPen(QPen(color, pen_w))
-                            painter.drawLine(QPointF(x, mid_y - half), QPointF(x, mid_y + half))
-            else:
-                samples = _sample_columns(envelope, px_w)
-                if samples.size > 0:
-                    amp = max(height / 2.0 - 1.5, 2.0)
-                    unplayed_color = (
-                        PEAK_OFFLINE
-                        if not is_available
-                        else (PEAK_SELECTED if is_selected else PEAK_NORMAL)
-                    )
-                    last_played: bool | None = None
-                    for col in range(px_w):
-                        x = float(wrect.left()) + (col + 0.5) / dpr
-                        is_played = x <= play_x
-                        if is_played != last_played:
-                            last_played = is_played
-                            painter.setPen(QPen(PEAK_PLAYED if is_played else unplayed_color, pen_w))
-                        half = float(samples[col]) * amp
-                        if half >= 0.35:
-                            painter.drawLine(QPointF(x, mid_y - half), QPointF(x, mid_y + half))
-
-            if has_end_cap and width >= 4:
-                cap_x = float(wrect.right()) - 0.5 / dpr
-                painter.setPen(QPen(END_CAP, pen_w))
-                painter.drawLine(
-                    QPointF(cap_x, wrect.top() + 2.0),
-                    QPointF(cap_x, max(wrect.top() + 2.0, float(wrect.bottom()) - 2.0)),
-                )
-
-            painter.setPen(QPen(PLAYHEAD, 1.5))
-            painter.drawLine(QPointF(play_x, wrect.top()), QPointF(play_x, wrect.bottom()))
-        finally:
+            painter.drawPixmap(wrect.topLeft(), unplayed_pm)
             painter.restore()
+
+        painter.setPen(QPen(PLAYHEAD, 1.5))
+        painter.drawLine(QPointF(play_x, wrect.top()), QPointF(play_x, wrect.bottom()))
 
 
 def _sample_columns(envelope: np.ndarray, cols: int) -> np.ndarray:
@@ -640,16 +660,20 @@ class ThumbnailManager(QObject):
                 spec_blob: bytes | None = None
                 from_db = False
                 try:
-                    entry = self._store.get_cached_thumbnail_entry(file_id, mtime_ns)
+                    entry, needs_persist = (
+                        self._store.get_cached_thumbnail_entry_with_status(
+                            file_id, mtime_ns, persist=False
+                        )
+                    )
                     if entry is not None and (not req_spectral or entry[1] is not None):
                         blob, spec_blob = entry
-                        from_db = True
-                    elif path.exists():
+                        from_db = not needs_persist
+                    elif safe_path_exists(path):
                         blob, spec = compute_thumbnail_with_spectral(path)
                         spec_blob = spec or None
                     elif entry is not None:
                         blob, spec_blob = entry
-                        from_db = True
+                        from_db = not needs_persist
                 except Exception:
                     blob = None
                     spec_blob = None
@@ -688,6 +712,7 @@ class ThumbnailManager(QObject):
             if write_buffer and not self._closed:
                 self._flush_batch(list(write_buffer))
             write_buffer.clear()
+            self._store.close_current_thread()
 
     def _flush_batch(self, batch: list[tuple[int, int, bytes, bytes | None]]) -> None:
         if not batch:

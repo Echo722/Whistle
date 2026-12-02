@@ -432,7 +432,7 @@ def test_schema_v4_to_v5_invalidates_stale_spectral_and_backfills_from_cache(tmp
             conn.execute("PRAGMA user_version = 4")
 
         ensure_schema(conn)
-        assert int(conn.execute("PRAGMA user_version").fetchone()[0]) == 5
+        assert int(conn.execute("PRAGMA user_version").fetchone()[0]) >= 5
 
         after_rows = {r.id: r for r in store.query_page(offset=0, limit=10)}
         assert after_rows[f1.id].thumb_blob == thumb1

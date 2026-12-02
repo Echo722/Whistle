@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import QPoint, QPointF, QRectF, Qt, Signal
+import math
+
+import numpy as np
+from PySide6.QtCore import QEvent, QPoint, QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import (
     QColor,
     QFont,
@@ -10,6 +13,7 @@ from PySide6.QtGui import (
     QPainter,
     QPaintEvent,
     QPen,
+    QPixmap,
     QPolygonF,
     QWheelEvent,
 )
@@ -76,6 +80,25 @@ class WaveformWidget(QWidget):
         self._mode: str | None = None
         self._resize_anchor_sec: float = 0.0
         self._pan_start_view: tuple[float, float] | None = None
+        self._peaks_cache_key: tuple | None = None
+        self._unplayed_pixmap: QPixmap | None = None
+        self._played_pixmap: QPixmap | None = None
+        self._small_font: QFont | None = None
+
+    def _invalidate_peaks_cache(self) -> None:
+        self._peaks_cache_key = None
+        self._unplayed_pixmap = None
+        self._played_pixmap = None
+
+    def _get_small_font(self, base: QFont) -> QFont:
+        if self._small_font is None:
+            self._small_font = theme.derived_font(base, -2, min_px=9)
+        return self._small_font
+
+    def changeEvent(self, event: QEvent) -> None:  # noqa: N802
+        super().changeEvent(event)
+        if event.type() in (QEvent.Type.FontChange, QEvent.Type.ApplicationFontChange):
+            self._small_font = None
 
     @property
     def duration(self) -> float:
@@ -102,6 +125,7 @@ class WaveformWidget(QWidget):
         if self._spectral_peaks == enabled:
             return
         self._spectral_peaks = enabled
+        self._invalidate_peaks_cache()
         self.update()
 
     def needs_spectral_data(self) -> bool:
@@ -116,6 +140,7 @@ class WaveformWidget(QWidget):
     def clear(self, message: str = "尚未选择素材") -> None:
         self._overview_peaks = None
         self._detail_peaks = None
+        self._invalidate_peaks_cache()
         self._duration = 0.0
         self._view = (0.0, 1.0)
         self._selection = None
@@ -130,6 +155,7 @@ class WaveformWidget(QWidget):
     def set_loading(self, duration: float, message: str = "正在读取波形…") -> None:
         self._overview_peaks = None
         self._detail_peaks = None
+        self._invalidate_peaks_cache()
         self._duration = max(0.0, duration)
         self._view = (0.0, self._duration) if self._duration > 0 else (0.0, 1.0)
         self._selection = None
@@ -142,6 +168,7 @@ class WaveformWidget(QWidget):
         self.update()
 
     def set_peaks(self, peak_data: PeakData | None, *, message: str = "") -> None:
+        self._invalidate_peaks_cache()
         if peak_data is None:
             self._overview_peaks = None
             self._detail_peaks = None
@@ -335,7 +362,7 @@ class WaveformWidget(QWidget):
 
         if peaks is not None:
             painter.setPen(QPen(MUTED))
-            font = theme.derived_font(painter.font(), -2, min_px=9)
+            font = self._get_small_font(painter.font())
             painter.setFont(font)
             hint_h = max(14.0, float(painter.fontMetrics().height() + 2))
             hint = self._state_text
@@ -384,7 +411,7 @@ class WaveformWidget(QWidget):
 
     def _paint_ruler(self, painter: QPainter, rect: QRectF) -> None:
         painter.setPen(QPen(MUTED))
-        font = theme.derived_font(painter.font(), -2, min_px=9)
+        font = self._get_small_font(painter.font())
         painter.setFont(font)
         v0, v1 = self._view if self._duration > 0 else (0.0, 1.0)
         span = max(v1 - v0, 1e-9)
@@ -398,102 +425,213 @@ class WaveformWidget(QWidget):
             painter.drawText(QPointF(align_x, rect.top() - 4), label)
         painter.drawLine(QPointF(rect.left(), rect.top()), QPointF(rect.right(), rect.top()))
 
-    def _paint_peaks(self, painter: QPainter, rect: QRectF, data: PeakData) -> None:
-        channels = data.channel_count
-        lane_height = rect.height() / max(channels, 1)
-        buckets = data.points
+    def _ensure_peaks_pixmap(
+        self, rect: QRectF, data: PeakData, dpr: float, *, played: bool
+    ) -> QPixmap:
         v0, v1 = self._view
-        d0 = data.start_seconds
-        d1 = data.end_seconds if data.end_seconds > d0 else self._duration
-        d_span = max(d1 - d0, 1e-9)
+        w_int = max(1, int(round(rect.width())))
+        h_int = max(1, int(round(rect.height())))
+        cache_key = (
+            id(data),
+            data.points,
+            data.start_seconds,
+            data.end_seconds,
+            round(v0, 6),
+            round(v1, 6),
+            w_int,
+            h_int,
+            round(dpr, 3),
+            bool(self._spectral_peaks),
+        )
+        if self._peaks_cache_key != cache_key:
+            self._peaks_cache_key = cache_key
+            self._unplayed_pixmap = None
+            self._played_pixmap = None
+
+        if played:
+            if self._played_pixmap is None:
+                self._played_pixmap = self._render_peaks_pixmap(
+                    rect.size(), data, dpr=dpr, played=True
+                )
+            return self._played_pixmap
+        if self._unplayed_pixmap is None:
+            self._unplayed_pixmap = self._render_peaks_pixmap(
+                rect.size(), data, dpr=dpr, played=False
+            )
+        return self._unplayed_pixmap
+
+    def _render_peaks_pixmap(
+        self, size, data: PeakData, *, dpr: float, played: bool
+    ) -> QPixmap:
+        w = max(1.0, float(size.width()))
+        h = max(1.0, float(size.height()))
+        px_w = max(1, int(round(w * dpr)))
+        px_h = max(1, int(round(h * dpr)))
+        pm = QPixmap(px_w, px_h)
+        pm.setDevicePixelRatio(dpr)
+        pm.fill(Qt.GlobalColor.transparent)
+
+        p = QPainter()
+        if not p.begin(pm):
+            return pm
+        try:
+            p.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+            channels = data.channel_count
+            lane_height = h / max(channels, 1)
+            buckets = data.points
+            v0, v1 = self._view
+            v_span = max(v1 - v0, 1e-9)
+            d0 = data.start_seconds
+            d1 = data.end_seconds if data.end_seconds > d0 else self._duration
+            d_span = max(d1 - d0, 1e-9)
+
+            i_start = max(0, int(((v0 - d0) / d_span) * buckets) - 1)
+            i_end = min(buckets, int(((v1 - d0) / d_span) * buckets) + 2)
+            if i_end <= i_start:
+                return pm
+
+            use_spectral = (
+                self._spectral_peaks
+                and data.spectral is not None
+                and data.spectral.shape == (channels, buckets, 2)
+            )
+            normal_lut, played_lut = spectral_color_luts() if use_spectral else (None, None)
+            lut = played_lut if played else normal_lut
+            solid_color = PEAK_PLAYED if played else PEAK
+            pen_w = 1.0 / dpr
+
+            b_float_start = ((v0 - d0) / d_span) * buckets
+            b_float_span = (v_span / d_span) * buckets
+            downsample_cols = b_float_span > px_w
+
+            for ch in range(channels):
+                top = lane_height * ch
+                mid = top + lane_height / 2.0
+                amp = max(lane_height / 2.0 - 6.0, 4.0)
+                p.setPen(QPen(ZERO, pen_w))
+                p.drawLine(QPointF(0.0, mid), QPointF(w, mid))
+
+                ch_peaks = data.peaks[ch]
+                if downsample_cols:
+                    ch_spec = (
+                        data.spectral[ch]
+                        if (use_spectral and data.spectral is not None and lut is not None)
+                        else None
+                    )
+                    last_key: tuple[int, int] | None = None
+                    if ch_spec is None:
+                        p.setPen(QPen(solid_color, pen_w))
+                    for col in range(px_w):
+                        b0 = int(math.floor(b_float_start + (col / px_w) * b_float_span))
+                        b1 = int(math.ceil(b_float_start + ((col + 1) / px_w) * b_float_span))
+                        b0 = max(i_start, min(i_end - 1, b0))
+                        b1 = max(b0 + 1, min(i_end, b1))
+                        seg = ch_peaks[b0:b1]
+                        if seg.shape[0] <= 0:
+                            continue
+                        pmin = float(seg[:, 0].min())
+                        pmax = float(seg[:, 1].max())
+                        if ch_spec is not None and lut is not None:
+                            abs_col = np.maximum(np.abs(seg[:, 0]), np.abs(seg[:, 1]))
+                            best_i = b0 + int(np.argmax(abs_col))
+                            h_idx = int(ch_spec[best_i, 0]) >> 2
+                            t_idx = int(ch_spec[best_i, 1]) >> 5
+                            key = (h_idx, t_idx)
+                            if key != last_key:
+                                last_key = key
+                                p.setPen(QPen(lut[h_idx][t_idx], pen_w))
+                        xf = (col + 0.5) / dpr
+                        y_max = mid - pmax * amp
+                        y_min = mid - pmin * amp
+                        if abs(y_min - y_max) < 1.0:
+                            p.drawLine(QPointF(xf, mid), QPointF(xf + pen_w, mid))
+                        else:
+                            p.drawLine(QPointF(xf, y_max), QPointF(xf, y_min))
+                elif use_spectral and data.spectral is not None and lut is not None:
+                    ch_spec = data.spectral[ch]
+                    last_key = None
+                    cur_color = solid_color
+                    for i in range(i_start, i_end):
+                        b_start_sec = d0 + (d_span * i) / buckets
+                        b_end_sec = d0 + (d_span * (i + 1)) / buckets
+                        x0 = ((b_start_sec - v0) / v_span) * w
+                        x1 = ((b_end_sec - v0) / v_span) * w
+                        if x1 < 0.0 or x0 > w:
+                            continue
+                        x0 = max(0.0, x0)
+                        x1 = min(w, x1)
+                        h_idx = int(ch_spec[i, 0]) >> 2
+                        t_idx = int(ch_spec[i, 1]) >> 5
+                        key = (h_idx, t_idx)
+                        if key != last_key:
+                            last_key = key
+                            cur_color = lut[h_idx][t_idx]
+                            p.setPen(QPen(cur_color, pen_w))
+                        pmin = float(ch_peaks[i, 0])
+                        pmax = float(ch_peaks[i, 1])
+                        y_max = mid - pmax * amp
+                        y_min = mid - pmin * amp
+                        bw = x1 - x0
+                        if abs(y_min - y_max) < 1.0:
+                            p.drawLine(QPointF(x0, mid), QPointF(max(x0 + 1.0, x1), mid))
+                        elif bw >= 1.5:
+                            p.fillRect(QRectF(x0, y_max, bw, max(1.0, y_min - y_max)), cur_color)
+                        else:
+                            p.drawLine(QPointF(x0, y_max), QPointF(x0, y_min))
+                else:
+                    p.setPen(QPen(solid_color, pen_w))
+                    for i in range(i_start, i_end):
+                        b_start_sec = d0 + (d_span * i) / buckets
+                        b_end_sec = d0 + (d_span * (i + 1)) / buckets
+                        x0 = ((b_start_sec - v0) / v_span) * w
+                        x1 = ((b_end_sec - v0) / v_span) * w
+                        if x1 < 0.0 or x0 > w:
+                            continue
+                        x0 = max(0.0, x0)
+                        x1 = min(w, x1)
+                        pmin = float(ch_peaks[i, 0])
+                        pmax = float(ch_peaks[i, 1])
+                        y_max = mid - pmax * amp
+                        y_min = mid - pmin * amp
+                        bw = x1 - x0
+                        if abs(y_min - y_max) < 1.0:
+                            p.drawLine(QPointF(x0, mid), QPointF(max(x0 + 1.0, x1), mid))
+                        elif bw >= 2.0:
+                            p.drawLine(QPointF(x0, y_max), QPointF(x0, y_min))
+                            p.drawLine(QPointF(x0, y_max), QPointF(x1, y_max))
+                            p.drawLine(QPointF(x0, y_min), QPointF(x1, y_min))
+                        else:
+                            p.drawLine(QPointF(x0, y_max), QPointF(x0, y_min))
+        finally:
+            p.end()
+        return pm
+
+    def _paint_peaks(self, painter: QPainter, rect: QRectF, data: PeakData) -> None:
+        dev = painter.device()
+        dpr = max(1.0, float(dev.devicePixelRatioF())) if dev is not None else 1.0
         played_x = (
             self._time_to_x(self._playback_sec, rect)
             if self._playback_sec is not None and self._duration > 0
             else -1.0
         )
-
-        # Map visible view slice directly to bucket range for fast zoomed rendering.
-        i_start = max(0, int(((v0 - d0) / d_span) * buckets) - 1)
-        i_end = min(buckets, int(((v1 - d0) / d_span) * buckets) + 2)
-        if i_end <= i_start:
-            return
-
-        use_spectral = (
-            self._spectral_peaks
-            and data.spectral is not None
-            and data.spectral.shape == (channels, buckets, 2)
-        )
-        normal_lut, played_lut = spectral_color_luts() if use_spectral else (None, None)
-
-        for ch in range(channels):
-            top = rect.top() + lane_height * ch
-            mid = top + lane_height / 2.0
-            amp = max(lane_height / 2.0 - 6.0, 4.0)
-            painter.setPen(QPen(ZERO, 1))
-            painter.drawLine(QPointF(rect.left(), mid), QPointF(rect.right(), mid))
-
-            ch_peaks = data.peaks[ch]
-            if use_spectral and data.spectral is not None and normal_lut is not None and played_lut is not None:
-                ch_spec = data.spectral[ch]
-                last_spec_key: tuple[int, int, bool] | None = None
-                cur_color = PEAK
-                for i in range(i_start, i_end):
-                    b_start_sec = d0 + (d_span * i) / buckets
-                    b_end_sec = d0 + (d_span * (i + 1)) / buckets
-                    x0 = self._time_to_x(b_start_sec, rect)
-                    x1 = self._time_to_x(b_end_sec, rect)
-                    if x1 < rect.left() or x0 > rect.right():
-                        continue
-                    x0 = max(rect.left(), x0)
-                    x1 = min(rect.right(), x1)
-                    is_played = played_x > rect.left() and x0 <= played_x
-                    h_idx = int(ch_spec[i, 0]) >> 2
-                    t_idx = int(ch_spec[i, 1]) >> 5
-                    spec_key = (h_idx, t_idx, is_played)
-                    if spec_key != last_spec_key:
-                        last_spec_key = spec_key
-                        cur_color = (played_lut if is_played else normal_lut)[h_idx][t_idx]
-                        painter.setPen(QPen(cur_color, 1))
-                    pmin = float(ch_peaks[i, 0])
-                    pmax = float(ch_peaks[i, 1])
-                    y_max = mid - pmax * amp
-                    y_min = mid - pmin * amp
-                    w = x1 - x0
-                    if abs(y_min - y_max) < 1.0:
-                        painter.drawLine(QPointF(x0, mid), QPointF(max(x0 + 1.0, x1), mid))
-                    elif w >= 1.5:
-                        painter.fillRect(QRectF(x0, y_max, w, max(1.0, y_min - y_max)), cur_color)
-                    else:
-                        painter.drawLine(QPointF(x0, y_max), QPointF(x0, y_min))
-            else:
-                last_played = False
-                painter.setPen(QPen(PEAK, 1))
-                for i in range(i_start, i_end):
-                    b_start_sec = d0 + (d_span * i) / buckets
-                    b_end_sec = d0 + (d_span * (i + 1)) / buckets
-                    x0 = self._time_to_x(b_start_sec, rect)
-                    x1 = self._time_to_x(b_end_sec, rect)
-                    if x1 < rect.left() or x0 > rect.right():
-                        continue
-                    x0 = max(rect.left(), x0)
-                    x1 = min(rect.right(), x1)
-                    is_played = played_x > rect.left() and x0 <= played_x
-                    if is_played != last_played:
-                        last_played = is_played
-                        painter.setPen(QPen(PEAK_PLAYED if is_played else PEAK, 1))
-                    pmin = float(ch_peaks[i, 0])
-                    pmax = float(ch_peaks[i, 1])
-                    y_max = mid - pmax * amp
-                    y_min = mid - pmin * amp
-                    w = x1 - x0
-                    if abs(y_min - y_max) < 1.0:
-                        painter.drawLine(QPointF(x0, mid), QPointF(max(x0 + 1.0, x1), mid))
-                    elif w >= 2.0:
-                        painter.drawLine(QPointF(x0, y_max), QPointF(x0, y_min))
-                        painter.drawLine(QPointF(x0, y_max), QPointF(x1, y_max))
-                        painter.drawLine(QPointF(x0, y_min), QPointF(x1, y_min))
-                    else:
-                        painter.drawLine(QPointF(x0, y_max), QPointF(x0, y_min))
+        if played_x <= rect.left():
+            unplayed_pm = self._ensure_peaks_pixmap(rect, data, dpr, played=False)
+            painter.drawPixmap(rect.topLeft(), unplayed_pm)
+        elif played_x >= rect.right():
+            played_pm = self._ensure_peaks_pixmap(rect, data, dpr, played=True)
+            painter.drawPixmap(rect.topLeft(), played_pm)
+        else:
+            played_pm = self._ensure_peaks_pixmap(rect, data, dpr, played=True)
+            unplayed_pm = self._ensure_peaks_pixmap(rect, data, dpr, played=False)
+            split_w = max(0.0, played_x - rect.left())
+            painter.save()
+            painter.setClipRect(QRectF(rect.left(), rect.top(), split_w, rect.height()))
+            painter.drawPixmap(rect.topLeft(), played_pm)
+            painter.setClipRect(
+                QRectF(played_x, rect.top(), max(0.0, rect.right() - played_x), rect.height())
+            )
+            painter.drawPixmap(rect.topLeft(), unplayed_pm)
+            painter.restore()
 
     def _paint_highlight_range(self, painter: QPainter, rect: QRectF) -> None:
         if self._highlight_range is None or self._duration <= 0:
@@ -510,7 +648,7 @@ class WaveformWidget(QWidget):
         painter.drawLine(QPointF(band.left(), band.top()), QPointF(band.left(), band.bottom()))
         painter.drawLine(QPointF(band.right(), band.top()), QPointF(band.right(), band.bottom()))
         if self._highlight_label:
-            font = theme.derived_font(painter.font(), -2, min_px=9)
+            font = self._get_small_font(painter.font())
             painter.setFont(font)
             label_rect = QRectF(band.left() + 4, rect.top() + 3, max(band.width() - 8, 90.0), 15)
             painter.setPen(QPen(HIGHLIGHT_EDGE))
