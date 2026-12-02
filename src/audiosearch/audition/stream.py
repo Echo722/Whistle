@@ -10,7 +10,6 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
-import soundfile as sf
 
 from audiosearch.audioio.decode import open_audio_file
 from audiosearch.audioio.resample import _design, _ratio
@@ -146,6 +145,16 @@ class FractionalResampler:
         # Seed with 1 zero sample at index 0 so index 1 corresponds to input sample 0.
         self._buf = np.zeros((1, channels), dtype=np.float32)
         self._pos = 1.0
+
+    @property
+    def is_idle(self) -> bool:
+        return self._buf.shape[0] <= 1 and abs(self._pos - 1.0) < 1e-9
+
+    def seed_last_sample(self, block: np.ndarray) -> None:
+        """Keep the last passthrough frame seeded so live varispeed switches start seamlessly."""
+        if block.shape[0] > 0:
+            self._buf = np.ascontiguousarray(block[-1:], dtype=np.float32).copy()
+            self._pos = 1.0
 
     def set_speed(self, speed: float) -> None:
         """Update playback speed ratio in-place without dropping buffered state."""
@@ -725,9 +734,19 @@ class StreamingPlayer:
                                 ):
                                     return
                                 pass_orig_sec += tail.shape[0] * tail_rate
-                        resampler.set_speed(eff_speed)
-                        out = resampler.process(raw, eof=hit_bound)
-                        orig_sec_per_frame = eff_speed / self._target_rate
+                        if (
+                            src_rate == self._target_rate
+                            and abs(eff_speed - 1.0) < 1e-6
+                            and resampler.is_idle
+                        ):
+                            out = np.ascontiguousarray(raw, dtype=np.float32)
+                            if out.shape[0] > 0:
+                                resampler.seed_last_sample(out)
+                            orig_sec_per_frame = 1.0 / self._target_rate
+                        else:
+                            resampler.set_speed(eff_speed)
+                            out = resampler.process(raw, eof=hit_bound)
+                            orig_sec_per_frame = eff_speed / self._target_rate
                     else:
                         resampler.set_speed(pitch_ratio)
                         mid = resampler.process(raw, eof=hit_bound)
@@ -764,51 +783,58 @@ class StreamingPlayer:
                             on_ready(gen, start_seconds)
 
                     if hit_bound:
+                        loop_now = False
+                        sel_now: tuple[float, float] | None = None
                         with self._cond:
                             if gen != self._generation:
                                 return
                             loop_now = self._loop
                             sel_now = self._selection
-                            if loop_now:
-                                loop_start_sec = sel_now[0] if sel_now is not None else 0.0
-                                cur_frame = min(
-                                    max(int(round(loop_start_sec * src_rate)), 0),
-                                    max(total_frames - 1, 0),
-                                )
-                                handle.seek(cur_frame)
-                                resampler = FractionalResampler(
-                                    src_rate, self._target_rate, channels, speed=1.0
-                                )
-                                wsola.reset()
-                                pass_orig_sec = cur_frame / src_rate
-                                is_first_chunk = True
-                                continue
-                            self._decode_eof = True
+                            if not loop_now:
+                                self._decode_eof = True
+                        if loop_now:
+                            loop_start_sec = sel_now[0] if sel_now is not None else 0.0
+                            cur_frame = min(
+                                max(int(round(loop_start_sec * src_rate)), 0),
+                                max(total_frames - 1, 0),
+                            )
+                            handle.seek(cur_frame)
+                            resampler = FractionalResampler(
+                                src_rate, self._target_rate, channels, speed=1.0
+                            )
+                            wsola.reset()
+                            pass_orig_sec = cur_frame / src_rate
+                            is_first_chunk = True
+                            continue
                         # Wait until playback finishes or user toggles Loop ON before EOF finishes.
                         restarted_loop = False
+                        sel_restart: tuple[float, float] | None = None
                         while not stop_event.is_set() and not self._closed:
                             with self._cond:
                                 if gen != self._generation or self._state == "finished":
                                     break
                                 if self._loop:
-                                    loop_start_sec = (
-                                        self._selection[0] if self._selection is not None else 0.0
-                                    )
-                                    cur_frame = min(
-                                        max(int(round(loop_start_sec * src_rate)), 0),
-                                        max(total_frames - 1, 0),
-                                    )
-                                    handle.seek(cur_frame)
-                                    resampler = FractionalResampler(
-                                        src_rate, self._target_rate, channels, speed=1.0
-                                    )
-                                    wsola.reset()
-                                    pass_orig_sec = cur_frame / src_rate
+                                    sel_restart = self._selection
                                     self._decode_eof = False
                                     restarted_loop = True
                                     break
                                 self._cond.wait(timeout=0.05)
                         if restarted_loop:
+                            loop_start_sec = (
+                                sel_restart[0] if sel_restart is not None else 0.0
+                            )
+                            cur_frame = min(
+                                max(int(round(loop_start_sec * src_rate)), 0),
+                                max(total_frames - 1, 0),
+                            )
+                            handle.seek(cur_frame)
+                            if stop_event.is_set() or self._closed:
+                                return
+                            resampler = FractionalResampler(
+                                src_rate, self._target_rate, channels, speed=1.0
+                            )
+                            wsola.reset()
+                            pass_orig_sec = cur_frame / src_rate
                             is_first_chunk = True
                             continue
                         break

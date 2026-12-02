@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import sqlite3
 import subprocess
 import sys
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -15,10 +17,8 @@ from PySide6.QtCore import (
     QObject,
     QPointF,
     QRectF,
-    QRunnable,
     QSize,
     Qt,
-    QThreadPool,
     QTimer,
     Signal,
     Slot,
@@ -103,13 +103,6 @@ from audiosearch.browser.reaper_shortcuts import default_reaper_ini_path
 from audiosearch.browser.reaper_shortcuts_dialog import ReaperShortcutsImportDialog
 from audiosearch.browser.reaper_spot import ReaperSpotClient
 from audiosearch.browser.runtime_paths import is_frozen
-from audiosearch.browser.update_dialog import UpdateDialog
-from audiosearch.browser.updater import (
-    UpdateCheckResult,
-    check_for_updates,
-    effective_version,
-    mark_patch_boot_healthy,
-)
 from audiosearch.browser.settings import (
     BrowserSettings,
     load_settings,
@@ -128,10 +121,18 @@ from audiosearch.browser.title_bar import (
     apply_win32_frameless_style,
     handle_win32_native_event,
 )
+from audiosearch.browser.update_dialog import UpdateDialog
+from audiosearch.browser.updater import (
+    UpdateCheckResult,
+    check_for_updates,
+    effective_version,
+    mark_patch_boot_healthy,
+)
 from audiosearch.browser.waveform_delegate import ThumbnailManager
 from audiosearch.browser.waveform_widget import WaveformWidget
-from audiosearch.library.duplicates import DuplicateProgress, DuplicateScanReport, DuplicateScanner
+from audiosearch.library.duplicates import DuplicateProgress, DuplicateScanner, DuplicateScanReport
 from audiosearch.library.peaks import (
+    PeakCancelledError,
     PeakData,
     compute_file_peaks,
     peaks_to_thumbnail,
@@ -139,7 +140,12 @@ from audiosearch.library.peaks import (
 )
 from audiosearch.library.scanner import LibraryScanner, ScanProgress, ScanReport
 from audiosearch.library.search_syntax import extract_absolute_path_query
-from audiosearch.library.store import FileRecord, LibraryStore, QueryFilter
+from audiosearch.library.store import (
+    FileRecord,
+    LibraryStore,
+    QueryFilter,
+    safe_path_exists,
+)
 from audiosearch.library.ucs import parse_ucs_filename
 
 OVERVIEW_POINTS = 2048
@@ -247,179 +253,277 @@ class _NavHistoryEntry:
     collection_ctx: _CollectionBrowseContext | None = None
 
 
-class _QueryTask(QRunnable):
-    def __init__(
+class _QueryWorker:
+    """Dedicated single-thread latest-wins query runner with SQLite interrupt cancellation."""
+
+    def __init__(self, store: LibraryStore, signals: _QuerySignals) -> None:
+        self._store = store
+        self._signals = signals
+        self._cond = threading.Condition()
+        self._pending: tuple[int, tuple, int | None, bool] | None = None
+        self._latest_gen = 0
+        self._active_cancel: threading.Event | None = None
+        self._active_conn: sqlite3.Connection | None = None
+        self._stop = False
+        self._thread: threading.Thread | None = None
+
+    @staticmethod
+    def _interrupt_conn(conn: sqlite3.Connection | None) -> None:
+        if conn is not None:
+            try:
+                conn.interrupt()
+            except sqlite3.Error:
+                pass
+
+    def _ensure_thread_locked(self) -> None:
+        if self._thread is None:
+            self._thread = threading.Thread(
+                target=self._run, name="WhistleQueryWorker", daemon=True
+            )
+            self._thread.start()
+
+    def submit(
         self,
-        store: LibraryStore,
         generation: int,
         params: tuple[str, int | None, int | None, str, bool, str, bool, QueryFilter],
-        signals: _QuerySignals,
         *,
         reveal_file_id: int | None = None,
-        cancel_event: threading.Event | None = None,
+        record_history: bool = False,
     ) -> None:
-        super().__init__()
-        self._store = store
-        self._generation = generation
-        self._params = params
-        self._signals = signals
-        self._reveal_file_id = reveal_file_id
-        self._cancel_event = cancel_event
+        conn_to_interrupt: sqlite3.Connection | None = None
+        with self._cond:
+            if self._stop or generation < self._latest_gen:
+                return
+            self._latest_gen = max(self._latest_gen, generation)
+            if self._active_cancel is not None:
+                self._active_cancel.set()
+            conn_to_interrupt = self._active_conn
+            self._pending = (generation, params, reveal_file_id, bool(record_history))
+            self._ensure_thread_locked()
+            self._cond.notify()
+        self._interrupt_conn(conn_to_interrupt)
 
-    def _cancelled(self) -> bool:
-        return self._cancel_event is not None and self._cancel_event.is_set()
+    def begin_shutdown(self) -> threading.Thread | None:
+        conn_to_interrupt: sqlite3.Connection | None = None
+        with self._cond:
+            self._stop = True
+            self._pending = None
+            if self._active_cancel is not None:
+                self._active_cancel.set()
+            conn_to_interrupt = self._active_conn
+            th = self._thread
+            self._cond.notify_all()
+        self._interrupt_conn(conn_to_interrupt)
+        return th
 
-    @Slot()
-    def run(self) -> None:
-        if self._cancelled():
-            return
-        query, root_id, folder_id, rel_path, include_sub, sort_col, sort_asc, filters = self._params
-        try:
-            folders: list[tuple[Any, str, bool]] = []
-            if not include_sub and root_id is not None:
-                root_obj = self._store.get_root(root_id)
-                root_path = root_obj.path if root_obj is not None else ""
-                root_online = root_obj.is_online if root_obj is not None else False
-                for f in self._store.list_folders(root_id, parent_id=folder_id):
-                    if self._cancelled():
-                        return
-                    full = str(Path(root_path) / Path(f.rel_path)) if root_path else f.rel_path
-                    is_on = root_online and Path(full).exists()
-                    if filters is not None and filters.online_only and not is_on:
-                        continue
-                    folders.append((f, full, is_on))
-                if sort_col == "filename" and not sort_asc:
-                    folders.reverse()
-            elif (
-                not include_sub
-                and filters is not None
-                and filters.collection_id is not None
-                and filters.collection_direct_only
-            ):
-                root_cache: dict[int, Any] = {}
-                for cf in self._store.list_collection_folders(int(filters.collection_id)):
-                    if self._cancelled():
-                        return
-                    if cf.root_id not in root_cache:
-                        root_cache[cf.root_id] = self._store.get_root(cf.root_id)
-                    root_obj = root_cache[cf.root_id]
-                    root_path = root_obj.path if root_obj is not None else cf.root_path
-                    root_online = (
-                        root_obj.is_online if root_obj is not None else Path(root_path).exists()
+    def _execute_query(
+        self,
+        params: tuple[str, int | None, int | None, str, bool, str, bool, QueryFilter],
+        reveal_file_id: int | None,
+        record_history: bool,
+        cancel_ev: threading.Event,
+    ) -> tuple[int, list[FileRecord], list[tuple[Any, str, bool]], Any] | None:
+        query, root_id, folder_id, rel_path, include_sub, sort_col, sort_asc, filters = params
+        folders: list[tuple[Any, str, bool]] = []
+        if not include_sub and root_id is not None:
+            root_obj = self._store.get_root(root_id)
+            root_path = root_obj.path if root_obj is not None else ""
+            root_online = root_obj.is_online if root_obj is not None else False
+            for f in self._store.list_folders(root_id, parent_id=folder_id):
+                if cancel_ev.is_set():
+                    return None
+                full = str(Path(root_path) / Path(f.rel_path)) if root_path else f.rel_path
+                is_on = root_online and safe_path_exists(full)
+                if filters is not None and filters.online_only and not is_on:
+                    continue
+                folders.append((f, full, is_on))
+            if sort_col == "filename" and not sort_asc:
+                folders.reverse()
+        elif (
+            not include_sub
+            and filters is not None
+            and filters.collection_id is not None
+            and filters.collection_direct_only
+        ):
+            root_cache: dict[int, Any] = {}
+            for cf in self._store.list_collection_folders(int(filters.collection_id)):
+                if cancel_ev.is_set():
+                    return None
+                if cf.root_id not in root_cache:
+                    root_cache[cf.root_id] = self._store.get_root(cf.root_id)
+                root_obj = root_cache[cf.root_id]
+                root_path = root_obj.path if root_obj is not None else cf.root_path
+                root_online = (
+                    root_obj.is_online if root_obj is not None else safe_path_exists(root_path)
+                )
+                full = (
+                    str(Path(root_path) / Path(cf.folder_rel_path))
+                    if cf.folder_rel_path and root_path
+                    else (cf.folder_rel_path or root_path)
+                )
+                is_on = root_online and bool(full) and safe_path_exists(full)
+                if filters.online_only and not is_on:
+                    continue
+                file_count = 0
+                if cf.folder_id is not None:
+                    f_obj = self._store.get_folder(cf.folder_id)
+                    file_count = int(f_obj.file_count) if f_obj is not None else 0
+                elif root_obj is not None:
+                    file_count = int(root_obj.file_count)
+                folders.append(
+                    (
+                        MountedFolderNode(
+                            id=cf.folder_id,
+                            root_id=cf.root_id,
+                            parent_id=None,
+                            rel_path=cf.folder_rel_path,
+                            name=cf.label,
+                            file_count=file_count,
+                            collection_entry_id=cf.id,
+                            collection_id=cf.collection_id,
+                        ),
+                        full,
+                        is_on,
                     )
-                    full = (
-                        str(Path(root_path) / Path(cf.folder_rel_path))
-                        if cf.folder_rel_path and root_path
-                        else (cf.folder_rel_path or root_path)
-                    )
-                    is_on = root_online and bool(full) and Path(full).exists()
-                    if filters.online_only and not is_on:
-                        continue
-                    file_count = 0
-                    if cf.folder_id is not None:
-                        f_obj = self._store.get_folder(cf.folder_id)
-                        file_count = int(f_obj.file_count) if f_obj is not None else 0
-                    elif root_obj is not None:
-                        file_count = int(root_obj.file_count)
-                    folders.append(
-                        (
-                            MountedFolderNode(
-                                id=cf.folder_id,
-                                root_id=cf.root_id,
-                                parent_id=None,
-                                rel_path=cf.folder_rel_path,
-                                name=cf.label,
-                                file_count=file_count,
-                                collection_entry_id=cf.id,
-                                collection_id=cf.collection_id,
-                            ),
-                            full,
-                            is_on,
+                )
+            if sort_col == "filename" and not sort_asc:
+                folders.reverse()
+        if cancel_ev.is_set():
+            return None
+        total = self._store.query_count(
+            query=query,
+            root_id=root_id,
+            folder_id=folder_id,
+            folder_rel_path=rel_path,
+            include_subfolders=include_sub,
+            filters=filters,
+        )
+        if cancel_ev.is_set():
+            return None
+        first_page = self._store.query_page(
+            offset=0,
+            limit=PAGE_SIZE,
+            query=query,
+            root_id=root_id,
+            folder_id=folder_id,
+            folder_rel_path=rel_path,
+            include_subfolders=include_sub,
+            sort_column=sort_col,
+            sort_asc=sort_asc,
+            filters=filters,
+            total_count=total,
+        )
+        reveal_payload: tuple[int, int, dict[int, list[FileRecord]]] | None = None
+        if reveal_file_id is not None and not cancel_ev.is_set():
+            target_id = int(reveal_file_id)
+            file_pos: int | None = None
+            for idx, rec in enumerate(first_page):
+                if rec.id == target_id:
+                    file_pos = idx
+                    break
+            extra_pages: dict[int, list[FileRecord]] = {}
+            if file_pos is None and not cancel_ev.is_set():
+                file_pos = self._store.query_file_position(
+                    target_id,
+                    query=query,
+                    root_id=root_id,
+                    folder_id=folder_id,
+                    folder_rel_path=rel_path,
+                    include_subfolders=include_sub,
+                    sort_column=sort_col,
+                    sort_asc=sort_asc,
+                    filters=filters,
+                )
+                if file_pos is not None and not cancel_ev.is_set():
+                    page_idx = file_pos // PAGE_SIZE
+                    if page_idx > 0:
+                        target_page = self._store.query_page(
+                            offset=page_idx * PAGE_SIZE,
+                            limit=PAGE_SIZE,
+                            query=query,
+                            root_id=root_id,
+                            folder_id=folder_id,
+                            folder_rel_path=rel_path,
+                            include_subfolders=include_sub,
+                            sort_column=sort_col,
+                            sort_asc=sort_asc,
+                            filters=filters,
+                            total_count=total,
                         )
-                    )
-                if sort_col == "filename" and not sort_asc:
-                    folders.reverse()
-            if self._cancelled():
-                return
-            total = self._store.query_count(
-                query=query,
-                root_id=root_id,
-                folder_id=folder_id,
-                folder_rel_path=rel_path,
-                include_subfolders=include_sub,
-                filters=filters,
+                        extra_pages[page_idx] = target_page
+            if file_pos is not None:
+                reveal_payload = (target_id, file_pos, extra_pages)
+        if record_history and query.strip() and not cancel_ev.is_set():
+            self._store.record_search_history(
+                query.strip(), mode="keyword", result_count=total
             )
-            if self._cancelled():
-                return
-            first_page = self._store.query_page(
-                offset=0,
-                limit=PAGE_SIZE,
-                query=query,
-                root_id=root_id,
-                folder_id=folder_id,
-                folder_rel_path=rel_path,
-                include_subfolders=include_sub,
-                sort_column=sort_col,
-                sort_asc=sort_asc,
-                filters=filters,
-                total_count=total,
-            )
-            reveal_payload: tuple[int, int, dict[int, list[FileRecord]]] | None = None
-            if self._reveal_file_id is not None and not self._cancelled():
-                target_id = int(self._reveal_file_id)
-                file_pos: int | None = None
-                for idx, rec in enumerate(first_page):
-                    if rec.id == target_id:
-                        file_pos = idx
-                        break
-                extra_pages: dict[int, list[FileRecord]] = {}
-                if file_pos is None and not self._cancelled():
-                    file_pos = self._store.query_file_position(
-                        target_id,
-                        query=query,
-                        root_id=root_id,
-                        folder_id=folder_id,
-                        folder_rel_path=rel_path,
-                        include_subfolders=include_sub,
-                        sort_column=sort_col,
-                        sort_asc=sort_asc,
-                        filters=filters,
-                    )
-                    if file_pos is not None and not self._cancelled():
-                        page_idx = file_pos // PAGE_SIZE
-                        if page_idx > 0:
-                            target_page = self._store.query_page(
-                                offset=page_idx * PAGE_SIZE,
-                                limit=PAGE_SIZE,
-                                query=query,
-                                root_id=root_id,
-                                folder_id=folder_id,
-                                folder_rel_path=rel_path,
-                                include_subfolders=include_sub,
-                                sort_column=sort_col,
-                                sort_asc=sort_asc,
-                                filters=filters,
-                                total_count=total,
-                            )
-                            extra_pages[page_idx] = target_page
-                if file_pos is not None:
-                    reveal_payload = (target_id, file_pos, extra_pages)
-        except Exception as exc:
-            if self._cancelled():
-                return
-            try:
-                self._signals.failed.emit(self._generation, str(exc))
-            except RuntimeError:
-                pass
-            return
-        if self._cancelled():
-            return
+        return total, first_page, folders, reveal_payload
+
+    def _run(self) -> None:
         try:
-            self._signals.finished.emit(
-                self._generation, total, first_page, folders, self._params, reveal_payload
-            )
-        except RuntimeError:
-            pass
+            while True:
+                with self._cond:
+                    while self._pending is None and not self._stop:
+                        self._cond.wait()
+                    if self._stop:
+                        return
+                    gen, params, reveal_id, rec_hist = self._pending
+                    self._pending = None
+                    if gen < self._latest_gen:
+                        continue
+                    cancel_ev = threading.Event()
+                    self._active_cancel = cancel_ev
+                    self._active_conn = self._store._conn()
+
+                result = None
+                err_msg: str | None = None
+                for attempt in range(2):
+                    try:
+                        result = self._execute_query(params, reveal_id, rec_hist, cancel_ev)
+                        err_msg = None
+                        break
+                    except sqlite3.OperationalError as exc:
+                        is_interrupted = "interrupted" in str(exc).lower()
+                        with self._cond:
+                            stale = (
+                                self._stop
+                                or gen < self._latest_gen
+                                or cancel_ev.is_set()
+                            )
+                        if stale:
+                            err_msg = None
+                            break
+                        if is_interrupted and attempt == 0:
+                            continue
+                        err_msg = str(exc)
+                        break
+                    except Exception as exc:
+                        err_msg = str(exc)
+                        break
+
+                with self._cond:
+                    if self._active_cancel is cancel_ev:
+                        self._active_cancel = None
+                    self._active_conn = None
+                    stale = self._stop or gen < self._latest_gen or cancel_ev.is_set()
+
+                if stale:
+                    continue
+                if err_msg is not None:
+                    try:
+                        self._signals.failed.emit(gen, err_msg)
+                    except RuntimeError:
+                        return
+                elif result is not None:
+                    total, first_page, folders, reveal_payload = result
+                    try:
+                        self._signals.finished.emit(
+                            gen, total, first_page, folders, params, reveal_payload
+                        )
+                    except RuntimeError:
+                        return
+        finally:
+            self._store.close_current_thread()
 
 
 class _DupSignals(QObject):
@@ -432,94 +536,438 @@ class _OnlineSignals(QObject):
     finished = Signal(bool)  # changed
 
 
+class _OnlineCheckWorker:
+    """Persistent single-thread root availability checker (avoids per-tick connection churn)."""
+
+    def __init__(
+        self,
+        store: LibraryStore,
+        signals: _OnlineSignals,
+        closing_event: threading.Event,
+    ) -> None:
+        self._store = store
+        self._signals = signals
+        self._closing_event = closing_event
+        self._cond = threading.Condition()
+        self._pending = False
+        self._running = False
+        self._stop = False
+        self._thread: threading.Thread | None = None
+
+    def _ensure_thread_locked(self) -> None:
+        if self._thread is None:
+            self._thread = threading.Thread(
+                target=self._run, name="WhistleOnlineCheck", daemon=True
+            )
+            self._thread.start()
+
+    def trigger(self) -> None:
+        with self._cond:
+            if self._stop or self._running:
+                return
+            self._pending = True
+            self._ensure_thread_locked()
+            self._cond.notify()
+
+    def begin_shutdown(self) -> threading.Thread | None:
+        with self._cond:
+            self._stop = True
+            self._pending = False
+            th = self._thread
+            self._cond.notify_all()
+        return th
+
+    def _run(self) -> None:
+        try:
+            while True:
+                with self._cond:
+                    while not self._pending and not self._stop:
+                        self._cond.wait()
+                    if self._stop:
+                        return
+                    self._pending = False
+                    self._running = True
+                changed = False
+                try:
+                    if not self._closing_event.is_set():
+                        before = {r.id: r.is_online for r in self._store.list_roots()}
+                        after_roots = self._store.refresh_roots_online(
+                            cancel_event=self._closing_event
+                        )
+                        if not self._closing_event.is_set():
+                            after = {r.id: r.is_online for r in after_roots}
+                            changed = before != after
+                except Exception:
+                    changed = False
+                finally:
+                    with self._cond:
+                        self._running = False
+                if self._closing_event.is_set() or self._stop:
+                    return
+                try:
+                    self._signals.finished.emit(changed)
+                except RuntimeError:
+                    return
+        finally:
+            self._store.close_current_thread()
+
+
+class _DbMaintenanceSignals(QObject):
+    quickCountsReady = Signal(int, int, int, int)  # (total, fav, recent, dup_groups)
+    offlineRefreshDone = Signal(bool)  # changed
+
+
+class _DbMaintenanceWorker:
+    """Single background worker for async recent plays, history, quick counts, offline scan & ANALYZE."""
+
+    def __init__(
+        self,
+        store: LibraryStore,
+        signals: _DbMaintenanceSignals,
+        closing_event: threading.Event,
+    ) -> None:
+        self._store = store
+        self._signals = signals
+        self._closing_event = closing_event
+        self._cond = threading.Condition()
+        self._recent_plays: deque[int] = deque()
+        self._search_histories: deque[tuple[str, str, int]] = deque()
+        self._offline_targets: deque[tuple[int | None, str | None]] = deque()
+        self._need_quick_counts = False
+        self._analyze_pending = False
+        self._analyze_force = False
+        self._stop = False
+        self._thread: threading.Thread | None = None
+
+    def _ensure_thread_locked(self) -> None:
+        if self._thread is None:
+            self._thread = threading.Thread(
+                target=self._run, name="WhistleDbMaintWorker", daemon=True
+            )
+            self._thread.start()
+
+    def enqueue_recent_play(self, file_id: int) -> None:
+        fid = int(file_id)
+        with self._cond:
+            if self._stop:
+                return
+            try:
+                self._recent_plays.remove(fid)
+            except ValueError:
+                pass
+            self._recent_plays.append(fid)
+            self._ensure_thread_locked()
+            self._cond.notify()
+
+    def enqueue_search_history(self, query: str, mode: str, result_count: int) -> None:
+        q = str(query or "").strip()
+        if not q:
+            return
+        with self._cond:
+            if self._stop:
+                return
+            self._search_histories.append((q, str(mode), int(result_count)))
+            self._ensure_thread_locked()
+            self._cond.notify()
+
+    def request_quick_counts(self) -> None:
+        with self._cond:
+            if self._stop:
+                return
+            self._need_quick_counts = True
+            self._ensure_thread_locked()
+            self._cond.notify()
+
+    def enqueue_offline_refresh(self, root_id: int | None, rel_dir: str | None) -> None:
+        item = (None if root_id is None else int(root_id), rel_dir or None)
+        with self._cond:
+            if self._stop:
+                return
+            if item not in self._offline_targets:
+                self._offline_targets.append(item)
+            self._ensure_thread_locked()
+            self._cond.notify()
+
+    def enqueue_analyze(self, *, force: bool = False) -> None:
+        with self._cond:
+            if self._stop:
+                return
+            self._analyze_pending = True
+            if force:
+                self._analyze_force = True
+            self._ensure_thread_locked()
+            self._cond.notify()
+
+    def begin_shutdown(self) -> threading.Thread | None:
+        with self._cond:
+            self._stop = True
+            self._need_quick_counts = False
+            self._offline_targets.clear()
+            self._analyze_pending = False
+            th = self._thread
+            self._cond.notify_all()
+        return th
+
+    def _flush_light_writes(self) -> None:
+        while True:
+            fid: int | None = None
+            hist: tuple[str, str, int] | None = None
+            with self._cond:
+                if self._recent_plays:
+                    fid = self._recent_plays.popleft()
+                elif self._search_histories:
+                    hist = self._search_histories.popleft()
+                else:
+                    return
+            if fid is not None:
+                try:
+                    self._store.record_recent_play(fid)
+                except Exception:
+                    pass
+            elif hist is not None:
+                q, mode, cnt = hist
+                try:
+                    self._store.record_search_history(q, mode=mode, result_count=cnt)
+                except Exception:
+                    pass
+
+    def _run(self) -> None:
+        try:
+            while True:
+                recent_id: int | None = None
+                hist_item: tuple[str, str, int] | None = None
+                offline_item: tuple[int | None, str | None] | None = None
+                do_counts = False
+                do_analyze = False
+                analyze_force = False
+
+                with self._cond:
+                    while (
+                        not self._stop
+                        and not self._recent_plays
+                        and not self._search_histories
+                        and not self._offline_targets
+                        and not self._need_quick_counts
+                        and not self._analyze_pending
+                    ):
+                        self._cond.wait()
+                    if self._stop:
+                        break
+                    if self._recent_plays:
+                        recent_id = self._recent_plays.popleft()
+                        self._need_quick_counts = True
+                    elif self._search_histories:
+                        hist_item = self._search_histories.popleft()
+                    elif self._offline_targets:
+                        offline_item = self._offline_targets.popleft()
+                    elif self._need_quick_counts:
+                        self._need_quick_counts = False
+                        do_counts = True
+                    elif self._analyze_pending:
+                        self._analyze_pending = False
+                        analyze_force = self._analyze_force
+                        self._analyze_force = False
+                        do_analyze = True
+
+                if recent_id is not None:
+                    try:
+                        self._store.record_recent_play(recent_id)
+                    except Exception:
+                        pass
+                    continue
+
+                if hist_item is not None:
+                    q, mode, cnt = hist_item
+                    try:
+                        self._store.record_search_history(q, mode=mode, result_count=cnt)
+                    except Exception:
+                        pass
+                    continue
+
+                if offline_item is not None:
+                    rid, rel_dir = offline_item
+                    changed = False
+                    try:
+                        if rid is not None and rel_dir:
+                            changed = self._store.refresh_folder_online(
+                                rid, rel_dir, cancel_event=self._closing_event
+                            )
+                        else:
+                            before = {r.id: r.is_online for r in self._store.list_roots()}
+                            after_list = self._store.refresh_roots_online(
+                                cancel_event=self._closing_event
+                            )
+                            after = {r.id: r.is_online for r in after_list}
+                            changed = before != after
+                    except Exception:
+                        changed = False
+                    if not self._stop and not self._closing_event.is_set():
+                        try:
+                            self._signals.offlineRefreshDone.emit(changed)
+                        except RuntimeError:
+                            return
+                    continue
+
+                if do_counts:
+                    try:
+                        total = self._store.total_file_count()
+                        fav = self._store.favorite_count()
+                        recent = self._store.recent_play_count()
+                        dup_groups, _, _, _ = self._store.duplicate_summary()
+                    except Exception:
+                        continue
+                    if not self._stop and not self._closing_event.is_set():
+                        try:
+                            self._signals.quickCountsReady.emit(
+                                total, fav, recent, dup_groups
+                            )
+                        except RuntimeError:
+                            return
+                    continue
+
+                if do_analyze:
+                    try:
+                        self._store.run_analyze_if_needed(force=analyze_force)
+                    except Exception:
+                        pass
+            self._flush_light_writes()
+        finally:
+            self._store.close_current_thread()
+
+
 class _PeakSignals(QObject):
     loaded = Signal(int, int, object)  # (gen, file_id, PeakData)
     failed = Signal(int, int, str)
 
 
-class _PeakTask(QRunnable):
-    def __init__(
+class _PeakWorker:
+    """Dedicated single-thread latest-wins peak decoder with mid-decode cancellation."""
+
+    def __init__(self, store: LibraryStore, signals: _PeakSignals) -> None:
+        self._store = store
+        self._signals = signals
+        self._cond = threading.Condition()
+        self._pending: tuple[int, int, Path, int, float, float | None, bool] | None = None
+        self._latest_gen = 0
+        self._active_cancel: threading.Event | None = None
+        self._stop = False
+        self._thread: threading.Thread | None = None
+
+    def _ensure_thread_locked(self) -> None:
+        if self._thread is None:
+            self._thread = threading.Thread(
+                target=self._run, name="WhistlePeakWorker", daemon=True
+            )
+            self._thread.start()
+
+    def submit(
         self,
-        store: LibraryStore,
         generation: int,
         file_id: int,
         path: Path,
         mtime_ns: int,
-        signals: _PeakSignals,
         *,
         start_seconds: float = 0.0,
         end_seconds: float | None = None,
         require_spectral: bool = False,
-        cancel_event: threading.Event | None = None,
     ) -> None:
-        super().__init__()
-        self._store = store
-        self._generation = generation
-        self._file_id = file_id
-        self._path = path
-        self._mtime_ns = mtime_ns
-        self._signals = signals
-        self._start_seconds = start_seconds
-        self._end_seconds = end_seconds
-        self._require_spectral = require_spectral
-        self._cancel_event = cancel_event
-
-    def _cancelled(self) -> bool:
-        return self._cancel_event is not None and self._cancel_event.is_set()
-
-    @Slot()
-    def run(self) -> None:
-        if self._cancelled():
-            return
-        is_overview = self._start_seconds <= 1e-4 and self._end_seconds is None
-        try:
-            if is_overview:
-                cached = self._store.get_cached_peaks(
-                    self._file_id, self._mtime_ns, OVERVIEW_POINTS
-                )
-                if self._cancelled():
-                    return
-                if cached is not None and (
-                    not self._require_spectral or cached.spectral is not None
-                ):
-                    try:
-                        self._signals.loaded.emit(self._generation, self._file_id, cached)
-                    except RuntimeError:
-                        pass
-                    return
-
-            if self._cancelled():
+        with self._cond:
+            if self._stop or generation < self._latest_gen:
                 return
-            data = compute_file_peaks(
-                self._path,
-                points=OVERVIEW_POINTS,
-                mtime_ns=self._mtime_ns,
-                start_seconds=self._start_seconds,
-                end_seconds=self._end_seconds,
+            self._latest_gen = max(self._latest_gen, generation)
+            if self._active_cancel is not None:
+                self._active_cancel.set()
+            self._pending = (
+                generation,
+                int(file_id),
+                path,
+                int(mtime_ns),
+                float(start_seconds),
+                end_seconds,
+                bool(require_spectral),
             )
-            if self._cancelled():
-                return
-            if is_overview:
-                self._store.save_cached_peaks(
-                    self._file_id,
-                    self._mtime_ns,
-                    data,
-                    requested_points=OVERVIEW_POINTS,
-                )
-        except Exception as exc:
-            if self._cancelled():
-                return
-            try:
-                self._signals.failed.emit(self._generation, self._file_id, str(exc))
-            except RuntimeError:
-                pass
-            return
-        if self._cancelled():
-            return
+            self._ensure_thread_locked()
+            self._cond.notify()
+
+    def begin_shutdown(self) -> threading.Thread | None:
+        with self._cond:
+            self._stop = True
+            self._pending = None
+            if self._active_cancel is not None:
+                self._active_cancel.set()
+            th = self._thread
+            self._cond.notify_all()
+        return th
+
+    def _run(self) -> None:
         try:
-            self._signals.loaded.emit(self._generation, self._file_id, data)
-        except RuntimeError:
-            pass
+            while True:
+                with self._cond:
+                    while self._pending is None and not self._stop:
+                        self._cond.wait()
+                    if self._stop:
+                        return
+                    gen, file_id, path, mtime_ns, s0, s1, req_spec = self._pending
+                    self._pending = None
+                    if gen < self._latest_gen:
+                        continue
+                    cancel_ev = threading.Event()
+                    self._active_cancel = cancel_ev
+
+                is_overview = s0 <= 1e-4 and s1 is None
+                data: PeakData | None = None
+                err_msg: str | None = None
+                try:
+                    if is_overview:
+                        cached = self._store.get_cached_peaks(
+                            file_id, mtime_ns, OVERVIEW_POINTS
+                        )
+                        if not cancel_ev.is_set() and cached is not None and (
+                            not req_spec or cached.spectral is not None
+                        ):
+                            data = cached
+                    if data is None and not cancel_ev.is_set():
+                        data = compute_file_peaks(
+                            path,
+                            points=OVERVIEW_POINTS,
+                            mtime_ns=mtime_ns,
+                            start_seconds=s0,
+                            end_seconds=s1,
+                            cancel_event=cancel_ev,
+                        )
+                        if is_overview and not cancel_ev.is_set():
+                            self._store.save_cached_peaks(
+                                file_id,
+                                mtime_ns,
+                                data,
+                                requested_points=OVERVIEW_POINTS,
+                            )
+                except PeakCancelledError:
+                    data = None
+                    err_msg = None
+                except Exception as exc:
+                    data = None
+                    err_msg = str(exc)
+
+                with self._cond:
+                    if self._active_cancel is cancel_ev:
+                        self._active_cancel = None
+                    stale = self._stop or gen < self._latest_gen or cancel_ev.is_set()
+
+                if stale:
+                    continue
+                if err_msg is not None:
+                    try:
+                        self._signals.failed.emit(gen, file_id, err_msg)
+                    except RuntimeError:
+                        return
+                elif data is not None:
+                    try:
+                        self._signals.loaded.emit(gen, file_id, data)
+                    except RuntimeError:
+                        return
+        finally:
+            self._store.close_current_thread()
 
 
 class _ScanSignals(QObject):
@@ -810,8 +1258,9 @@ class BrowserWindow(QMainWindow):
         self._closing_event = threading.Event()
         self._has_lingering_workers = False
         self._ai_prune_thread: threading.Thread | None = None
-        self._online_thread: threading.Thread | None = None
         self._update_thread: threading.Thread | None = None
+        self._last_reaper_status_key: tuple[str, str, str] | None = None
+        self._last_device_status_key: tuple[str, str, str] | None = None
 
         self._spot_client = spot_client or ReaperSpotClient()
         self._ai_index = ai_index
@@ -847,17 +1296,25 @@ class BrowserWindow(QMainWindow):
         self._scan_signals.done.connect(self._on_scan_done)
         self._scan_signals.failed.connect(self._on_scan_failed)
 
-        self._pool = QThreadPool.globalInstance()
         self.thumbnail_manager = ThumbnailManager(self.store, parent=self)
         self._query_gen = 0
         self._query_signals = _QuerySignals(self)
         self._query_signals.finished.connect(self._on_query_finished)
         self._query_signals.failed.connect(self._on_query_failed)
+        self._query_worker = _QueryWorker(self.store, self._query_signals)
 
         self._peak_gen = 0
         self._peak_signals = _PeakSignals(self)
         self._peak_signals.loaded.connect(self._on_peaks_loaded)
         self._peak_signals.failed.connect(self._on_peaks_failed)
+        self._peak_worker = _PeakWorker(self.store, self._peak_signals)
+
+        self._db_signals = _DbMaintenanceSignals(self)
+        self._db_signals.quickCountsReady.connect(self._on_quick_counts_ready)
+        self._db_signals.offlineRefreshDone.connect(self._on_offline_refresh_done)
+        self._db_worker = _DbMaintenanceWorker(
+            self.store, self._db_signals, self._closing_event
+        )
 
         self._location = TreeLocation(None, None, "", "全部素材")
         self._collection_browse_ctx: _CollectionBrowseContext | None = None
@@ -880,7 +1337,9 @@ class BrowserWindow(QMainWindow):
         self._dup_signals.failed.connect(self._on_dup_scan_failed)
         self._online_signals = _OnlineSignals(self)
         self._online_signals.finished.connect(self._on_online_check_finished)
-        self._online_checking = False
+        self._online_worker = _OnlineCheckWorker(
+            self.store, self._online_signals, self._closing_event
+        )
         self._latest_update_result: UpdateCheckResult | None = None
         self._update_signals = _SilentUpdateSignals(self)
         self._update_signals.finished.connect(self._on_silent_update_checked)
@@ -908,6 +1367,11 @@ class BrowserWindow(QMainWindow):
         self._online_timer = QTimer(self)
         self._online_timer.setInterval(8000)
         self._online_timer.timeout.connect(self._schedule_online_check)
+
+        self._analyze_timer = QTimer(self)
+        self._analyze_timer.setSingleShot(True)
+        self._analyze_timer.setInterval(3000)
+        self._analyze_timer.timeout.connect(lambda: self._db_worker.enqueue_analyze(force=False))
 
         self._save_settings_timer = QTimer(self)
         self._save_settings_timer.setSingleShot(True)
@@ -950,6 +1414,7 @@ class BrowserWindow(QMainWindow):
         self._refresh_dirty_status()
         self._reaper_timer.start()
         self._online_timer.start()
+        self._analyze_timer.start()
         self._update_transport_time(0.0)
         self._settings_ready = True
         mark_patch_boot_healthy()
@@ -2348,7 +2813,11 @@ class BrowserWindow(QMainWindow):
             self._dispatch_ai_search()
         elif not self._dup_mode:
             self._history_record_timer.stop()
-            self._record_keyword_history()
+            if self._search_timer.isActive():
+                self._search_timer.stop()
+                self._dispatch_query(record_history=True)
+            else:
+                self._record_keyword_history()
 
     def _set_search_mode(self, ai_enabled: bool, *, dispatch: bool = True) -> None:
         self.mode_keyword_btn.setChecked(not ai_enabled)
@@ -2490,7 +2959,12 @@ class BrowserWindow(QMainWindow):
             or filters.recent_only
         )
 
-    def _dispatch_query(self, *, reveal_file_id: int | None = None) -> None:
+    def _dispatch_query(
+        self,
+        *,
+        reveal_file_id: int | None = None,
+        record_history: bool = False,
+    ) -> None:
         if self._closing:
             return
         if self._dup_mode:
@@ -2519,15 +2993,11 @@ class BrowserWindow(QMainWindow):
             self._sort_asc,
             filters,
         )
-        self._pool.start(
-            _QueryTask(
-                self.store,
-                self._query_gen,
-                params,
-                self._query_signals,
-                reveal_file_id=reveal_file_id,
-                cancel_event=self._closing_event,
-            )
+        self._query_worker.submit(
+            self._query_gen,
+            params,
+            reveal_file_id=reveal_file_id,
+            record_history=record_history,
         )
 
     @Slot(int, int, list, list, tuple, object)
@@ -2749,8 +3219,7 @@ class BrowserWindow(QMainWindow):
             self._stop_silent_video(reset_pos=True, clear_state=True)
             self.audition.play_file(rec.id, rec.full_path, start_seconds, end_seconds=end_seconds)
         self.table_model.mark_played(rec.id)
-        self.store.record_recent_play(rec.id)
-        self.folder_tree.refresh_quick_counts()
+        self._db_worker.enqueue_recent_play(rec.id)
 
     @Slot()
     def _on_play_button(self) -> None:
@@ -2762,7 +3231,7 @@ class BrowserWindow(QMainWindow):
         if rec is None:
             return
         if self._is_silent_video(rec):
-            if not rec.is_available or not rec.full_path.exists():
+            if not rec.is_available or not safe_path_exists(rec.full_path):
                 return
             if self._silent_video_state == "playing":
                 self._pause_silent_video()
@@ -2784,7 +3253,7 @@ class BrowserWindow(QMainWindow):
             ):
                 self.audition.toggle_pause_resume()
                 return
-        if not rec.is_available or not rec.full_path.exists():
+        if not rec.is_available or not safe_path_exists(rec.full_path):
             return
         start = self._selection[0] if self._selection is not None else self._pending_seek_sec
         end = self._selection[1] if self._selection is not None else None
@@ -2802,29 +3271,23 @@ class BrowserWindow(QMainWindow):
         self.inspector.show_file(rec, fields, ai_hit=ai_hit)
         self._update_transport_time(0.0)
 
-        if not rec.is_available or not rec.full_path.exists():
+        if not rec.is_available or not safe_path_exists(rec.full_path):
             if rec.is_available:
                 rel_dir = Path(rec.rel_path).parent.as_posix()
                 changed = self.store.mark_file_available(rec.id, False)
-                if rel_dir and rel_dir != ".":
-                    if self.store.refresh_folder_online(rec.root_id, rel_dir):
-                        changed = True
-                else:
-                    if self.store.refresh_roots_online():
-                        changed = True
                 fresh = self.store.get_file(rec.id)
                 if fresh is not None:
                     self._current_file = fresh
                     self.inspector.show_file(fresh, fields, ai_hit=ai_hit)
                 if changed:
-                    self.folder_tree.reload(
-                        keep_location=self._location, keep_target=self._active_sidebar
-                    )
                     if self.filter_online_cb.isChecked():
                         self._refresh_active_view()
                     else:
                         self.table_model.refresh_file_meta({rec.id})
                         self.table_view.repaint_file_waveform(rec.id)
+                self._db_worker.enqueue_offline_refresh(
+                    rec.root_id, rel_dir if rel_dir and rel_dir != "." else None
+                )
             self.waveform.clear("文件离线或不存在")
             self.audition.stop()
             self.table_model.set_playing_file(None)
@@ -2840,17 +3303,12 @@ class BrowserWindow(QMainWindow):
         if self._closing:
             return False
         self._peak_gen += 1
-        self._pool.start(
-            _PeakTask(
-                self.store,
-                self._peak_gen,
-                rec.id,
-                rec.full_path,
-                rec.mtime_ns,
-                self._peak_signals,
-                require_spectral=self.spectral_peaks_btn.isChecked(),
-                cancel_event=self._closing_event,
-            )
+        self._peak_worker.submit(
+            self._peak_gen,
+            rec.id,
+            rec.full_path,
+            rec.mtime_ns,
+            require_spectral=self.spectral_peaks_btn.isChecked(),
         )
         return True
 
@@ -3067,7 +3525,7 @@ class BrowserWindow(QMainWindow):
                 self._reset_tone()
             if not self._prepare_file_selection(rec):
                 return
-        elif not rec.is_available or not rec.full_path.exists():
+        elif not rec.is_available or not safe_path_exists(rec.full_path):
             self.waveform.clear("文件离线或不存在")
             self.audition.stop()
             self.table_model.set_playing_file(None)
@@ -3105,7 +3563,7 @@ class BrowserWindow(QMainWindow):
             self._spot_records(ordered)
 
     def _spot_record(self, rec: FileRecord) -> None:
-        if not rec.is_available or not rec.full_path.exists():
+        if not rec.is_available or not safe_path_exists(rec.full_path):
             self.statusBar().showMessage("文件离线或不存在，无法插入 REAPER", 3500)
             return
         st = self._spot_client.status()
@@ -3171,7 +3629,7 @@ class BrowserWindow(QMainWindow):
         failed_msg = ""
 
         for rec in records:
-            if not rec.is_available or not rec.full_path.exists():
+            if not rec.is_available or not safe_path_exists(rec.full_path):
                 skipped_offline += 1
                 continue
             result = self._spot_client.spot(
@@ -3439,23 +3897,30 @@ class BrowserWindow(QMainWindow):
         st = self._spot_client.status()
         if st.connected:
             track = st.track_name or "(新建轨道)"
-            self.status_mode.setText(f"REAPER 已连接 · {track}")
-            self.status_mode.setProperty("statusState", "ok")
-            self._repolish(self.status_mode)
-            self.status_mode.setToolTip(
+            state_str = "ok"
+            text = f"REAPER 已连接 · {track}"
+            tooltip = (
                 f"工程：{st.project_name or '未命名'}\n"
                 f"目标轨：{track}\n"
                 f"光标：{st.cursor_sec:.2f}s\n"
                 "点击查看 REAPER 桥接状态或重新安装脚本"
             )
         else:
-            self.status_mode.setText("REAPER 未连接")
-            self.status_mode.setProperty("statusState", "idle")
-            self._repolish(self.status_mode)
-            self.status_mode.setToolTip(
+            state_str = "idle"
+            text = "REAPER 未连接"
+            tooltip = (
                 "双击 / Enter 无破坏插入需要 REAPER 启动并运行 audiosearch_spot_bridge.lua\n"
                 "点击此处可一键安装 / 配置 REAPER 桥接脚本（平时也可直接拖拽音频导入）"
             )
+        key = (state_str, text, tooltip)
+        if key == self._last_reaper_status_key:
+            return
+        self._last_reaper_status_key = key
+        self.status_mode.setText(text)
+        self.status_mode.setToolTip(tooltip)
+        if self.status_mode.property("statusState") != state_str:
+            self.status_mode.setProperty("statusState", state_str)
+            self._repolish(self.status_mode)
 
     @Slot()
     def _on_thumbnails_ready(self) -> None:
@@ -3466,7 +3931,7 @@ class BrowserWindow(QMainWindow):
     @Slot(float)
     def _on_waveform_seek(self, seconds: float) -> None:
         rec = self._current_file
-        if rec is None or not rec.is_available or not rec.full_path.exists():
+        if rec is None or not rec.is_available or not safe_path_exists(rec.full_path):
             return
         end = (
             self._selection[1]
@@ -3484,7 +3949,7 @@ class BrowserWindow(QMainWindow):
     @Slot(float, float)
     def _on_selection_committed(self, start: float, end: float) -> None:
         rec = self._current_file
-        if rec is None or not rec.is_available or not rec.full_path.exists():
+        if rec is None or not rec.is_available or not safe_path_exists(rec.full_path):
             return
         self._selection = (start, end)
         self.audition.set_selection(self._selection)
@@ -3501,7 +3966,7 @@ class BrowserWindow(QMainWindow):
     @Slot(float, float, bool)
     def _on_selection_drag(self, start: float, end: float, fade_5ms: bool) -> None:
         rec = self._current_file
-        if rec is None or not rec.is_available or not rec.full_path.exists():
+        if rec is None or not rec.is_available or not safe_path_exists(rec.full_path):
             return
         bake = self._should_bake_drag()
         try:
@@ -3531,7 +3996,7 @@ class BrowserWindow(QMainWindow):
             not enabled
             or rec is None
             or not rec.is_available
-            or not rec.full_path.exists()
+            or not safe_path_exists(rec.full_path)
             or not self.waveform.needs_spectral_data()
         ):
             return
@@ -3540,17 +4005,12 @@ class BrowserWindow(QMainWindow):
             if self._closing:
                 return
             self._peak_gen += 1
-            self._pool.start(
-                _PeakTask(
-                    self.store,
-                    self._peak_gen,
-                    rec.id,
-                    rec.full_path,
-                    rec.mtime_ns,
-                    self._peak_signals,
-                    require_spectral=True,
-                    cancel_event=self._closing_event,
-                )
+            self._peak_worker.submit(
+                self._peak_gen,
+                rec.id,
+                rec.full_path,
+                rec.mtime_ns,
+                require_spectral=True,
             )
             return
         v0, v1 = self.waveform.view
@@ -3571,19 +4031,14 @@ class BrowserWindow(QMainWindow):
             return
         s0, s1 = self._pending_zoom
         self._peak_gen += 1
-        self._pool.start(
-            _PeakTask(
-                self.store,
-                self._peak_gen,
-                rec.id,
-                rec.full_path,
-                rec.mtime_ns,
-                self._peak_signals,
-                start_seconds=s0,
-                end_seconds=s1,
-                require_spectral=self.spectral_peaks_btn.isChecked(),
-                cancel_event=self._closing_event,
-            )
+        self._peak_worker.submit(
+            self._peak_gen,
+            rec.id,
+            rec.full_path,
+            rec.mtime_ns,
+            start_seconds=s0,
+            end_seconds=s1,
+            require_spectral=self.spectral_peaks_btn.isChecked(),
         )
 
     @Slot(int, int, object)
@@ -3697,24 +4152,34 @@ class BrowserWindow(QMainWindow):
         active_name = str(getattr(self.audition, "active_device_name", "") or "").strip()
         fallback = bool(getattr(self.audition, "device_fallback", False))
         if err:
-            self.status_audio.setText(f"声卡异常: {err}")
-            self.status_audio.setProperty("statusState", "error")
-            self._repolish(self.status_audio)
-            self.status_audio.setToolTip(f"{err}\n点击打开「试听与音频」设置切换输出设备")
-            return
-
-        if self._output_device_name and active_name and not fallback:
-            short = active_name if len(active_name) <= 18 else f"{active_name[:16]}…"
-            self.status_audio.setText(f"声卡就绪 · {short} ({rate_str})")
+            state_str = "error"
+            text = f"声卡异常: {err}"
+            tooltip = f"{err}\n点击打开「试听与音频」设置切换输出设备"
         else:
-            self.status_audio.setText(f"声卡就绪 ({rate_str})")
-        self.status_audio.setProperty("statusState", "idle")
-        self._repolish(self.status_audio)
-        dev_line = active_name or "系统默认输出设备"
-        fb_line = f"\n注意：原选设备「{self._output_device_name}」未连接，已自动回退" if fallback else ""
-        self.status_audio.setToolTip(
-            f"输出设备：{dev_line}\n采样率：{rate_str}（WASAPI 共享模式）{fb_line}\n点击切换音频输出设备"
-        )
+            state_str = "idle"
+            if self._output_device_name and active_name and not fallback:
+                short = active_name if len(active_name) <= 18 else f"{active_name[:16]}…"
+                text = f"声卡就绪 · {short} ({rate_str})"
+            else:
+                text = f"声卡就绪 ({rate_str})"
+            dev_line = active_name or "系统默认输出设备"
+            fb_line = (
+                f"\n注意：原选设备「{self._output_device_name}」未连接，已自动回退"
+                if fallback
+                else ""
+            )
+            tooltip = (
+                f"输出设备：{dev_line}\n采样率：{rate_str}（WASAPI 共享模式）{fb_line}\n点击切换音频输出设备"
+            )
+        key = (state_str, text, tooltip)
+        if key == self._last_device_status_key:
+            return
+        self._last_device_status_key = key
+        self.status_audio.setText(text)
+        self.status_audio.setToolTip(tooltip)
+        if self.status_audio.property("statusState") != state_str:
+            self.status_audio.setProperty("statusState", state_str)
+            self._repolish(self.status_audio)
 
     # -- Roots & Scanning --------------------------------------------------
     @Slot()
@@ -3817,6 +4282,8 @@ class BrowserWindow(QMainWindow):
         self._refresh_dirty_status()
         if report.removed > 0:
             self._schedule_ai_orphan_prune()
+        if (report.added + report.updated + report.removed) > 0:
+            self._db_worker.enqueue_analyze(force=True)
         self._refresh_ai_coverage()
         self._refresh_active_view()
 
@@ -4173,8 +4640,8 @@ class BrowserWindow(QMainWindow):
 
         count = len(resp.records)
         if resp.mode != "similar" and self.search_input.text().strip():
-            self.store.record_search_history(
-                self.search_input.text().strip(), mode="ai", result_count=count
+            self._db_worker.enqueue_search_history(
+                self.search_input.text().strip(), "ai", count
             )
         has_more = bool(getattr(resp, "has_more", False)) and count < 5000
         self.ai_load_more_btn.setVisible(has_more)
@@ -4221,18 +4688,11 @@ class BrowserWindow(QMainWindow):
 
     @Slot(bool)
     def _on_hide_offline_toggled(self, checked: bool) -> None:
-        if checked:
-            if self._location.root_id is not None:
-                changed = self.store.refresh_folder_online(
-                    self._location.root_id, self._location.folder_rel_path
-                )
-            else:
-                changed = self.store.refresh_roots_online()
-            if changed:
-                self.folder_tree.reload(
-                    keep_location=self._location, keep_target=self._active_sidebar
-                )
         self._refresh_active_view()
+        if checked:
+            self._db_worker.enqueue_offline_refresh(
+                self._location.root_id, self._location.folder_rel_path
+            )
 
     @Slot()
     def _reset_filters(self) -> None:
@@ -4265,7 +4725,7 @@ class BrowserWindow(QMainWindow):
         q = self.search_input.text().strip()
         if not q:
             return
-        self.store.record_search_history(q, mode="keyword", result_count=self.table_model.rowCount())
+        self._db_worker.enqueue_search_history(q, "keyword", self.table_model.rowCount())
 
     @Slot()
     def _show_history_menu(self) -> None:
@@ -4326,8 +4786,8 @@ class BrowserWindow(QMainWindow):
             fresh = self.store.get_file(file_id)
             if fresh is not None:
                 self._current_file = fresh
-            self.inspector.set_favorite_state(fav)
-        self.folder_tree.refresh_quick_counts()
+            self.inspector.set_favorite_state(file_id, fav)
+        self._db_worker.request_quick_counts()
 
     @Slot(list, bool)
     def _on_batch_favorite(self, file_ids: list[int], favorite: bool) -> None:
@@ -4339,8 +4799,8 @@ class BrowserWindow(QMainWindow):
             fresh = self.store.get_file(self._current_file.id)
             if fresh is not None:
                 self._current_file = fresh
-            self.inspector.set_favorite_state(favorite)
-        self.folder_tree.refresh_quick_counts()
+            self.inspector.set_favorite_state(self._current_file.id, favorite)
+        self._db_worker.request_quick_counts()
         self.statusBar().showMessage(
             f"已{'加入收藏' if favorite else '取消收藏'} {len(file_ids)} 条素材", 2500
         )
@@ -4357,17 +4817,20 @@ class BrowserWindow(QMainWindow):
         if n > 0:
             self.statusBar().showMessage(f"已清空 {n:,} 条已听标记", 2500)
 
-    @Slot(bool)
-    def _on_inspector_favorite_toggled(self, favorite: bool) -> None:
-        if self._current_file is None:
-            return
-        fid = self._current_file.id
-        self.store.set_favorites([fid], favorite)
-        fresh = self.store.get_file(fid)
-        if fresh is not None:
-            self._current_file = fresh
+    @Slot(int, bool)
+    def _on_inspector_favorite_toggled(self, file_id: int, favorite: bool) -> None:
+        fid = int(file_id)
+        if fid <= 0:
+            if self._current_file is None:
+                return
+            fid = self._current_file.id
+        self.store.set_favorites([fid], bool(favorite))
+        if self._current_file is not None and self._current_file.id == fid:
+            fresh = self.store.get_file(fid)
+            if fresh is not None:
+                self._current_file = fresh
         self.table_model.refresh_file_meta([fid])
-        self.folder_tree.refresh_quick_counts()
+        self._db_worker.request_quick_counts()
 
     @Slot(int, str)
     def _on_inspector_note_changed(self, file_id: int, note: str) -> None:
@@ -4808,53 +5271,34 @@ class BrowserWindow(QMainWindow):
         self._refresh_active_view()
         self.statusBar().showMessage("已刷新目录与盘符在线状态", 2500)
 
+    @Slot(int, int, int, int)
+    def _on_quick_counts_ready(
+        self, total: int, fav: int, recent: int, dup_groups: int
+    ) -> None:
+        if self._closing:
+            return
+        self.folder_tree.apply_quick_counts(total, fav, recent, dup_groups)
+
+    @Slot(bool)
+    def _on_offline_refresh_done(self, changed: bool) -> None:
+        if self._closing or not changed:
+            return
+        self.folder_tree.reload(
+            keep_location=self._location, keep_target=self._active_sidebar
+        )
+        if self.filter_online_cb.isChecked():
+            self._refresh_active_view()
+        elif self._current_file is not None:
+            self.table_model.refresh_file_meta([self._current_file.id])
+
     @Slot()
     def _schedule_online_check(self) -> None:
-        if self._closing or self._online_checking:
+        if self._closing:
             return
-        if self._online_thread is not None and self._online_thread.is_alive():
-            return
-        self._online_checking = True
-        active_folder = (
-            (self._location.root_id, self._location.folder_rel_path)
-            if self._location.root_id is not None and self._location.folder_rel_path
-            else None
-        )
-
-        def _run_online() -> None:
-            changed = False
-            try:
-                if self._closing_event.is_set():
-                    return
-                before = {r.id: r.is_online for r in self.store.list_roots()}
-                after_roots = self.store.refresh_roots_online(cancel_event=self._closing_event)
-                if self._closing_event.is_set():
-                    return
-                after = {r.id: r.is_online for r in after_roots}
-                changed = before != after
-                if active_folder is not None and not self._closing_event.is_set():
-                    rid, rel = active_folder
-                    if self.store.refresh_folder_online(
-                        rid, rel, cancel_event=self._closing_event
-                    ):
-                        changed = True
-            except Exception:
-                changed = False
-            if self._closing_event.is_set():
-                return
-            try:
-                self._online_signals.finished.emit(changed)
-            except RuntimeError:
-                pass
-
-        self._online_thread = threading.Thread(
-            target=_run_online, name="WhistleOnlineCheck", daemon=True
-        )
-        self._online_thread.start()
+        self._online_worker.trigger()
 
     @Slot(bool)
     def _on_online_check_finished(self, changed: bool) -> None:
-        self._online_checking = False
         if self._closing:
             return
         if changed:
@@ -4871,7 +5315,7 @@ class BrowserWindow(QMainWindow):
         chosen = QFileDialog.getExistingDirectory(
             self,
             f"重定位根目录：{root.path}",
-            str(root.path) if Path(root.path).exists() else "",
+            str(root.path) if safe_path_exists(root.path) else "",
         )
         if not chosen:
             return
@@ -4902,7 +5346,11 @@ class BrowserWindow(QMainWindow):
         if root is None or folder is None:
             return
         old_full = Path(root.path) / Path(folder.rel_path)
-        start_dir = str(old_full.parent if old_full.parent.exists() else (Path(root.path) if Path(root.path).exists() else Path.home()))
+        start_dir = str(
+            old_full.parent
+            if safe_path_exists(old_full.parent)
+            else (Path(root.path) if safe_path_exists(root.path) else Path.home())
+        )
         chosen = QFileDialog.getExistingDirectory(
             self,
             f"重定位目录：{old_full}",
@@ -5059,6 +5507,7 @@ class BrowserWindow(QMainWindow):
             self._zoom_timer,
             self._reaper_timer,
             self._online_timer,
+            self._analyze_timer,
             self._save_settings_timer,
             self._ai_warmup_timer,
             self._silent_update_timer,
@@ -5088,9 +5537,12 @@ class BrowserWindow(QMainWindow):
             self._ai_indexer.cancel()
         engine_to_close = self._ai_engine if self._ai_owns_engine else None
         ai_worker_thread = self._ai_worker.begin_shutdown(engine_to_close=engine_to_close)
+        query_thread = self._query_worker.begin_shutdown()
+        peak_thread = self._peak_worker.begin_shutdown()
+        online_thread = self._online_worker.begin_shutdown()
+        db_thread = self._db_worker.begin_shutdown()
         table_threads = self.table_model.begin_shutdown()
         thumb_threads = self.thumbnail_manager.begin_shutdown()
-        self._pool.clear()
         self.store.interrupt_all()
         if (
             self._ai_owns_index
@@ -5105,10 +5557,13 @@ class BrowserWindow(QMainWindow):
             *table_threads,
             *thumb_threads,
             *inspector_threads,
+            query_thread,
+            peak_thread,
+            online_thread,
+            db_thread,
             self._scan_thread,
             self._dup_thread,
             self._ai_index_thread,
-            self._online_thread,
             self._ai_prune_thread,
             self._update_thread,
         ]
@@ -5124,9 +5579,6 @@ class BrowserWindow(QMainWindow):
                 rem = max(0.0, deadline - time.monotonic())
                 th.join(timeout=rem)
 
-        rem_ms = max(0, int((deadline - time.monotonic()) * 1000))
-        self._pool.waitForDone(rem_ms)
-
         if ai_worker_thread is not None and ai_worker_thread.is_alive():
             rem = max(0.0, deadline - time.monotonic())
             ai_worker_thread.join(timeout=rem)
@@ -5139,8 +5591,7 @@ class BrowserWindow(QMainWindow):
             for th in all_threads
             if th.is_alive() and th.ident is not None
         }
-        pool_busy = self._pool.activeThreadCount() > 0
-        self._has_lingering_workers = bool(lingering_tids or pool_busy)
+        self._has_lingering_workers = bool(lingering_tids)
 
         # Phase 3: close SQLite connections safely without blocking on lingering threads.
         if self._ai_owns_index and self._ai_index is not None and hasattr(self._ai_index, "close"):
@@ -5149,7 +5600,7 @@ class BrowserWindow(QMainWindow):
             except TypeError:
                 if not lingering_tids:
                     self._ai_index.close()
-        self.store.close(skip_thread_ids=lingering_tids, only_current_thread=pool_busy)
+        self.store.close(skip_thread_ids=lingering_tids)
 
         event.accept()
         super().closeEvent(event)

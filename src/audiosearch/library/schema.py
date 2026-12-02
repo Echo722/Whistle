@@ -72,7 +72,7 @@ CREATE TRIGGER IF NOT EXISTS files_ad AFTER DELETE ON files BEGIN
     VALUES ('delete', old.id, old.filename, old.rel_path, old.package, old.description, old.embedded_text);
 END;
 
-CREATE TRIGGER IF NOT EXISTS files_au AFTER UPDATE ON files BEGIN
+CREATE TRIGGER IF NOT EXISTS files_au AFTER UPDATE OF filename, rel_path, package, description, embedded_text ON files BEGIN
     INSERT INTO files_fts(files_fts, rowid, filename, rel_path, package, description, embedded_text)
     VALUES ('delete', old.id, old.filename, old.rel_path, old.package, old.description, old.embedded_text);
     INSERT INTO files_fts(rowid, filename, rel_path, package, description, embedded_text)
@@ -196,7 +196,7 @@ CREATE INDEX IF NOT EXISTS idx_folders_root_parent ON folders(root_id, parent_id
 CREATE INDEX IF NOT EXISTS idx_folders_parent ON folders(parent_id);
 CREATE INDEX IF NOT EXISTS idx_files_root_folder ON files(root_id, folder_id);
 CREATE INDEX IF NOT EXISTS idx_files_folder ON files(folder_id);
-CREATE INDEX IF NOT EXISTS idx_files_root_relpath ON files(root_id, rel_path);
+CREATE INDEX IF NOT EXISTS idx_files_relpath_nocase ON files(rel_path COLLATE NOCASE);
 CREATE INDEX IF NOT EXISTS idx_files_filename ON files(filename COLLATE NOCASE);
 CREATE INDEX IF NOT EXISTS idx_files_description ON files(description COLLATE NOCASE);
 CREATE INDEX IF NOT EXISTS idx_files_duration ON files(duration_sec);
@@ -232,9 +232,17 @@ def open_connection(db_path: Path, *, read_only: bool = False) -> sqlite3.Connec
     conn.execute("PRAGMA busy_timeout = 5000")
     conn.execute("PRAGMA cache_size = -65536")
     conn.execute("PRAGMA temp_store = MEMORY")
+    try:
+        conn.execute("PRAGMA mmap_size = 268435456")
+    except sqlite3.Error:
+        pass
     if not read_only:
         conn.execute("PRAGMA journal_mode = WAL")
         conn.execute("PRAGMA synchronous = NORMAL")
+        try:
+            conn.execute("PRAGMA journal_size_limit = 67108864")
+        except sqlite3.Error:
+            pass
     return conn
 
 
@@ -291,4 +299,35 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
             "UPDATE waveform_thumbs SET spectral_blob = NULL WHERE spectral_blob IS NOT NULL"
         )
         conn.execute("PRAGMA user_version = 5")
+    if user_version < 6:
+        conn.executescript(
+            """
+            DROP TRIGGER IF EXISTS files_au;
+            CREATE TRIGGER IF NOT EXISTS files_au AFTER UPDATE OF filename, rel_path, package, description, embedded_text ON files BEGIN
+                INSERT INTO files_fts(files_fts, rowid, filename, rel_path, package, description, embedded_text)
+                VALUES ('delete', old.id, old.filename, old.rel_path, old.package, old.description, old.embedded_text);
+                INSERT INTO files_fts(rowid, filename, rel_path, package, description, embedded_text)
+                VALUES (new.id, new.filename, new.rel_path, new.package, new.description, new.embedded_text);
+            END;
+            DROP INDEX IF EXISTS idx_files_root_relpath;
+            CREATE INDEX IF NOT EXISTS idx_files_relpath_nocase ON files(rel_path COLLATE NOCASE);
+            """
+        )
+        conn.execute("PRAGMA user_version = 6")
+    else:
+        trig_row = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'files_au'"
+        ).fetchone()
+        if trig_row is not None and "update of" not in str(trig_row["sql"] or "").lower():
+            conn.executescript(
+                """
+                DROP TRIGGER IF EXISTS files_au;
+                CREATE TRIGGER IF NOT EXISTS files_au AFTER UPDATE OF filename, rel_path, package, description, embedded_text ON files BEGIN
+                    INSERT INTO files_fts(files_fts, rowid, filename, rel_path, package, description, embedded_text)
+                    VALUES ('delete', old.id, old.filename, old.rel_path, old.package, old.description, old.embedded_text);
+                    INSERT INTO files_fts(rowid, filename, rel_path, package, description, embedded_text)
+                    VALUES (new.id, new.filename, new.rel_path, new.package, new.description, new.embedded_text);
+                END;
+                """
+            )
     conn.commit()

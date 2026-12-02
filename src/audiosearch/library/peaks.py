@@ -54,6 +54,10 @@ def _load_soundfile():
     return sf
 
 
+class PeakCancelledError(Exception):
+    """Raised when peak computation is cancelled by a newer selection/zoom."""
+
+
 @dataclass(frozen=True, slots=True)
 class PeakData:
     """Per-channel (min, max) peak buckets in [-1.0, 1.0] and optional spectral tags."""
@@ -358,6 +362,7 @@ def _compute_peaks_from_chunks(
     first_frame: int,
     last_frame: int,
     points: int,
+    cancel_event: threading.Event | None = None,
 ) -> PeakData:
     full_duration = total_frames / sample_rate
     actual_start = first_frame / sample_rate
@@ -396,6 +401,8 @@ def _compute_peaks_from_chunks(
     batch_windows: list[list[np.ndarray]] = [[] for _ in range(channels)]
 
     for block in chunks:
+        if cancel_event is not None and cancel_event.is_set():
+            raise PeakCancelledError("Peak calculation cancelled")
         n = int(block.shape[0])
         if n == 0:
             continue
@@ -522,6 +529,8 @@ def _compute_peaks_from_chunks(
             batch_buckets[ch].append(bucket)
             batch_windows[ch].append(win)
 
+    if cancel_event is not None and cancel_event.is_set():
+        raise PeakCancelledError("Peak calculation cancelled")
     for ch in range(channels):
         _flush_channel_batch(spectral, ch, batch_buckets[ch], batch_windows[ch], sample_rate)
 
@@ -557,8 +566,11 @@ def compute_file_peaks(
     mtime_ns: int = 0,
     start_seconds: float = 0.0,
     end_seconds: float | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> PeakData:
     """Decode peaks and spectral tags from a local audio file (full file or zoomed)."""
+    if cancel_event is not None and cancel_event.is_set():
+        raise PeakCancelledError("Peak calculation cancelled")
     if points <= 0:
         raise ValueError("points must be positive")
     file_path = Path(path)
@@ -595,11 +607,14 @@ def compute_file_peaks(
                     first_frame=first_frame,
                     last_frame=last_frame,
                     points=points,
+                    cancel_event=cancel_event,
                 )
         except UnsupportedFormatError:
             result = None
 
     if result is None:
+        if cancel_event is not None and cancel_event.is_set():
+            raise PeakCancelledError("Peak calculation cancelled")
         with open_audio_file(file_path) as handle:
             total_frames = int(handle.frames)
             sample_rate = int(handle.samplerate)
@@ -620,6 +635,8 @@ def compute_file_peaks(
             def _sf_chunks() -> Iterator[np.ndarray]:
                 remaining = max(1, last_frame - first_frame)
                 while remaining > 0:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise PeakCancelledError("Peak calculation cancelled")
                     to_read = min(65536, remaining)
                     block = handle.read(frames=to_read, dtype="float32", always_2d=True)
                     if block.shape[0] == 0:
@@ -635,6 +652,7 @@ def compute_file_peaks(
                 first_frame=first_frame,
                 last_frame=last_frame,
                 points=points,
+                cancel_event=cancel_event,
             )
 
     if mtime_ns:
@@ -817,6 +835,7 @@ def _compute_mono_thumb_and_spectral_from_chunks(
     total_frames: int,
     sample_rate: int,
     buckets: int,
+    cancel_event: threading.Event | None = None,
 ) -> tuple[bytes, bytes]:
     amps = np.zeros(buckets, dtype=np.float32)
     spectral = np.zeros((buckets, 2), dtype=np.uint8)
@@ -854,6 +873,8 @@ def _compute_mono_thumb_and_spectral_from_chunks(
         batch_windows.clear()
 
     for block in chunks:
+        if cancel_event is not None and cancel_event.is_set():
+            raise PeakCancelledError("Peak calculation cancelled")
         n = int(block.shape[0])
         if n == 0:
             continue
