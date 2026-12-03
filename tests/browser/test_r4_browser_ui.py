@@ -923,12 +923,20 @@ def test_global_scope_plan_a_path_search_and_jump_to_folder(tmp_path: Path) -> N
             timeout_sec=2.0,
             cond=lambda: win.table_model.folder_count == 3 and win.table_model.rowCount() == 3,
         )
+        assert win.table_model.folder_count == 3
+        assert win.table_model.rowCount() == 3
+        assert win.path_edit.text() == str(lib_dir)
+        assert win._active_sidebar is None
         win.go_back()
         _pump(
             app,
             timeout_sec=2.0,
             cond=lambda: win.table_model.folder_count == 1 and win.table_model.rowCount() == 2,
         )
+        assert win.table_model.folder_count == 1
+        assert win.table_model.rowCount() == 2
+        assert win.path_edit.text() == str(lib_dir / "PackA")
+        assert win.folder_tree.currentItem() is cf_a
 
         # 7. Path search in search_input (from Favorites view, with quotes & Windows backslashes)
         fav_item = win.folder_tree.find_quick_item(KIND_FAVORITES)

@@ -8,7 +8,9 @@ import wave
 from pathlib import Path
 
 import numpy as np
-from PySide6.QtCore import QObject, Signal
+from PySide6.QtCore import QObject, Qt, Signal
+from PySide6.QtGui import QKeyEvent
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
 from audiosearch.ai.search_engine import AiSearchEngine
@@ -16,6 +18,7 @@ from audiosearch.ai.vector_store import LibraryVectorIndex, vector_dir_for_db
 from audiosearch.browser.collections_tree import (
     KIND_COLLECTION,
     KIND_COLLECTION_FOLDER,
+    KIND_FAVORITES,
     SidebarViewTarget,
 )
 from audiosearch.browser.file_table import MountedFolderNode
@@ -361,34 +364,73 @@ def test_016_collection_browse_folders_direct_files_drilldown_and_search(tmp_pat
             timeout_sec=3.0,
             cond=lambda: win.table_model.folder_count == 1 and win.table_model.rowCount() == 2,
         )
-        assert win.path_edit.text() == "Magic / PackA"
+        assert win.path_edit.text() == str(root_a_dir / "PackA")
         assert win.up_btn.isEnabled() is True
         assert win._active_sidebar is not None
         assert win._active_sidebar.kind == KIND_COLLECTION_FOLDER
+        assert win.folder_tree.currentItem() is not None
+        assert win.folder_tree.currentItem().text(0) == "PackA"
         sub1 = win.table_model.folder_at(0)[0]
         assert sub1.name == "Sub1"
         assert win.table_model.record_at(1).filename == "top_in_packa.wav"
 
-        # 3. Drill deeper into Sub1 -> shows deep_hit.wav inside Sub1
+        # 3. Drill deeper into Sub1 -> shows deep_hit.wav, real physical path, sidebar stays on PackA
         win._on_table_folder_activated(sub1)
         _pump(
             app,
             timeout_sec=3.0,
             cond=lambda: win.table_model.folder_count == 0 and win.table_model.rowCount() == 1,
         )
-        assert win.path_edit.text() == "Magic / PackA / Sub1"
+        assert win.path_edit.text() == str(root_a_dir / "PackA" / "Sub1")
         assert win.table_model.record_at(0).filename == "deep_hit.wav"
+        assert win.folder_tree.currentItem() is not None
+        assert win.folder_tree.currentItem().text(0) == "PackA"
 
-        # 4. go_up() steps back Sub1 -> PackA -> Magic collection home
+        # 4. go_up() steps up real physical parents: Sub1 -> PackA -> RootA -> 全部素材
         win.go_up()
         _pump(
             app,
             timeout_sec=3.0,
             cond=lambda: win.table_model.folder_count == 1 and win.table_model.rowCount() == 2,
         )
-        assert win.path_edit.text() == "Magic / PackA"
+        assert win.path_edit.text() == str(root_a_dir / "PackA")
+        assert win.folder_tree.currentItem() is not None
+        assert win.folder_tree.currentItem().text(0) == "PackA"
 
         win.go_up()
+        _pump(
+            app,
+            timeout_sec=3.0,
+            cond=lambda: win.table_model.folder_count == 2 and win.table_model.rowCount() == 2,
+        )
+        assert win.path_edit.text() == str(root_a_dir)
+        assert win._active_sidebar is None
+        assert [win.table_model.folder_at(i)[0].name for i in range(2)] == ["Loose", "PackA"]
+
+        win.go_up()
+        _pump(
+            app,
+            timeout_sec=3.0,
+            cond=lambda: win.path_edit.text() == "全部素材" and win.table_model.folder_count == 0,
+        )
+        assert win.up_btn.isEnabled() is False
+
+        # Unwind history step-by-step back to Magic collection home
+        win.go_back()
+        _pump(app, timeout_sec=3.0, cond=lambda: win.path_edit.text() == str(root_a_dir))
+        win.go_back()
+        _pump(app, timeout_sec=3.0, cond=lambda: win.path_edit.text() == str(root_a_dir / "PackA"))
+        win.go_back()
+        _pump(
+            app,
+            timeout_sec=3.0,
+            cond=lambda: win.path_edit.text() == str(root_a_dir / "PackA" / "Sub1"),
+        )
+        assert win.folder_tree.currentItem() is not None
+        assert win.folder_tree.currentItem().text(0) == "PackA"
+        win.go_back()
+        _pump(app, timeout_sec=3.0, cond=lambda: win.path_edit.text() == str(root_a_dir / "PackA"))
+        win.go_back()
         _pump(
             app,
             timeout_sec=3.0,
@@ -398,7 +440,7 @@ def test_016_collection_browse_folders_direct_files_drilldown_and_search(tmp_pat
         assert win._active_sidebar is not None
         assert win._active_sidebar.kind == KIND_COLLECTION
 
-        # 5. Full-root mount drilldown & go_up() straight back to Magic collection home
+        # 5. Full-root mount drilldown: go_up() goes to 全部素材, go_back() returns RootB -> Magic
         root_b_node = win.table_model.folder_at(0)[0]
         win._on_table_folder_activated(root_b_node)
         _pump(
@@ -406,24 +448,36 @@ def test_016_collection_browse_folders_direct_files_drilldown_and_search(tmp_pat
             timeout_sec=3.0,
             cond=lambda: win.table_model.folder_count == 1 and win.table_model.rowCount() == 1,
         )
-        assert win.path_edit.text() == "Magic / RootB"
+        assert win.path_edit.text() == str(root_b_dir)
         assert win.table_model.folder_at(0)[0].name == "SubB"
         win.go_up()
         _pump(
             app,
             timeout_sec=3.0,
-            cond=lambda: win.table_model.folder_count == 2 and win.table_model.rowCount() == 3,
+            cond=lambda: win.path_edit.text() == "全部素材" and win.table_model.folder_count == 0,
         )
-        assert win.path_edit.text() == "Magic"
+        assert win.up_btn.isEnabled() is False
 
-        # 6. History Back / Forward restores collection subfolder -> Magic home
+        # 6. History Back / Forward restores RootB <-> Magic home
         win.go_back()
         _pump(
             app,
             timeout_sec=3.0,
-            cond=lambda: win.path_edit.text() == "Magic / RootB" and win.table_model.rowCount() == 1,
+            cond=lambda: win.path_edit.text() == str(root_b_dir) and win.table_model.rowCount() == 1,
+        )
+        win.go_back()
+        _pump(
+            app,
+            timeout_sec=3.0,
+            cond=lambda: win.path_edit.text() == "Magic" and win.table_model.folder_count == 2,
         )
         win.go_forward()
+        _pump(
+            app,
+            timeout_sec=3.0,
+            cond=lambda: win.path_edit.text() == str(root_b_dir) and win.table_model.rowCount() == 1,
+        )
+        win.go_back()
         _pump(
             app,
             timeout_sec=3.0,
@@ -473,6 +527,300 @@ def test_016_collection_browse_folders_direct_files_drilldown_and_search(tmp_pat
             timeout_sec=3.0,
             cond=lambda: win.table_model.folder_count == 1 and win.table_model.rowCount() == 2,
         )
+    finally:
+        win.close()
+        app.processEvents()
+
+
+def test_shortcut_navigation_up_physical_parent_and_back_previous_view(tmp_path: Path) -> None:
+    app = create_app([])
+
+    root_dir = tmp_path / "Sound Effects"
+    bundle_dir = root_dir / "Bundle"
+    category_dir = bundle_dir / "Category"
+    pack_sample_dir = category_dir / "PackSample"
+    _write_wav(pack_sample_dir / "wobble.wav")
+    _write_wav(pack_sample_dir / "Inner" / "inner_hit.wav")
+    _write_wav(category_dir / "OtherPack" / "other.wav")
+
+    db_path = tmp_path / "shortcut_nav.sqlite3"
+    store = LibraryStore(db_path)
+    root = store.add_root(root_dir, label="Sound Effects")
+    store.close()
+    LibraryScanner(db_path).scan_root(root.id)
+
+    store = LibraryStore(db_path)
+    folder_map = store.list_all_folder_paths(root.id)
+    pack_sample_id, pack_sample_rel = folder_map["bundle/category/packsample"]
+    coll = store.create_collection("Cartoon")
+    store.add_folder_to_collection(
+        coll.id,
+        root.id,
+        pack_sample_id,
+        pack_sample_rel,
+        label="PackSample",
+    )
+    store.close()
+
+    win = BrowserWindow(db_path, audition=_FakeAudition(), spot_client=_FakeSpotClient())
+    try:
+        # 1. Start on 我的收藏, then click left shortcut PackSample directly
+        fav_item = win.folder_tree.find_quick_item(KIND_FAVORITES)
+        assert fav_item is not None
+        win.folder_tree.setCurrentItem(fav_item)
+        _pump(app, timeout_sec=3.0, cond=lambda: win.path_edit.text() == "我的收藏")
+
+        coll_item = next(
+            win.folder_tree.topLevelItem(i)
+            for i in range(win.folder_tree.topLevelItemCount())
+            if win.folder_tree.topLevelItem(i).text(0) == "Cartoon"
+        )
+        cf_item = coll_item.child(0)
+        assert cf_item.text(0) == "PackSample"
+
+        win.folder_tree.setCurrentItem(cf_item)
+        _pump(
+            app,
+            timeout_sec=3.0,
+            cond=lambda: win.path_edit.text() == str(pack_sample_dir)
+            and win.table_model.folder_count == 1
+            and win.table_model.rowCount() == 2,
+        )
+        assert win.up_btn.isEnabled() is True
+
+        # Back returns to previous screen (我的收藏), NOT Cartoon group!
+        win.go_back()
+        _pump(app, timeout_sec=3.0, cond=lambda: win.path_edit.text() == "我的收藏")
+        assert win.folder_tree.currentItem() is fav_item
+
+        # Forward returns to PackSample shortcut
+        win.go_forward()
+        _pump(app, timeout_sec=3.0, cond=lambda: win.path_edit.text() == str(pack_sample_dir))
+        assert win.folder_tree.currentItem() is cf_item
+
+        # Up walks physical parent chain: PackSample -> Category -> Bundle -> Root -> 全部素材
+        win.go_up()
+        _pump(
+            app,
+            timeout_sec=3.0,
+            cond=lambda: win.path_edit.text() == str(category_dir)
+            and win.table_model.folder_count == 2,
+        )
+        assert [win.table_model.folder_at(i)[0].name for i in range(2)] == [
+            "OtherPack",
+            "PackSample",
+        ]
+        assert win._active_sidebar is None
+
+        win.go_up()
+        _pump(app, timeout_sec=3.0, cond=lambda: win.path_edit.text() == str(bundle_dir))
+        win.go_up()
+        _pump(app, timeout_sec=3.0, cond=lambda: win.path_edit.text() == str(root_dir))
+        win.go_up()
+        _pump(app, timeout_sec=3.0, cond=lambda: win.path_edit.text() == "全部素材")
+        assert win.up_btn.isEnabled() is False
+
+        # Back unwinds Root -> Bundle -> Category -> PackSample -> 我的收藏
+        for expected_path in (
+            str(root_dir),
+            str(bundle_dir),
+            str(category_dir),
+            str(pack_sample_dir),
+            "我的收藏",
+        ):
+            win.go_back()
+            _pump(app, timeout_sec=3.0, cond=lambda p=expected_path: win.path_edit.text() == p)
+
+        # 2. Enter Cartoon collection home, double-click PackSample, verify Backspace vs Alt+Left
+        win.folder_tree.setCurrentItem(coll_item)
+        _pump(
+            app,
+            timeout_sec=3.0,
+            cond=lambda: win.path_edit.text() == "Cartoon"
+            and win.table_model.folder_count == 1,
+        )
+        mounted_node = win.table_model.folder_at(0)[0]
+        win._on_table_folder_activated(mounted_node)
+        _pump(
+            app,
+            timeout_sec=3.0,
+            cond=lambda: win.path_edit.text() == str(pack_sample_dir)
+            and win.table_model.rowCount() == 2,
+        )
+
+        # Table Backspace triggers navigateUpRequested -> Category (physical parent, NOT Cartoon)
+        win.table_view.navigateUpRequested.emit()
+        _pump(
+            app,
+            timeout_sec=3.0,
+            cond=lambda: win.path_edit.text() == str(category_dir)
+            and win.table_model.folder_count == 2,
+        )
+
+        # Alt+Left goes back to PackSample, then back to Cartoon (previous screen)
+        alt_left = QKeyEvent(
+            QKeyEvent.Type.KeyPress,
+            Qt.Key.Key_Left,
+            Qt.KeyboardModifier.AltModifier,
+        )
+        assert win._handle_key_press(alt_left) is True
+        _pump(app, timeout_sec=3.0, cond=lambda: win.path_edit.text() == str(pack_sample_dir))
+        assert win.folder_tree.currentItem() is cf_item
+
+        assert win._handle_key_press(alt_left) is True
+        _pump(app, timeout_sec=3.0, cond=lambda: win.path_edit.text() == "Cartoon")
+        assert win.folder_tree.currentItem() is coll_item
+
+        # 3. Expand shortcut PackSample in sidebar, click child Inner, then go_up() highlights shortcut
+        cf_item.setExpanded(True)
+        _pump(app, timeout_sec=3.0, cond=lambda: cf_item.childCount() == 1)
+        inner_tree_item = cf_item.child(0)
+        assert inner_tree_item.text(0) == "Inner"
+        win.folder_tree.setCurrentItem(inner_tree_item)
+        _pump(
+            app,
+            timeout_sec=3.0,
+            cond=lambda: win.path_edit.text() == str(pack_sample_dir / "Inner")
+            and win.table_model.rowCount() == 1,
+        )
+        win.go_up()
+        _pump(app, timeout_sec=3.0, cond=lambda: win.path_edit.text() == str(pack_sample_dir))
+        assert win.folder_tree.currentItem() is cf_item
+
+        win.go_up()
+        _pump(app, timeout_sec=3.0, cond=lambda: win.path_edit.text() == str(category_dir))
+        assert win._active_sidebar is None
+        assert win.folder_tree.currentItem() is not cf_item
+    finally:
+        win.close()
+        app.processEvents()
+
+
+def test_collapsed_collection_stays_collapsed_when_entering_table_folders(tmp_path: Path) -> None:
+    app = create_app([])
+
+    root_dir = tmp_path / "Sound Effects"
+    category_dir = root_dir / "Bundle" / "Category"
+    pack_sample_dir = category_dir / "PackSample"
+    _write_wav(pack_sample_dir / "wobble.wav")
+    _write_wav(pack_sample_dir / "Inner" / "inner_hit.wav")
+    _write_wav(category_dir / "OtherPack" / "other.wav")
+
+    db_path = tmp_path / "collapsed_coll_nav.sqlite3"
+    store = LibraryStore(db_path)
+    root = store.add_root(root_dir, label="Sound Effects")
+    store.close()
+    LibraryScanner(db_path).scan_root(root.id)
+
+    store = LibraryStore(db_path)
+    folder_map = store.list_all_folder_paths(root.id)
+    pack_sample_id, pack_sample_rel = folder_map["bundle/category/packsample"]
+    coll = store.create_collection("Cartoon")
+    store.add_folder_to_collection(
+        coll.id,
+        root.id,
+        pack_sample_id,
+        pack_sample_rel,
+        label="PackSample",
+    )
+    store.close()
+
+    win = BrowserWindow(db_path, audition=_FakeAudition(), spot_client=_FakeSpotClient())
+    win.show()
+    try:
+        win.folder_tree.set_collapsed_collection_ids([coll.id])
+        _pump(app, timeout_sec=1.0)
+        coll_item = next(
+            win.folder_tree.topLevelItem(i)
+            for i in range(win.folder_tree.topLevelItemCount())
+            if win.folder_tree.topLevelItem(i).text(0) == "Cartoon"
+        )
+        assert coll_item.isExpanded() is False
+        assert coll.id in win.folder_tree.collapsed_collection_ids()
+
+        # 1. Click collapsed collection Cartoon -> opens collection home, keeps Cartoon collapsed
+        win.folder_tree.setCurrentItem(coll_item)
+        _pump(
+            app,
+            timeout_sec=3.0,
+            cond=lambda: win.path_edit.text() == "Cartoon"
+            and win.table_model.folder_count == 1,
+        )
+        assert coll_item.isExpanded() is False
+
+        # 2. Double-click mounted PackSample in middle table -> stays collapsed, proxy highlight on Cartoon
+        mounted_node = win.table_model.folder_at(0)[0]
+        win._on_table_folder_activated(mounted_node)
+        _pump(
+            app,
+            timeout_sec=3.0,
+            cond=lambda: win.path_edit.text() == str(pack_sample_dir)
+            and win.table_model.folder_count == 1
+            and win.table_model.rowCount() == 2,
+        )
+        assert coll_item.isExpanded() is False
+        assert coll.id in win.folder_tree.collapsed_collection_ids()
+        assert win.folder_tree.currentItem() is coll_item
+        assert win.folder_tree._selection_is_ancestor_proxy is True
+
+        # 3. Drill deeper into Inner -> stays collapsed, proxy highlight stays on Cartoon
+        inner_node = win.table_model.folder_at(0)[0]
+        assert inner_node.name == "Inner"
+        win._on_table_folder_activated(inner_node)
+        _pump(
+            app,
+            timeout_sec=3.0,
+            cond=lambda: win.path_edit.text() == str(pack_sample_dir / "Inner")
+            and win.table_model.rowCount() == 1,
+        )
+        assert coll_item.isExpanded() is False
+        assert coll.id in win.folder_tree.collapsed_collection_ids()
+        assert win.folder_tree.currentItem() is coll_item
+        assert win.folder_tree._selection_is_ancestor_proxy is True
+
+        # 4. go_up() to PackSample, then to Category (outside collection), then go_back() & reload()
+        win.go_up()
+        _pump(app, timeout_sec=3.0, cond=lambda: win.path_edit.text() == str(pack_sample_dir))
+        assert coll_item.isExpanded() is False
+        assert win.folder_tree.currentItem() is coll_item
+
+        win.go_up()
+        _pump(app, timeout_sec=3.0, cond=lambda: win.path_edit.text() == str(category_dir))
+        assert coll_item.isExpanded() is False
+        assert win._active_sidebar is None
+
+        win.go_back()
+        _pump(app, timeout_sec=3.0, cond=lambda: win.path_edit.text() == str(pack_sample_dir))
+        assert coll_item.isExpanded() is False
+        assert coll.id in win.folder_tree.collapsed_collection_ids()
+        assert win.folder_tree.currentItem() is coll_item
+        assert win.folder_tree._selection_is_ancestor_proxy is True
+
+        win.folder_tree.reload(keep_location=win._location, keep_target=win._active_sidebar)
+        _pump(app, timeout_sec=1.0)
+        coll_item = next(
+            win.folder_tree.topLevelItem(i)
+            for i in range(win.folder_tree.topLevelItemCount())
+            if win.folder_tree.topLevelItem(i).text(0) == "Cartoon"
+        )
+        assert coll_item.isExpanded() is False
+        assert win.folder_tree.currentItem() is coll_item
+        assert win.folder_tree._selection_is_ancestor_proxy is True
+
+        # 5. Clicking proxy-highlighted Cartoon header again returns to Cartoon collection home
+        coll_rect = win.folder_tree.visualItemRect(coll_item)
+        assert not coll_rect.isNull()
+        QTest.mouseClick(
+            win.folder_tree.viewport(), Qt.MouseButton.LeftButton, pos=coll_rect.center()
+        )
+        _pump(
+            app,
+            timeout_sec=3.0,
+            cond=lambda: win.path_edit.text() == "Cartoon"
+            and win.table_model.folder_count == 1,
+        )
+        assert coll_item.isExpanded() is False
+        assert coll.id in win.folder_tree.collapsed_collection_ids()
     finally:
         win.close()
         app.processEvents()
