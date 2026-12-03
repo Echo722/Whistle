@@ -19,7 +19,7 @@ from typing import Any
 from audiosearch.browser.runtime_paths import executable_dir, is_frozen
 
 APP_NAME = "Whistle"
-APP_VERSION = "0.2.4"
+APP_VERSION = "0.2.5"
 RUNTIME_ABI = 2
 DEFAULT_GITHUB_REPO = "Echo722/Whistle"
 
