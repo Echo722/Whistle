@@ -237,20 +237,9 @@ class _QuerySignals(QObject):
 
 
 @dataclass(frozen=True, slots=True)
-class _CollectionBrowseContext:
-    collection_id: int
-    collection_name: str
-    mount_root_id: int
-    mount_folder_id: int | None
-    mount_rel_path: str
-    mount_label: str
-
-
-@dataclass(frozen=True, slots=True)
 class _NavHistoryEntry:
     location: TreeLocation
     sidebar: SidebarViewTarget | None = None
-    collection_ctx: _CollectionBrowseContext | None = None
 
 
 class _QueryWorker:
@@ -1317,7 +1306,6 @@ class BrowserWindow(QMainWindow):
         )
 
         self._location = TreeLocation(None, None, "", "全部素材")
-        self._collection_browse_ctx: _CollectionBrowseContext | None = None
         self._history: list[_NavHistoryEntry] = [_NavHistoryEntry(self._location)]
         self._history_idx = 0
         self._current_file: FileRecord | None = None
@@ -2535,14 +2523,36 @@ class BrowserWindow(QMainWindow):
                 return coll.name
         return "我的合集"
 
+    def _physical_display_path(self, root_id: int | None, folder_rel_path: str) -> str:
+        if root_id is None:
+            return "全部素材"
+        root = self.store.get_root(int(root_id))
+        rel = str(folder_rel_path or "").strip("/")
+        if root is None:
+            return rel or "根目录"
+        return str(Path(root.path) / Path(rel)) if rel else str(root.path)
+
+    def _collection_covers_location(
+        self, collection_id: int | None, root_id: int | None, folder_rel_path: str
+    ) -> bool:
+        if collection_id is None or root_id is None:
+            return False
+        target_cf = str(folder_rel_path or "").strip("/").casefold()
+        for cf in self.store.list_collection_folders(int(collection_id)):
+            if cf.root_id != root_id:
+                continue
+            cf_rel = str(cf.folder_rel_path or "").strip("/").casefold()
+            if not cf_rel or target_cf == cf_rel or target_cf.startswith(cf_rel + "/"):
+                return True
+        return False
+
     def _push_nav_history(
         self,
         loc: TreeLocation,
         *,
         sidebar: SidebarViewTarget | None,
-        collection_ctx: _CollectionBrowseContext | None,
     ) -> None:
-        entry = _NavHistoryEntry(loc, sidebar=sidebar, collection_ctx=collection_ctx)
+        entry = _NavHistoryEntry(loc, sidebar=sidebar)
         if 0 <= self._history_idx < len(self._history) and self._history[self._history_idx] == entry:
             return
         del self._history[self._history_idx + 1 :]
@@ -2550,10 +2560,9 @@ class BrowserWindow(QMainWindow):
         self._history_idx = len(self._history) - 1
 
     def _restore_nav_history_entry(self, entry: _NavHistoryEntry) -> None:
-        prev_sig = (self._location, self._active_sidebar, self._collection_browse_ctx)
-        next_sig = (entry.location, entry.sidebar, entry.collection_ctx)
+        prev_sig = (self._location, self._active_sidebar)
+        next_sig = (entry.location, entry.sidebar)
         self._active_sidebar = entry.sidebar
-        self._collection_browse_ctx = entry.collection_ctx
         self._location = entry.location
         if entry.sidebar is not None:
             self.folder_tree.select_target(entry.sidebar)
@@ -2604,7 +2613,6 @@ class BrowserWindow(QMainWindow):
             self._push_nav_history(
                 loc,
                 sidebar=self._active_sidebar,
-                collection_ctx=self._collection_browse_ctx,
             )
         self._update_nav_buttons()
         self._refresh_active_view(from_navigation=True, reveal_file_id=reveal_file_id)
@@ -2660,99 +2668,89 @@ class BrowserWindow(QMainWindow):
 
     @Slot()
     def go_up(self) -> None:
-        loc = self._location
-        if (
-            self._collection_browse_ctx is not None
-            and self._active_sidebar is not None
-            and self._active_sidebar.kind == KIND_COLLECTION_FOLDER
+        if self._active_sidebar is not None and self._active_sidebar.kind in (
+            KIND_COLLECTION,
+            KIND_FAVORITES,
+            KIND_RECENT,
+            KIND_DUPLICATES,
         ):
-            ctx = self._collection_browse_ctx
-            at_mount_entry = (
-                loc.root_id == ctx.mount_root_id
-                and loc.folder_id == ctx.mount_folder_id
-                and loc.folder_rel_path == ctx.mount_rel_path
-            )
-            if at_mount_entry:
-                home_target = SidebarViewTarget(
-                    kind=KIND_COLLECTION,
-                    collection_id=ctx.collection_id,
-                    display_path=ctx.collection_name,
-                )
-                self._collection_browse_ctx = None
-                self._active_sidebar = home_target
-                self.table_model.clear_played_marks()
-                home_loc = TreeLocation(None, None, "", ctx.collection_name)
-                self._location = home_loc
-                self.path_edit.setText(ctx.collection_name)
-                self.folder_tree.select_target(home_target)
-                self._push_nav_history(home_loc, sidebar=home_target, collection_ctx=None)
-                self._update_nav_buttons()
-                self._refresh_active_view(from_navigation=True)
-                return
-
-            folder = self.store.get_folder(loc.folder_id) if loc.folder_id is not None else None
-            if folder is None or folder.parent_id is None:
-                parent_fid = ctx.mount_folder_id if ctx.mount_folder_id is not None else None
-                parent_rel = ctx.mount_rel_path if ctx.mount_folder_id is not None else ""
-            else:
-                parent = self.store.get_folder(folder.parent_id)
-                if parent is None:
-                    parent_fid = ctx.mount_folder_id
-                    parent_rel = ctx.mount_rel_path
-                else:
-                    parent_fid = parent.id
-                    parent_rel = parent.rel_path
-
-            if ctx.mount_rel_path and parent_rel.startswith(ctx.mount_rel_path + "/"):
-                tail = parent_rel[len(ctx.mount_rel_path) + 1 :]
-                disp = f"{ctx.collection_name} / {ctx.mount_label} / {tail}"
-            elif parent_rel and not ctx.mount_rel_path:
-                disp = f"{ctx.collection_name} / {ctx.mount_label} / {parent_rel}"
-            else:
-                disp = f"{ctx.collection_name} / {ctx.mount_label}"
-
-            parent_target = SidebarViewTarget(
-                kind=KIND_COLLECTION_FOLDER,
-                collection_id=ctx.collection_id,
-                root_id=ctx.mount_root_id,
-                folder_id=parent_fid,
-                folder_rel_path=parent_rel,
-                display_path=disp,
-            )
-            self._active_sidebar = parent_target
-            self.folder_tree.select_target(parent_target)
-            self._set_location(
-                TreeLocation(ctx.mount_root_id, parent_fid, parent_rel, disp),
-                record_history=True,
-            )
             return
-
+        loc = self._location
         if loc.root_id is None:
             return
         if loc.folder_id is None:
-            target = TreeLocation(None, None, "", "全部素材")
+            clean_rel = str(loc.folder_rel_path or "").strip("/")
+            if clean_rel:
+                parent_rel = Path(clean_rel).parent.as_posix()
+                if parent_rel in ("", "."):
+                    target = TreeLocation(
+                        loc.root_id, None, "", self._physical_display_path(loc.root_id, "")
+                    )
+                else:
+                    folder_map = self.store.list_all_folder_paths(loc.root_id)
+                    hit = folder_map.get(parent_rel.casefold())
+                    if hit is not None:
+                        parent_fid, parent_exact_rel = hit
+                        target = TreeLocation(
+                            loc.root_id,
+                            parent_fid,
+                            parent_exact_rel,
+                            self._physical_display_path(loc.root_id, parent_exact_rel),
+                        )
+                    else:
+                        target = TreeLocation(
+                            loc.root_id, None, "", self._physical_display_path(loc.root_id, "")
+                        )
+            else:
+                target = TreeLocation(None, None, "", "全部素材")
         else:
             folder = self.store.get_folder(loc.folder_id)
-            root = self.store.get_root(loc.root_id)
             if folder is None or folder.parent_id is None:
-                display = root.path if root is not None else "根目录"
-                target = TreeLocation(loc.root_id, None, "", display)
+                target = TreeLocation(
+                    loc.root_id, None, "", self._physical_display_path(loc.root_id, "")
+                )
             else:
                 parent = self.store.get_folder(folder.parent_id)
                 if parent is None:
-                    display = root.path if root is not None else "根目录"
-                    target = TreeLocation(loc.root_id, None, "", display)
+                    target = TreeLocation(
+                        loc.root_id, None, "", self._physical_display_path(loc.root_id, "")
+                    )
                 else:
-                    display = str(Path(root.path) / Path(parent.rel_path)) if root else parent.rel_path
-                    target = TreeLocation(loc.root_id, parent.id, parent.rel_path, display)
-        was_sidebar = self._active_sidebar is not None
-        self._collection_browse_ctx = None
-        self._active_sidebar = None
-        self.folder_tree.select_location(target.root_id, target.folder_id)
-        if target == self._location and was_sidebar:
+                    target = TreeLocation(
+                        loc.root_id,
+                        parent.id,
+                        parent.rel_path,
+                        self._physical_display_path(loc.root_id, parent.rel_path),
+                    )
+
+        new_sidebar: SidebarViewTarget | None = None
+        if (
+            self._active_sidebar is not None
+            and self._active_sidebar.kind == KIND_COLLECTION_FOLDER
+            and self._collection_covers_location(
+                self._active_sidebar.collection_id, target.root_id, target.folder_rel_path
+            )
+        ):
+            new_sidebar = SidebarViewTarget(
+                kind=KIND_COLLECTION_FOLDER,
+                collection_id=self._active_sidebar.collection_id,
+                root_id=target.root_id,
+                folder_id=target.folder_id,
+                folder_rel_path=target.folder_rel_path,
+                display_path=target.display_path,
+            )
+
+        prev_sidebar = self._active_sidebar
+        self._active_sidebar = new_sidebar
+        if new_sidebar is not None:
+            self.folder_tree.select_target(new_sidebar)
+        else:
+            self.folder_tree.select_location(target.root_id, target.folder_id)
+
+        if target == self._location and prev_sidebar != new_sidebar:
             self.table_model.clear_played_marks()
             self.path_edit.setText(target.display_path)
-            self._push_nav_history(target, sidebar=None, collection_ctx=None)
+            self._push_nav_history(target, sidebar=new_sidebar)
             self._update_nav_buttons()
             self._refresh_active_view(from_navigation=True)
             return
@@ -2763,7 +2761,6 @@ class BrowserWindow(QMainWindow):
         self._leave_recent_sort_if_needed()
         was_cleared = self._clear_search_for_directory_browse() if loc.root_id is not None else False
         was_sidebar = self._active_sidebar is not None
-        self._collection_browse_ctx = None
         self._active_sidebar = None
         was_dup = self._dup_mode
         if self._dup_mode:
@@ -2776,7 +2773,7 @@ class BrowserWindow(QMainWindow):
         if loc == self._location:
             if was_sidebar or was_dup or was_cleared:
                 self.table_model.clear_played_marks()
-                self._push_nav_history(loc, sidebar=None, collection_ctx=None)
+                self._push_nav_history(loc, sidebar=None)
             self.path_edit.setText(loc.display_path)
             self._update_nav_buttons()
             self._refresh_active_view(from_navigation=True)
@@ -3322,23 +3319,14 @@ class BrowserWindow(QMainWindow):
             and self._active_sidebar.collection_id is not None
         ):
             coll_id = int(self._active_sidebar.collection_id)
-            coll_name = self._collection_name_by_id(coll_id)
-            mount_label = str(getattr(folder, "name", "") or "目录")
-            mount_rel = str(getattr(folder, "rel_path", "") or "")
+            mount_root_id = int(folder.root_id)
             mount_fid = getattr(folder, "id", None)
-            self._collection_browse_ctx = _CollectionBrowseContext(
-                collection_id=coll_id,
-                collection_name=coll_name,
-                mount_root_id=int(folder.root_id),
-                mount_folder_id=mount_fid,
-                mount_rel_path=mount_rel,
-                mount_label=mount_label,
-            )
-            disp = f"{coll_name} / {mount_label}"
+            mount_rel = str(getattr(folder, "rel_path", "") or "")
+            disp = self._physical_display_path(mount_root_id, mount_rel)
             target = SidebarViewTarget(
                 kind=KIND_COLLECTION_FOLDER,
                 collection_id=coll_id,
-                root_id=int(folder.root_id),
+                root_id=mount_root_id,
                 folder_id=mount_fid,
                 folder_rel_path=mount_rel,
                 display_path=disp,
@@ -3346,44 +3334,34 @@ class BrowserWindow(QMainWindow):
             self._active_sidebar = target
             self.folder_tree.select_target(target)
             self._set_location(
-                TreeLocation(int(folder.root_id), mount_fid, mount_rel, disp),
+                TreeLocation(mount_root_id, mount_fid, mount_rel, disp),
                 record_history=True,
             )
             return
 
         if (
-            self._collection_browse_ctx is not None
-            and self._active_sidebar is not None
+            self._active_sidebar is not None
             and self._active_sidebar.kind == KIND_COLLECTION_FOLDER
         ):
-            ctx = self._collection_browse_ctx
-            if ctx.mount_rel_path and folder.rel_path.startswith(ctx.mount_rel_path + "/"):
-                tail = folder.rel_path[len(ctx.mount_rel_path) + 1 :]
-            else:
-                tail = folder.rel_path
-            disp = (
-                f"{ctx.collection_name} / {ctx.mount_label} / {tail}"
-                if tail
-                else f"{ctx.collection_name} / {ctx.mount_label}"
-            )
+            coll_id = self._active_sidebar.collection_id
+            disp = self._physical_display_path(int(folder.root_id), folder.rel_path)
             target = SidebarViewTarget(
                 kind=KIND_COLLECTION_FOLDER,
-                collection_id=ctx.collection_id,
+                collection_id=coll_id,
                 root_id=int(folder.root_id),
                 folder_id=folder.id,
                 folder_rel_path=folder.rel_path,
                 display_path=disp,
             )
             self._active_sidebar = target
+            self.folder_tree.select_target(target)
             self._set_location(
                 TreeLocation(int(folder.root_id), folder.id, folder.rel_path, disp),
                 record_history=True,
             )
             return
 
-        root = self.store.get_root(folder.root_id)
-        disp = str(Path(root.path) / Path(folder.rel_path)) if root is not None else folder.rel_path
-        self._collection_browse_ctx = None
+        disp = self._physical_display_path(folder.root_id, folder.rel_path)
         self._active_sidebar = None
         self.folder_tree.select_location(folder.root_id, folder.id)
         self._set_location(
@@ -3419,7 +3397,6 @@ class BrowserWindow(QMainWindow):
         self._search_timer.stop()
         self._history_record_timer.stop()
         self._leave_recent_sort_if_needed()
-        self._collection_browse_ctx = None
         self._active_sidebar = None
         if self._dup_mode:
             self._dup_mode = False
@@ -4844,58 +4821,33 @@ class BrowserWindow(QMainWindow):
     @Slot(object)
     def _on_sidebar_view_selected(self, target: SidebarViewTarget) -> None:
         self._clear_search_for_directory_browse()
-        if target != self._active_sidebar:
-            self.table_model.clear_played_marks()
-        self._active_sidebar = target
-
         if target.kind == KIND_COLLECTION_FOLDER and target.root_id is not None:
-            coll_id = int(target.collection_id) if target.collection_id is not None else 0
-            coll_name = self._collection_name_by_id(coll_id) if coll_id > 0 else "我的合集"
-            cfs = self.store.list_collection_folders(coll_id) if coll_id > 0 else []
-            matched_cf = next(
-                (
-                    cf
-                    for cf in cfs
-                    if cf.root_id == target.root_id and cf.folder_rel_path == target.folder_rel_path
-                ),
-                None,
+            disp = self._physical_display_path(target.root_id, target.folder_rel_path)
+            norm_target = SidebarViewTarget(
+                kind=KIND_COLLECTION_FOLDER,
+                collection_id=target.collection_id,
+                root_id=int(target.root_id),
+                folder_id=target.folder_id,
+                folder_rel_path=target.folder_rel_path,
+                display_path=disp,
             )
-            mount_fid = matched_cf.folder_id if matched_cf is not None else target.folder_id
-            mount_rel = (
-                matched_cf.folder_rel_path if matched_cf is not None else target.folder_rel_path
-            )
-            if matched_cf is not None and matched_cf.label:
-                mount_label = matched_cf.label
-            elif target.folder_rel_path:
-                mount_label = Path(target.folder_rel_path).name
-            else:
-                root_obj = self.store.get_root(target.root_id)
-                mount_label = root_obj.label if root_obj is not None else "根目录"
-            self._collection_browse_ctx = _CollectionBrowseContext(
-                collection_id=coll_id,
-                collection_name=coll_name,
-                mount_root_id=int(target.root_id),
-                mount_folder_id=mount_fid,
-                mount_rel_path=mount_rel,
-                mount_label=mount_label,
-            )
-            disp = target.display_path or f"{coll_name} / {mount_label}"
+            if norm_target != self._active_sidebar:
+                self.table_model.clear_played_marks()
+            self._active_sidebar = norm_target
             self.path_edit.setText(disp)
             loc = TreeLocation(
-                target.root_id,
+                int(target.root_id),
                 target.folder_id,
                 target.folder_rel_path,
                 disp,
             )
             self._location = loc
-            self._push_nav_history(
-                loc,
-                sidebar=target,
-                collection_ctx=self._collection_browse_ctx,
-            )
+            self._push_nav_history(loc, sidebar=norm_target)
             self._update_nav_buttons()
         else:
-            self._collection_browse_ctx = None
+            if target != self._active_sidebar:
+                self.table_model.clear_played_marks()
+            self._active_sidebar = target
             disp = target.display_path or (
                 self._collection_name_by_id(int(target.collection_id))
                 if target.collection_id is not None
@@ -4904,7 +4856,7 @@ class BrowserWindow(QMainWindow):
             self.path_edit.setText(disp)
             loc = TreeLocation(None, None, "", disp)
             self._location = loc
-            self._push_nav_history(loc, sidebar=target, collection_ctx=None)
+            self._push_nav_history(loc, sidebar=target)
             self._update_nav_buttons()
 
         if target.kind == KIND_RECENT:

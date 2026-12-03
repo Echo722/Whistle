@@ -1040,6 +1040,68 @@ class FolderTree(QTreeWidget):
         finally:
             self._suppress_signal = False
 
+    @staticmethod
+    def _shortcut_match_relation(
+        cf_item: QTreeWidgetItem,
+        root_id: int | None,
+        folder_id: int | None,
+        target_rel: str,
+    ) -> tuple[bool, bool, str]:
+        """Return ``(is_exact, is_ancestor, cf_rel)`` for a ``KIND_COLLECTION_FOLDER`` node."""
+        if (
+            root_id is None
+            or cf_item.data(0, _KIND_ROLE) != KIND_COLLECTION_FOLDER
+            or cf_item.data(0, _ROOT_ID_ROLE) != root_id
+        ):
+            return False, False, ""
+        cf_fid = cf_item.data(0, _FOLDER_ID_ROLE)
+        cf_rel = str(cf_item.data(0, _REL_PATH_ROLE) or "").strip("/")
+        cf_cf = cf_rel.casefold()
+        target_cf = target_rel.strip("/").casefold()
+        if folder_id is not None and cf_fid is not None:
+            is_exact = cf_fid == folder_id
+        else:
+            is_exact = cf_cf == target_cf and (folder_id is None) == (cf_fid is None)
+        is_ancestor = (not is_exact) and (
+            (not cf_cf and bool(target_cf))
+            or (bool(cf_cf) and target_cf.startswith(cf_cf + "/"))
+        )
+        return is_exact, is_ancestor, cf_rel
+
+    def _resolve_loaded_descendant(
+        self, cf_item: QTreeWidgetItem, folder_id: int | None
+    ) -> tuple[QTreeWidgetItem, bool]:
+        if (
+            folder_id is None
+            or not cf_item.isExpanded()
+            or not cf_item.data(0, _LOADED_ROLE)
+        ):
+            return cf_item, False
+        chain = self._folder_ancestor_chain(folder_id)
+        cf_fid = cf_item.data(0, _FOLDER_ID_ROLE)
+        if cf_fid is None:
+            sub_chain = chain
+        elif cf_fid in chain:
+            sub_chain = chain[chain.index(cf_fid) + 1 :]
+        else:
+            sub_chain = []
+        if not sub_chain:
+            return cf_item, False
+        cur = cf_item
+        for target_fid in sub_chain:
+            if not cur.isExpanded() or not cur.data(0, _LOADED_ROLE):
+                return cur, False
+            matched = None
+            for c_idx in range(cur.childCount()):
+                ch = cur.child(c_idx)
+                if ch.data(0, _FOLDER_ID_ROLE) == target_fid:
+                    matched = ch
+                    break
+            if matched is None:
+                return cur, False
+            cur = matched
+        return cur, True
+
     def _select_target_silent(self, target: SidebarViewTarget) -> None:
         self._suppress_signal = True
         try:
@@ -1059,14 +1121,35 @@ class FolderTree(QTreeWidget):
                 if target.kind == KIND_COLLECTION:
                     self.setCurrentItem(c_item)
                     return
+                if not c_item.isExpanded():
+                    self._selection_is_ancestor_proxy = True
+                    self.setCurrentItem(c_item)
+                    return
+                best: tuple[tuple[int, int, int], QTreeWidgetItem, bool] | None = None
                 for j in range(c_item.childCount()):
                     cf_item = c_item.child(j)
-                    if (
-                        cf_item.data(0, _ROOT_ID_ROLE) == target.root_id
-                        and str(cf_item.data(0, _REL_PATH_ROLE) or "") == target.folder_rel_path
-                    ):
-                        self.setCurrentItem(cf_item)
-                        return
+                    is_exact, is_ancestor, cf_rel = self._shortcut_match_relation(
+                        cf_item,
+                        target.root_id,
+                        target.folder_id,
+                        target.folder_rel_path,
+                    )
+                    if not is_exact and not is_ancestor:
+                        continue
+                    score = (1 if is_exact else 0, len(cf_rel), -j)
+                    if best is None or score > best[0]:
+                        best = (score, cf_item, is_exact)
+                if best is not None:
+                    _, best_cf, is_exact = best
+                    if is_exact:
+                        target_item, reached_exact = best_cf, True
+                    else:
+                        target_item, reached_exact = self._resolve_loaded_descendant(
+                            best_cf, target.folder_id
+                        )
+                    self._selection_is_ancestor_proxy = not reached_exact
+                    self.setCurrentItem(target_item)
+                    return
                 self.setCurrentItem(c_item)
                 return
         finally:
@@ -1079,8 +1162,6 @@ class FolderTree(QTreeWidget):
     def _find_best_shortcut_item(
         self, root_id: int, folder_id: int | None, target_rel: str
     ) -> tuple[QTreeWidgetItem, QTreeWidgetItem, bool] | None:
-        target_clean = target_rel.strip("/")
-        target_cf = target_clean.casefold()
         best: tuple[tuple[int, int, int, int], QTreeWidgetItem, QTreeWidgetItem, bool] | None = None
         order = 0
         for idx in range(self.topLevelItemCount()):
@@ -1091,19 +1172,9 @@ class FolderTree(QTreeWidget):
                 cf_item = c_item.child(j)
                 if cf_item.data(0, _KIND_ROLE) != KIND_COLLECTION_FOLDER:
                     continue
-                if cf_item.data(0, _ROOT_ID_ROLE) != root_id:
-                    continue
                 order += 1
-                cf_fid = cf_item.data(0, _FOLDER_ID_ROLE)
-                cf_rel = str(cf_item.data(0, _REL_PATH_ROLE) or "").strip("/")
-                cf_cf = cf_rel.casefold()
-                if folder_id is not None and cf_fid is not None:
-                    is_exact = cf_fid == folder_id
-                else:
-                    is_exact = cf_cf == target_cf and (folder_id is None) == (cf_fid is None)
-                is_ancestor = (not is_exact) and (
-                    (not cf_cf and bool(target_cf))
-                    or (bool(cf_cf) and target_cf.startswith(cf_cf + "/"))
+                is_exact, is_ancestor, cf_rel = self._shortcut_match_relation(
+                    cf_item, root_id, folder_id, target_rel
                 )
                 if not is_exact and not is_ancestor:
                     continue
@@ -1171,34 +1242,12 @@ class FolderTree(QTreeWidget):
                         if cid is not None:
                             self._collapsed_collections.discard(int(cid))
                         did_change_layout = True
-                    target_item = cf_item
-                    reached_exact = is_exact
-                    if not is_exact and cf_item.isExpanded() and cf_item.data(0, _LOADED_ROLE):
-                        chain = self._folder_ancestor_chain(folder_id)
-                        cf_fid = cf_item.data(0, _FOLDER_ID_ROLE)
-                        if cf_fid is None:
-                            sub_chain = chain
-                        elif cf_fid in chain:
-                            sub_chain = chain[chain.index(cf_fid) + 1 :]
-                        else:
-                            sub_chain = []
-                        cur = cf_item
-                        reached_exact = bool(sub_chain)
-                        for target_fid in sub_chain:
-                            if not cur.isExpanded() or not cur.data(0, _LOADED_ROLE):
-                                reached_exact = False
-                                break
-                            matched = None
-                            for c_idx in range(cur.childCount()):
-                                ch = cur.child(c_idx)
-                                if ch.data(0, _FOLDER_ID_ROLE) == target_fid:
-                                    matched = ch
-                                    break
-                            if matched is None:
-                                reached_exact = False
-                                break
-                            cur = matched
-                        target_item = cur
+                    if is_exact:
+                        target_item, reached_exact = cf_item, True
+                    else:
+                        target_item, reached_exact = self._resolve_loaded_descendant(
+                            cf_item, folder_id
+                        )
                     self._selection_is_ancestor_proxy = not reached_exact
                     self.setCurrentItem(target_item)
                     if scroll or expand:
@@ -1208,21 +1257,36 @@ class FolderTree(QTreeWidget):
                     return True
 
             if not expand and not prefer_shortcut:
-                cur_item = self.currentItem()
-                if (
-                    cur_item is not None
-                    and cur_item.data(0, _KIND_ROLE) == KIND_COLLECTION_FOLDER
-                    and cur_item.data(0, _ROOT_ID_ROLE) == root_id
-                ):
-                    cur_fid = cur_item.data(0, _FOLDER_ID_ROLE)
-                    cur_rel = str(cur_item.data(0, _REL_PATH_ROLE) or "")
-                    is_exact = cur_fid == folder_id
-                    is_descendant = folder_id is not None and (
-                        (not cur_rel and bool(target_rel))
-                        or (bool(cur_rel) and target_rel.startswith(cur_rel + "/"))
+                cf_item: QTreeWidgetItem | None = None
+                p = self.currentItem()
+                while p is not None:
+                    p_kind = p.data(0, _KIND_ROLE)
+                    if p_kind == KIND_COLLECTION_FOLDER:
+                        cf_item = p
+                        break
+                    if p_kind in (KIND_COLLECTION, KIND_SECTION_DIVIDER, _KIND_ALL, _KIND_ROOT):
+                        break
+                    p = p.parent()
+                if cf_item is not None:
+                    is_exact, is_ancestor, _ = self._shortcut_match_relation(
+                        cf_item, root_id, folder_id, target_rel
                     )
-                    if is_exact or is_descendant:
-                        self._selection_is_ancestor_proxy = not is_exact
+                    if is_exact or is_ancestor:
+                        c_parent = cf_item.parent()
+                        if c_parent is not None and not c_parent.isExpanded():
+                            self._selection_is_ancestor_proxy = True
+                            self.setCurrentItem(c_parent)
+                            return True
+                    if is_exact:
+                        self._selection_is_ancestor_proxy = False
+                        self.setCurrentItem(cf_item)
+                        return True
+                    if is_ancestor:
+                        target_item, reached_exact = self._resolve_loaded_descendant(
+                            cf_item, folder_id
+                        )
+                        self._selection_is_ancestor_proxy = not reached_exact
+                        self.setCurrentItem(target_item)
                         return True
 
             root_item = self.find_root_item(root_id)
