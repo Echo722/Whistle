@@ -63,9 +63,11 @@ def paint_selection_chrome(
     painter.save()
     try:
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+        # Clip and fill inside exact cell bounds so non-cosmetic strokes cannot bleed
+        # into neighboring rows/columns during HiDPI partial repaints.
+        painter.setClipRect(r, Qt.ClipOperation.IntersectClip)
         if not is_selected:
-            painter.setPen(QPen(COLUMN_DIVIDER, 1))
-            painter.drawLine(r.right(), r.top(), r.right(), r.bottom())
+            painter.fillRect(r.right(), r.top(), 1, r.height(), COLUMN_DIVIDER)
             return
 
         is_active = bool(opt.state & QStyle.StateFlag.State_Active)
@@ -73,20 +75,16 @@ def paint_selection_chrome(
         mark_color = theme.SELECT_MARK if is_active else theme.SELECT_MARK_INACTIVE
 
         if r.height() >= 3:
-            painter.setPen(QPen(COLUMN_DIVIDER_SELECTED, 1))
-            painter.drawLine(r.right(), r.top() + 1, r.right(), r.bottom() - 1)
-        painter.setPen(QPen(border_color, 1))
-        painter.drawLine(r.left(), r.top(), r.right(), r.top())
-        painter.drawLine(r.left(), r.bottom(), r.right(), r.bottom())
+            painter.fillRect(r.right(), r.top() + 1, 1, r.height() - 2, COLUMN_DIVIDER_SELECTED)
+        painter.fillRect(r.left(), r.top(), r.width(), 1, border_color)
+        painter.fillRect(r.left(), r.bottom(), r.width(), 1, border_color)
 
         if isinstance(opt.widget, QTableView):
             header = opt.widget.horizontalHeader()
             cached = getattr(opt.widget, "_first_visible_visual_col_cached", None)
             first_vis = int(cached) if cached is not None else _first_visible_visual_col(opt.widget)
             if header.visualIndex(index.column()) == first_vis:
-                painter.setPen(Qt.PenStyle.NoPen)
-                painter.setBrush(mark_color)
-                painter.drawRect(QRectF(float(r.left()), float(r.top()), 3.0, float(r.height())))
+                painter.fillRect(r.left(), r.top(), min(3, r.width()), r.height(), mark_color)
     finally:
         painter.restore()
 
