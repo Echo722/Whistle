@@ -1259,6 +1259,7 @@ class BrowserWindow(QMainWindow):
         self._ai_mode = False
         self._similar_request: tuple[int, tuple[float, float] | None] | None = None
         self._ai_search_gen = 0
+        self._pending_ai_scroll_top = False
         self._ai_search_signals = _AiSearchSignals(self)
         self._ai_search_signals.finished.connect(self._on_ai_search_finished)
         self._ai_search_signals.failed.connect(self._on_ai_search_failed)
@@ -1287,6 +1288,7 @@ class BrowserWindow(QMainWindow):
 
         self.thumbnail_manager = ThumbnailManager(self.store, parent=self)
         self._query_gen = 0
+        self._pending_query_scroll_top = False
         self._query_signals = _QuerySignals(self)
         self._query_signals.finished.connect(self._on_query_finished)
         self._query_signals.failed.connect(self._on_query_failed)
@@ -2618,15 +2620,20 @@ class BrowserWindow(QMainWindow):
         self._refresh_active_view(from_navigation=True, reveal_file_id=reveal_file_id)
 
     def _refresh_active_view(
-        self, *, from_navigation: bool = False, reveal_file_id: int | None = None
+        self,
+        *,
+        from_navigation: bool = False,
+        reveal_file_id: int | None = None,
+        scroll_to_top: bool | None = None,
     ) -> None:
+        reset_scroll = bool(from_navigation) if scroll_to_top is None else bool(scroll_to_top)
         if self._similar_request is not None:
             file_id, seed_range = self._similar_request
-            self._start_find_similar(file_id, seed_range)
+            self._start_find_similar(file_id, seed_range, scroll_to_top=reset_scroll)
         elif self._ai_mode:
             has_query = bool(self.search_input.text().strip())
             if not from_navigation and self.table_model.is_ai_mode and has_query:
-                self._dispatch_ai_search()
+                self._dispatch_ai_search(scroll_to_top=reset_scroll)
                 return
             if has_query:
                 msg = (
@@ -2637,9 +2644,9 @@ class BrowserWindow(QMainWindow):
                 self.ai_banner_label.setText(msg)
             else:
                 self._update_ai_banner_idle()
-            self._dispatch_query(reveal_file_id=reveal_file_id)
+            self._dispatch_query(reveal_file_id=reveal_file_id, scroll_to_top=reset_scroll)
         else:
-            self._dispatch_query(reveal_file_id=reveal_file_id)
+            self._dispatch_query(reveal_file_id=reveal_file_id, scroll_to_top=reset_scroll)
 
     def _update_nav_buttons(self) -> None:
         self.back_btn.setEnabled(self._history_idx > 0)
@@ -2783,7 +2790,7 @@ class BrowserWindow(QMainWindow):
     @Slot(bool)
     def _on_scope_toggled(self, global_mode: bool) -> None:
         self.scope_btn.setText("范围：全局搜索" if global_mode else "范围：当前目录")
-        self._refresh_active_view()
+        self._refresh_active_view(scroll_to_top=True)
 
     # -- Search & Table ----------------------------------------------------
     @Slot(str)
@@ -2812,9 +2819,10 @@ class BrowserWindow(QMainWindow):
             self._history_record_timer.stop()
             if self._search_timer.isActive():
                 self._search_timer.stop()
-                self._dispatch_query(record_history=True)
+                self._dispatch_query(record_history=True, scroll_to_top=True)
             else:
                 self._record_keyword_history()
+                self.table_view.scrollToTop()
 
     def _set_search_mode(self, ai_enabled: bool, *, dispatch: bool = True) -> None:
         self.mode_keyword_btn.setChecked(not ai_enabled)
@@ -2828,6 +2836,7 @@ class BrowserWindow(QMainWindow):
         self.search_input.update()
         self._similar_request = None
         self._ai_search_gen += 1
+        self._pending_ai_scroll_top = False
         self._ai_worker.invalidate(self._ai_search_gen)
         if self._dup_mode:
             self._dup_mode = False
@@ -2865,11 +2874,12 @@ class BrowserWindow(QMainWindow):
     def _on_sort_changed(self, sort_column: str, ascending: bool) -> None:
         if self.table_model.is_ai_mode or self.table_model.is_duplicate_mode:
             self.table_model.sort_ai_records(sort_column, ascending)
+            self.table_view.scrollToTop()
             return
         self._saved_sort_before_recent = None
         self._sort_column = sort_column
         self._sort_asc = ascending
-        self._dispatch_query()
+        self._dispatch_query(scroll_to_top=True)
 
     def _current_filters(self, *, ignore_sidebar_scope: bool = False) -> QueryFilter:
         ext = str(self.filter_ext_combo.currentData() or "") or None
@@ -2961,15 +2971,18 @@ class BrowserWindow(QMainWindow):
         *,
         reveal_file_id: int | None = None,
         record_history: bool = False,
+        scroll_to_top: bool = True,
     ) -> None:
         if self._closing:
             return
         if self._dup_mode:
-            self._load_duplicate_table()
+            self._load_duplicate_table(scroll_to_top=scroll_to_top)
             return
         self._ai_search_gen += 1
+        self._pending_ai_scroll_top = False
         self._ai_worker.invalidate(self._ai_search_gen)
         self._query_gen += 1
+        self._pending_query_scroll_top = self._pending_query_scroll_top or bool(scroll_to_top)
         query_text = "" if self._ai_mode else self.search_input.text()
         is_abs_path = (not self._ai_mode) and (extract_absolute_path_query(query_text) is not None)
         is_global = self._is_global_search_active(for_search=False) or is_abs_path
@@ -3009,6 +3022,8 @@ class BrowserWindow(QMainWindow):
     ) -> None:
         if self._closing or generation != self._query_gen or self._dup_mode:
             return
+        should_scroll_top = self._pending_query_scroll_top
+        self._pending_query_scroll_top = False
         query, root_id, folder_id, rel_path, include_sub, sort_col, sort_asc, filters = params
         extra_pages = (
             reveal_payload[2]
@@ -3030,6 +3045,7 @@ class BrowserWindow(QMainWindow):
             extra_pages=extra_pages,
         )
         self._sync_sort_indicator(sort_col, sort_asc)
+        revealed = False
         if isinstance(reveal_payload, tuple) and len(reveal_payload) == 3:
             _target_id, file_pos, _extra = reveal_payload
             row = len(folders) + int(file_pos)
@@ -3038,6 +3054,9 @@ class BrowserWindow(QMainWindow):
                 self.table_view.setCurrentIndex(idx)
                 self.table_view.selectRow(row)
                 self.table_view.scrollTo(idx, QAbstractItemView.ScrollHint.PositionAtCenter)
+                revealed = True
+        if should_scroll_top and not revealed:
+            self.table_view.scrollToTop()
         total_lib = self.store.total_file_count()
         if folders:
             parts = [f"{len(folders):,} 个文件夹"]
@@ -3054,6 +3073,7 @@ class BrowserWindow(QMainWindow):
     def _on_query_failed(self, generation: int, message: str) -> None:
         if generation != self._query_gen:
             return
+        self._pending_query_scroll_top = False
         self.status_view.setText(f"查询异常: {message}")
 
     # -- Transport, Selection, Peaks & Audition ----------------------------
@@ -3403,6 +3423,7 @@ class BrowserWindow(QMainWindow):
             self.dup_banner.setVisible(False)
         self._similar_request = None
         self._ai_search_gen += 1
+        self._pending_ai_scroll_top = False
         self._ai_worker.invalidate(self._ai_search_gen)
         if self._ai_mode:
             self._set_search_mode(False, dispatch=False)
@@ -4217,7 +4238,8 @@ class BrowserWindow(QMainWindow):
             idx = self._ensure_ai_index()
             if idx is not None and hasattr(idx, "deactivate_file_ids"):
                 idx.deactivate_file_ids(removed_ids)
-        if self._location.root_id == root_id:
+        removed_active = self._location.root_id == root_id
+        if removed_active:
             self._location = TreeLocation(None, None, "", "全部素材")
             self.path_edit.setText("全部素材")
         self.folder_tree.reload(keep_location=self._location, keep_target=self._active_sidebar)
@@ -4225,7 +4247,7 @@ class BrowserWindow(QMainWindow):
         self._refresh_ai_coverage()
         if self._ai_mode and self._similar_request is None and not self.search_input.text().strip():
             self._update_ai_banner_idle()
-        self._refresh_active_view()
+        self._refresh_active_view(scroll_to_top=removed_active)
 
     @Slot(object)
     def _on_scan_progress(self, p: ScanProgress) -> None:
@@ -4433,9 +4455,9 @@ class BrowserWindow(QMainWindow):
             return
         if self._similar_request is not None:
             file_id, seed_range = self._similar_request
-            self._start_find_similar(file_id, seed_range)
+            self._start_find_similar(file_id, seed_range, scroll_to_top=False)
         elif self._ai_mode and self.table_model.is_ai_mode and self.search_input.text().strip():
-            self._dispatch_ai_search()
+            self._dispatch_ai_search(scroll_to_top=False)
 
     @Slot()
     def _on_ai_load_more(self) -> None:
@@ -4448,9 +4470,9 @@ class BrowserWindow(QMainWindow):
         self._schedule_save_settings()
         if self._similar_request is not None:
             file_id, seed_range = self._similar_request
-            self._start_find_similar(file_id, seed_range)
+            self._start_find_similar(file_id, seed_range, scroll_to_top=False)
         elif self._ai_mode and self.search_input.text().strip():
-            self._dispatch_ai_search()
+            self._dispatch_ai_search(scroll_to_top=False)
 
     def _update_ai_banner_idle(self) -> None:
         self.ai_load_more_btn.setVisible(False)
@@ -4504,7 +4526,7 @@ class BrowserWindow(QMainWindow):
         }
 
     @Slot()
-    def _dispatch_ai_search(self) -> None:
+    def _dispatch_ai_search(self, *, scroll_to_top: bool = True) -> None:
         query = self.search_input.text().strip()
         if not query:
             self._update_ai_banner_idle()
@@ -4515,7 +4537,9 @@ class BrowserWindow(QMainWindow):
             self.ai_banner_label.setText("AI 检索引擎不可用，请确认已安装 ai 依赖组")
             return
         self._query_gen += 1
+        self._pending_query_scroll_top = False
         self._ai_search_gen += 1
+        self._pending_ai_scroll_top = self._pending_ai_scroll_top or bool(scroll_to_top)
         self.ai_banner.setVisible(True)
         self.ai_load_more_btn.setVisible(False)
         self.ai_banner_label.setText("正在执行 AI 语义 + 声波融合检索…")
@@ -4548,7 +4572,11 @@ class BrowserWindow(QMainWindow):
         self._start_find_similar(rec.id, parsed)
 
     def _start_find_similar(
-        self, file_id: int, seed_range: tuple[float, float] | None
+        self,
+        file_id: int,
+        seed_range: tuple[float, float] | None,
+        *,
+        scroll_to_top: bool = True,
     ) -> None:
         engine = self._ensure_ai_engine()
         if engine is None:
@@ -4565,7 +4593,9 @@ class BrowserWindow(QMainWindow):
         self.ai_exit_similar_btn.setVisible(True)
         self.ai_banner_label.setText("正在检索音色相似素材…")
         self._query_gen += 1
+        self._pending_query_scroll_top = False
         self._ai_search_gen += 1
+        self._pending_ai_scroll_top = self._pending_ai_scroll_top or bool(scroll_to_top)
         is_global = self._is_global_search_active(for_search=True)
         payload: dict[str, Any] = {
             "file_id": file_id,
@@ -4609,11 +4639,15 @@ class BrowserWindow(QMainWindow):
     def _on_ai_search_finished(self, generation: int, resp: Any) -> None:
         if generation != self._ai_search_gen:
             return
+        should_scroll_top = self._pending_ai_scroll_top
+        self._pending_ai_scroll_top = False
         hits_map = {h.file_id: h for h in resp.hits}
         self.table_model.apply_ai_results(
             list(resp.records), hits_map, sort_column="relevance", sort_asc=False
         )
         self._sync_sort_indicator("relevance", False)
+        if should_scroll_top:
+            self.table_view.scrollToTop()
 
         count = len(resp.records)
         if resp.mode != "similar" and self.search_input.text().strip():
@@ -4661,11 +4695,11 @@ class BrowserWindow(QMainWindow):
 
     @Slot()
     def _on_filter_changed(self) -> None:
-        self._refresh_active_view()
+        self._refresh_active_view(scroll_to_top=True)
 
     @Slot(bool)
     def _on_hide_offline_toggled(self, checked: bool) -> None:
-        self._refresh_active_view()
+        self._refresh_active_view(scroll_to_top=True)
         if checked:
             self._db_worker.enqueue_offline_refresh(
                 self._location.root_id, self._location.folder_rel_path
@@ -4693,7 +4727,7 @@ class BrowserWindow(QMainWindow):
                 self.filter_online_cb,
             ):
                 w.blockSignals(False)
-        self._refresh_active_view()
+        self._refresh_active_view(scroll_to_top=True)
 
     @Slot()
     def _record_keyword_history(self) -> None:
@@ -4925,7 +4959,7 @@ class BrowserWindow(QMainWindow):
         if self._active_sidebar is not None and self._active_sidebar.collection_id == collection_id:
             self._active_sidebar = None
             self.path_edit.setText(self._location.display_path)
-            self._refresh_active_view()
+            self._refresh_active_view(scroll_to_top=True)
         self.folder_tree.reload(keep_location=self._location, keep_target=self._active_sidebar)
 
     @Slot(int)
@@ -5078,13 +5112,15 @@ class BrowserWindow(QMainWindow):
         self._dup_mode = True
         self._similar_request = None
         self._ai_search_gen += 1
+        self._pending_ai_scroll_top = False
+        self._pending_query_scroll_top = False
         self._ai_worker.invalidate(self._ai_search_gen)
         self.ai_banner.setVisible(False)
         self.dup_banner.setVisible(True)
         self.table_view.set_ai_columns_visible(True)
         self.dup_mode_name_btn.setChecked(self._dup_scan_mode == "name_duration")
         self.dup_mode_exact_btn.setChecked(self._dup_scan_mode == "exact")
-        self._load_duplicate_table()
+        self._load_duplicate_table(scroll_to_top=True)
 
     @Slot()
     def _exit_duplicate_mode(self) -> None:
@@ -5098,7 +5134,7 @@ class BrowserWindow(QMainWindow):
             "ai" if (self._ai_mode or self._similar_request is not None) else "keyword",
             snapshot_previous=False,
         )
-        self._refresh_active_view()
+        self._refresh_active_view(scroll_to_top=True)
 
     def _set_duplicate_mode(self, mode: str) -> None:
         changed = mode != self._dup_scan_mode
@@ -5108,11 +5144,13 @@ class BrowserWindow(QMainWindow):
         if self._dup_mode:
             if changed:
                 self.table_model.clear_played_marks()
-            self._load_duplicate_table()
+            self._load_duplicate_table(scroll_to_top=changed)
 
-    def _load_duplicate_table(self) -> None:
+    def _load_duplicate_table(self, *, scroll_to_top: bool = False) -> None:
         rows = self.store.list_duplicate_rows(mode=self._dup_scan_mode, include_hidden=True)
         self.table_model.apply_duplicate_results(rows)
+        if scroll_to_top:
+            self.table_view.scrollToTop()
         groups, _tot, redundant, wasted = self.store.duplicate_summary(mode=self._dup_scan_mode)
         self.count_label.setText(f"{len(rows):,} 条")
         self.status_view.setText(f"重复项: {groups:,} 组 / {len(rows):,} 条")
@@ -5329,6 +5367,7 @@ class BrowserWindow(QMainWindow):
     def _on_ai_search_failed(self, generation: int, message: str) -> None:
         if generation != self._ai_search_gen:
             return
+        self._pending_ai_scroll_top = False
         self.ai_banner.setVisible(True)
         self.ai_banner_label.setText(f"AI 检索失败：{message}")
         self.status_view.setText("AI 检索异常")
