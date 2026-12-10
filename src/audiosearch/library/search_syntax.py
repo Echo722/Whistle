@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import os
 import re
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from typing import Any
 
 _TOKEN_RE = re.compile(r'"([^"]*)"|(\S+)')
 _DRIVE_ABS_RE = re.compile(r"^[A-Za-z]:[\\/]")
@@ -239,3 +241,81 @@ def build_where_clause(query: str, *, alias: str = "f") -> tuple[bool, list[str]
     clauses.extend(parsed.sql_clauses)
     params.extend(parsed.sql_params)
     return join_fts, clauses, params
+
+
+def _compile_term_predicate(term: _Term) -> Callable[[tuple[str, ...]], bool]:
+    norm_raw = normalize_path_slashes(term.raw)
+    negated = term.negated
+
+    if not term.quoted and "*" in norm_raw:
+        core = norm_raw.strip("*")
+        if "*" in core:
+            pattern = ".*".join(re.escape(part) for part in norm_raw.casefold().split("*"))
+            rx = re.compile(pattern, re.DOTALL)
+
+            def _match_wildcard(fields_cf: tuple[str, ...]) -> bool:
+                hit = any(rx.search(f) is not None for f in fields_cf)
+                return (not hit) if negated else hit
+
+            return _match_wildcard
+        needle = core.casefold()
+    else:
+        needle = norm_raw.casefold()
+
+    if not needle:
+        return (lambda _fields: False) if negated else (lambda _fields: True)
+
+    def _match_sub(fields_cf: tuple[str, ...]) -> bool:
+        hit = any(needle in f for f in fields_cf)
+        return (not hit) if negated else hit
+
+    return _match_sub
+
+
+def compile_me_matcher(query: str) -> Callable[[Any], bool]:
+    """Compile a REAPER ME search query into an in-memory ``FileRecord`` predicate."""
+    stripped = query.strip()
+    if not stripped:
+        return lambda _rec: True
+
+    raw_abs = extract_absolute_path_query(stripped)
+    if raw_abs is not None:
+        norm_cf, _norm_orig, trailing_sep = normalize_abs_path(raw_abs)
+        dir_prefix = norm_cf.rstrip("/") + "/"
+
+        def _match_abs(rec: Any) -> bool:
+            full_path = getattr(rec, "full_path", None)
+            if full_path is None:
+                return False
+            rec_cf, _, _ = normalize_abs_path(str(full_path))
+            if trailing_sep:
+                return rec_cf.startswith(dir_prefix)
+            return rec_cf == norm_cf or rec_cf.startswith(dir_prefix)
+
+        return _match_abs
+
+    groups = _tokenize(stripped)
+    if not groups:
+        return lambda _rec: True
+
+    compiled_groups = [tuple(_compile_term_predicate(term) for term in group) for group in groups]
+
+    def _match_record(rec: Any) -> bool:
+        fields_cf = (
+            str(getattr(rec, "filename", "") or "").casefold(),
+            str(getattr(rec, "description", "") or "").casefold(),
+            str(getattr(rec, "package", "") or "").casefold(),
+            normalize_path_slashes(str(getattr(rec, "rel_path", "") or "")).casefold(),
+            str(getattr(rec, "embedded_text", "") or "").casefold(),
+        )
+        return any(all(pred(fields_cf) for pred in group) for group in compiled_groups)
+
+    return _match_record
+
+
+def filter_records_by_me_query[T](records: Sequence[T], query: str) -> list[T]:
+    """Filter an in-memory sequence of ``FileRecord`` items using REAPER ME syntax."""
+    if not query.strip():
+        return list(records)
+    matcher = compile_me_matcher(query)
+    return [rec for rec in records if matcher(rec)]

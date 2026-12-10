@@ -139,7 +139,10 @@ from audiosearch.library.peaks import (
     peaks_to_thumbnail_spectral,
 )
 from audiosearch.library.scanner import LibraryScanner, ScanProgress, ScanReport
-from audiosearch.library.search_syntax import extract_absolute_path_query
+from audiosearch.library.search_syntax import (
+    extract_absolute_path_query,
+    filter_records_by_me_query,
+)
 from audiosearch.library.store import (
     FileRecord,
     LibraryStore,
@@ -240,6 +243,24 @@ class _QuerySignals(QObject):
 class _NavHistoryEntry:
     location: TreeLocation
     sidebar: SidebarViewTarget | None = None
+
+
+@dataclass(slots=True)
+class _PreSimilarSnapshot:
+    ai_mode: bool
+    query_text: str
+    seed_file_id: int
+    scope_global: bool
+    filters: QueryFilter
+    was_ai_results: bool
+    ai_records: list[FileRecord] | None = None
+    ai_hits: dict[int, Any] | None = None
+    ai_sort_column: str = "relevance"
+    ai_sort_asc: bool = False
+    ai_banner_text: str = ""
+    ai_has_more: bool = False
+    count_text: str = ""
+    status_view_text: str = ""
 
 
 class _QueryWorker:
@@ -1145,6 +1166,27 @@ class _AiSearchWorker:
             try:
                 if kind == "semantic":
                     resp = engine.search_semantic(**payload)
+                elif kind == "similar_semantic":
+                    if hasattr(engine, "refine_similar_semantic"):
+                        resp = engine.refine_similar_semantic(**payload)
+                    else:
+                        from audiosearch.ai.search_engine import fuse_similar_and_semantic
+
+                        base_resp = payload["base_resp"]
+                        allowed = {r.id for r in base_resp.records}
+                        lim = max(1, len(base_resp.records))
+                        try:
+                            sem_resp = engine.search_semantic(
+                                query=payload["query"],
+                                allowed_file_ids=allowed,
+                                limit=lim,
+                            )
+                        except TypeError:
+                            sem_resp = engine.search_semantic(
+                                query=payload["query"],
+                                limit=lim,
+                            )
+                        resp = fuse_similar_and_semantic(base_resp, sem_resp)
                 elif kind == "similar_file":
                     resp = engine.find_similar_file(**payload)
                 else:
@@ -1258,6 +1300,11 @@ class BrowserWindow(QMainWindow):
         self._ai_owns_engine = ai_engine is None
         self._ai_mode = False
         self._similar_request: tuple[int, tuple[float, float] | None] | None = None
+        self._similar_seed_label: str = ""
+        self._similar_base_resp: Any | None = None
+        self._similar_subquery_submitted: str = ""
+        self._pre_similar_snapshot: _PreSimilarSnapshot | None = None
+        self._pending_preserve_similar_marks = False
         self._ai_search_gen = 0
         self._pending_ai_scroll_top = False
         self._ai_search_signals = _AiSearchSignals(self)
@@ -2494,6 +2541,94 @@ class BrowserWindow(QMainWindow):
         return False
 
     # -- Navigation --------------------------------------------------------
+    def _set_search_input_silently(self, text: str) -> None:
+        self._search_timer.stop()
+        self._history_record_timer.stop()
+        blocked = self.search_input.blockSignals(True)
+        try:
+            if text:
+                self.search_input.setText(text)
+            else:
+                self.search_input.clear()
+        finally:
+            self.search_input.blockSignals(blocked)
+
+    def _format_similar_seed_label(
+        self, file_id: int, seed_range: tuple[float, float] | None
+    ) -> str:
+        rec = (
+            self._current_file
+            if (self._current_file is not None and self._current_file.id == file_id)
+            else self.store.get_file(file_id)
+        )
+        base_name = rec.filename if rec is not None else f"#{file_id}"
+        if seed_range is None:
+            return base_name
+        s0, s1 = max(0.0, float(seed_range[0])), max(0.0, float(seed_range[1]))
+        m0, r0 = divmod(s0, 60.0)
+        m1, r1 = divmod(s1, 60.0)
+        return f"{base_name} [{int(m0)}:{int(r0):02d}-{int(m1)}:{int(r1):02d}]"
+
+    def _update_search_placeholder(self) -> None:
+        if self._similar_request is not None:
+            raw_lbl = self._similar_seed_label or "当前参考音频"
+            lbl = (raw_lbl[:33] + "...") if len(raw_lbl) > 36 else raw_lbl
+            if self._ai_mode:
+                self.search_input.setPlaceholderText(
+                    f"在「{lbl}」的同类结果中按 AI 语义精筛（如：清脆高频 -低沉），按 Enter 检索"
+                )
+            else:
+                self.search_input.setPlaceholderText(
+                    f'在「{lbl}」的同类结果中搜索（即时过滤：空格AND / OR / NOT,-排除 / "短语" / *）'
+                )
+        elif self._ai_mode:
+            self.search_input.setPlaceholderText(
+                "输入中文自然语言描述搜索（如：清脆金币奖励 / 怪物低吼 / 火焰呼啸 -爆炸），按 Enter 检索"
+            )
+        else:
+            self.search_input.setPlaceholderText(
+                '搜索音效（即时过滤：空格AND / OR / NOT,-排除 / "精确短语" / *通配符）'
+            )
+
+    def _sync_similar_base_meta(self, file_ids: Any) -> None:
+        if self._similar_base_resp is None:
+            return
+        id_set = {int(x) for x in file_ids}
+        if not id_set:
+            return
+        base_recs: tuple[FileRecord, ...] = self._similar_base_resp.records
+        if not any(r.id in id_set for r in base_recs):
+            return
+        fresh = self.store.get_files_by_ids(list(id_set))
+        if not fresh:
+            return
+        updated = tuple(fresh.get(r.id, r) for r in base_recs)
+        self._similar_base_resp = replace(self._similar_base_resp, records=updated)
+
+    def _leave_similar_for_navigation(self) -> bool:
+        if self._similar_request is None:
+            return False
+        self._similar_request = None
+        self._similar_base_resp = None
+        self._similar_seed_label = ""
+        self._similar_subquery_submitted = ""
+        self._pre_similar_snapshot = None
+        self._pending_preserve_similar_marks = False
+        self._ai_search_gen += 1
+        self._pending_ai_scroll_top = False
+        self._ai_worker.invalidate(self._ai_search_gen)
+        self._set_search_input_silently("")
+        self.exclude_same_pkg_btn.setVisible(False)
+        self.ai_exit_similar_btn.setVisible(False)
+        self._update_search_placeholder()
+        if self._ai_mode:
+            self._update_ai_banner_idle()
+        else:
+            self._apply_col_layout("keyword")
+            self.ai_banner.setVisible(False)
+            self.ai_load_more_btn.setVisible(False)
+        return True
+
     def _clear_search_for_directory_browse(self) -> bool:
         if not self.scope_btn.isChecked():
             return False
@@ -2503,20 +2638,10 @@ class BrowserWindow(QMainWindow):
             return False
         self._search_timer.stop()
         self._history_record_timer.stop()
-        if has_kw:
-            blocked = self.search_input.blockSignals(True)
-            try:
-                self.search_input.clear()
-            finally:
-                self.search_input.blockSignals(blocked)
         if has_sim:
-            self._similar_request = None
-            self.exclude_same_pkg_btn.setVisible(False)
-            self.ai_exit_similar_btn.setVisible(False)
-            if not self._ai_mode:
-                self._apply_col_layout("keyword")
-                self.ai_banner.setVisible(False)
-                self.ai_load_more_btn.setVisible(False)
+            self._leave_similar_for_navigation()
+        elif has_kw:
+            self._set_search_input_silently("")
         return True
 
     def _collection_name_by_id(self, collection_id: int) -> str:
@@ -2562,6 +2687,7 @@ class BrowserWindow(QMainWindow):
         self._history_idx = len(self._history) - 1
 
     def _restore_nav_history_entry(self, entry: _NavHistoryEntry) -> None:
+        self._leave_similar_for_navigation()
         prev_sig = (self._location, self._active_sidebar)
         next_sig = (entry.location, entry.sidebar)
         self._active_sidebar = entry.sidebar
@@ -2629,7 +2755,12 @@ class BrowserWindow(QMainWindow):
         reset_scroll = bool(from_navigation) if scroll_to_top is None else bool(scroll_to_top)
         if self._similar_request is not None:
             file_id, seed_range = self._similar_request
-            self._start_find_similar(file_id, seed_range, scroll_to_top=reset_scroll)
+            self._start_find_similar(
+                file_id,
+                seed_range,
+                scroll_to_top=reset_scroll,
+                preserve_subquery=True,
+            )
         elif self._ai_mode:
             has_query = bool(self.search_input.text().strip())
             if not from_navigation and self.table_model.is_ai_mode and has_query:
@@ -2747,6 +2878,7 @@ class BrowserWindow(QMainWindow):
                 display_path=target.display_path,
             )
 
+        was_sim = self._leave_similar_for_navigation()
         prev_sidebar = self._active_sidebar
         self._active_sidebar = new_sidebar
         if new_sidebar is not None:
@@ -2754,7 +2886,7 @@ class BrowserWindow(QMainWindow):
         else:
             self.folder_tree.select_location(target.root_id, target.folder_id)
 
-        if target == self._location and prev_sidebar != new_sidebar:
+        if target == self._location and (prev_sidebar != new_sidebar or was_sim):
             self.table_model.clear_played_marks()
             self.path_edit.setText(target.display_path)
             self._push_nav_history(target, sidebar=new_sidebar)
@@ -2766,7 +2898,12 @@ class BrowserWindow(QMainWindow):
     @Slot(object)
     def _on_tree_location_selected(self, loc: TreeLocation) -> None:
         self._leave_recent_sort_if_needed()
-        was_cleared = self._clear_search_for_directory_browse() if loc.root_id is not None else False
+        was_sim = self._leave_similar_for_navigation()
+        was_cleared = (
+            self._clear_search_for_directory_browse()
+            if (not was_sim and loc.root_id is not None)
+            else False
+        )
         was_sidebar = self._active_sidebar is not None
         self._active_sidebar = None
         was_dup = self._dup_mode
@@ -2778,7 +2915,7 @@ class BrowserWindow(QMainWindow):
                 snapshot_previous=False,
             )
         if loc == self._location:
-            if was_sidebar or was_dup or was_cleared:
+            if was_sidebar or was_dup or was_cleared or was_sim:
                 self.table_model.clear_played_marks()
                 self._push_nav_history(loc, sidebar=None)
             self.path_edit.setText(loc.display_path)
@@ -2795,12 +2932,28 @@ class BrowserWindow(QMainWindow):
     # -- Search & Table ----------------------------------------------------
     @Slot(str)
     def _on_search_text_changed(self, text: str) -> None:
+        if self._dup_mode:
+            return
+        if self._similar_request is not None:
+            if self._ai_mode:
+                if not text.strip():
+                    self._similar_subquery_submitted = ""
+                    if self._similar_base_resp is not None:
+                        self._ai_search_gen += 1
+                        self._pending_ai_scroll_top = False
+                        self._ai_worker.invalidate(self._ai_search_gen)
+                        self._render_similar_base_results(
+                            scroll_to_top=True, preserve_played_marks=True
+                        )
+                return
+            self._apply_similar_keyword_filter(
+                scroll_to_top=True, preserve_played_marks=True
+            )
+            return
         if self._ai_mode:
-            if not text.strip() and self._similar_request is None:
+            if not text.strip():
                 self._update_ai_banner_idle()
                 self._dispatch_query()
-            return
-        if self._similar_request is not None or self._dup_mode:
             return
         self._search_timer.start()
         if text.strip():
@@ -2810,12 +2963,19 @@ class BrowserWindow(QMainWindow):
 
     @Slot()
     def _on_search_return_pressed(self) -> None:
+        if self._dup_mode:
+            return
+        if self._similar_request is not None:
+            if self._ai_mode:
+                self._dispatch_ai_search()
+            else:
+                self._apply_similar_keyword_filter(
+                    scroll_to_top=True, preserve_played_marks=True
+                )
+            return
         if self._ai_mode:
-            self._similar_request = None
-            self.exclude_same_pkg_btn.setVisible(False)
-            self.ai_exit_similar_btn.setVisible(False)
             self._dispatch_ai_search()
-        elif not self._dup_mode:
+        else:
             self._history_record_timer.stop()
             if self._search_timer.isActive():
                 self._search_timer.stop()
@@ -2834,20 +2994,45 @@ class BrowserWindow(QMainWindow):
             st.unpolish(self.search_input)
             st.polish(self.search_input)
         self.search_input.update()
-        self._similar_request = None
+        self.ai_search_btn.setVisible(ai_enabled)
+        self._update_search_placeholder()
+
+        # When inside Find-Similar context, switching mode toggles how the similar pool is sub-filtered
+        # without exiting Find-Similar (until the user clicks "返回列表" or navigates away).
+        if self._similar_request is not None:
+            self._similar_subquery_submitted = ""
+            self._apply_col_layout("ai")
+            self.ai_banner.setVisible(True)
+            self.exclude_same_pkg_btn.setVisible(True)
+            self.ai_exit_similar_btn.setVisible(True)
+            if self._similar_base_resp is not None:
+                self._ai_search_gen += 1
+                self._pending_ai_scroll_top = False
+                self._ai_worker.invalidate(self._ai_search_gen)
+                if ai_enabled:
+                    self._render_similar_base_results(
+                        scroll_to_top=False, preserve_played_marks=True
+                    )
+                    if self.search_input.text().strip():
+                        base_n = len(self._similar_base_resp.records)
+                        self.ai_banner_label.setText(
+                            f"已切到同类 AI 语义精筛（候选 {base_n:,} 条）；按 Enter 或点击「检索」精筛"
+                        )
+                elif dispatch:
+                    self._apply_similar_keyword_filter(
+                        scroll_to_top=True, preserve_played_marks=True
+                    )
+            return
+
         self._ai_search_gen += 1
         self._pending_ai_scroll_top = False
         self._ai_worker.invalidate(self._ai_search_gen)
         if self._dup_mode:
             self._dup_mode = False
             self.dup_banner.setVisible(False)
-        self.ai_search_btn.setVisible(ai_enabled)
         self.exclude_same_pkg_btn.setVisible(False)
         self.ai_exit_similar_btn.setVisible(False)
         if ai_enabled:
-            self.search_input.setPlaceholderText(
-                "输入中文自然语言描述搜索（如：清脆金币奖励 / 怪物低吼 / 火焰呼啸 -爆炸），按 Enter 检索"
-            )
             self._apply_col_layout("ai")
             self.ai_banner.setVisible(True)
             if self.search_input.text().strip():
@@ -2860,9 +3045,6 @@ class BrowserWindow(QMainWindow):
             else:
                 self._update_ai_banner_idle()
         else:
-            self.search_input.setPlaceholderText(
-                '搜索音效（即时过滤：空格AND / OR / NOT,-排除 / "精确短语" / *通配符）'
-            )
             self._apply_col_layout("keyword")
             self.ai_banner.setVisible(False)
             self.ai_load_more_btn.setVisible(False)
@@ -3300,6 +3482,7 @@ class BrowserWindow(QMainWindow):
                     if self.filter_online_cb.isChecked():
                         self._refresh_active_view()
                     else:
+                        self._sync_similar_base_meta({rec.id})
                         self.table_model.refresh_file_meta({rec.id})
                         self.table_view.repaint_file_waveform(rec.id)
                 self._db_worker.enqueue_offline_refresh(
@@ -3332,6 +3515,7 @@ class BrowserWindow(QMainWindow):
     @Slot(object)
     def _on_table_folder_activated(self, folder: Any) -> None:
         self._leave_recent_sort_if_needed()
+        self._leave_similar_for_navigation()
         self._clear_search_for_directory_browse()
         if (
             self._active_sidebar is not None
@@ -3422,6 +3606,11 @@ class BrowserWindow(QMainWindow):
             self._dup_mode = False
             self.dup_banner.setVisible(False)
         self._similar_request = None
+        self._similar_base_resp = None
+        self._similar_seed_label = ""
+        self._similar_subquery_submitted = ""
+        self._pre_similar_snapshot = None
+        self._pending_preserve_similar_marks = False
         self._ai_search_gen += 1
         self._pending_ai_scroll_top = False
         self._ai_worker.invalidate(self._ai_search_gen)
@@ -3433,6 +3622,7 @@ class BrowserWindow(QMainWindow):
             self.ai_load_more_btn.setVisible(False)
             self.exclude_same_pkg_btn.setVisible(False)
             self.ai_exit_similar_btn.setVisible(False)
+            self._update_search_placeholder()
 
         blocked_search = self.search_input.blockSignals(True)
         try:
@@ -4455,7 +4645,9 @@ class BrowserWindow(QMainWindow):
             return
         if self._similar_request is not None:
             file_id, seed_range = self._similar_request
-            self._start_find_similar(file_id, seed_range, scroll_to_top=False)
+            self._start_find_similar(
+                file_id, seed_range, scroll_to_top=False, preserve_subquery=True
+            )
         elif self._ai_mode and self.table_model.is_ai_mode and self.search_input.text().strip():
             self._dispatch_ai_search(scroll_to_top=False)
 
@@ -4470,7 +4662,9 @@ class BrowserWindow(QMainWindow):
         self._schedule_save_settings()
         if self._similar_request is not None:
             file_id, seed_range = self._similar_request
-            self._start_find_similar(file_id, seed_range, scroll_to_top=False)
+            self._start_find_similar(
+                file_id, seed_range, scroll_to_top=False, preserve_subquery=True
+            )
         elif self._ai_mode and self.search_input.text().strip():
             self._dispatch_ai_search(scroll_to_top=False)
 
@@ -4525,8 +4719,168 @@ class BrowserWindow(QMainWindow):
             "folder_rel_path": self._location.folder_rel_path,
         }
 
+    def _capture_pre_similar_snapshot(self, seed_file_id: int) -> _PreSimilarSnapshot:
+        is_global = self.scope_btn.isChecked()
+        eff_global = self._is_global_search_active(for_search=True)
+        was_ai = bool(self.table_model.is_ai_mode and not self._dup_mode)
+        ai_recs: list[FileRecord] | None = None
+        ai_hits: dict[int, Any] | None = None
+        ai_col = "relevance"
+        ai_asc = False
+        if was_ai:
+            ai_recs, ai_hits, ai_col, ai_asc = self.table_model.ai_snapshot()
+        return _PreSimilarSnapshot(
+            ai_mode=bool(self._ai_mode),
+            query_text=self.search_input.text(),
+            seed_file_id=int(seed_file_id),
+            scope_global=bool(is_global),
+            filters=self._current_filters(ignore_sidebar_scope=eff_global),
+            was_ai_results=was_ai,
+            ai_records=ai_recs,
+            ai_hits=ai_hits,
+            ai_sort_column=ai_col,
+            ai_sort_asc=ai_asc,
+            ai_banner_text=self.ai_banner_label.text(),
+            ai_has_more=bool(self.ai_load_more_btn.isVisible()),
+            count_text=self.count_label.text(),
+            status_view_text=self.status_view.text(),
+        )
+
+    def _render_similar_base_results(
+        self,
+        *,
+        scroll_to_top: bool,
+        preserve_played_marks: bool,
+    ) -> None:
+        resp = self._similar_base_resp
+        if resp is None:
+            return
+        hits_map = {h.file_id: h for h in resp.hits}
+        if preserve_played_marks and self.table_model.is_ai_mode:
+            _, _, sort_col, sort_asc = self.table_model.ai_snapshot()
+        else:
+            sort_col, sort_asc = "relevance", False
+        self.table_model.apply_ai_results(
+            list(resp.records),
+            hits_map,
+            sort_column=sort_col,
+            sort_asc=sort_asc,
+            preserve_played_marks=preserve_played_marks,
+        )
+        self._sync_sort_indicator(sort_col, sort_asc)
+        if scroll_to_top:
+            self.table_view.scrollToTop()
+
+        count = len(resp.records)
+        has_more = bool(getattr(resp, "has_more", False)) and count < 5000
+        self.ai_load_more_btn.setVisible(has_more)
+        self.count_label.setText(f"{count:,}+ 条" if has_more else f"{count:,} 条")
+        self.status_view.setText(f"AI 结果: {count:,} 条 ({resp.elapsed_ms:.0f}ms)")
+        if has_more:
+            summary = f"音色找同类显示前 {count:,} 条（有更多命中 · {resp.elapsed_ms:.0f}ms）"
+        else:
+            summary = f"音色找同类命中 {count:,} 条 ({resp.elapsed_ms:.0f}ms)"
+        if resp.note:
+            summary += f" · {resp.note}"
+        self.ai_banner_label.setText(summary)
+
+    def _apply_similar_keyword_filter(
+        self,
+        *,
+        scroll_to_top: bool = True,
+        preserve_played_marks: bool = True,
+    ) -> None:
+        base_resp = self._similar_base_resp
+        if base_resp is None:
+            return
+        raw_query = self.search_input.text()
+        if not raw_query.strip():
+            self._render_similar_base_results(
+                scroll_to_top=scroll_to_top,
+                preserve_played_marks=preserve_played_marks,
+            )
+            return
+
+        filtered_recs = filter_records_by_me_query(base_resp.records, raw_query)
+        base_hits = {h.file_id: h for h in base_resp.hits}
+        hits_map = {r.id: base_hits[r.id] for r in filtered_recs if r.id in base_hits}
+        if self.table_model.is_ai_mode:
+            _, _, sort_col, sort_asc = self.table_model.ai_snapshot()
+        else:
+            sort_col, sort_asc = "relevance", False
+        self.table_model.apply_ai_results(
+            filtered_recs,
+            hits_map,
+            sort_column=sort_col,
+            sort_asc=sort_asc,
+            preserve_played_marks=preserve_played_marks,
+        )
+        self._sync_sort_indicator(sort_col, sort_asc)
+        if scroll_to_top:
+            self.table_view.scrollToTop()
+
+        base_count = len(base_resp.records)
+        sub_count = len(filtered_recs)
+        has_more = bool(getattr(base_resp, "has_more", False)) and base_count < 5000
+        self.ai_load_more_btn.setVisible(has_more)
+        base_str = f"{base_count:,}+" if has_more else f"{base_count:,}"
+        self.count_label.setText(f"{sub_count:,} / {base_str} 条")
+        self.status_view.setText(f"同类筛选: {sub_count:,} / {base_str} 条")
+        seed_info = f" · 参考：{self._similar_seed_label}" if self._similar_seed_label else ""
+        self.ai_banner_label.setText(
+            f"音色找同类内筛选：{sub_count:,} / {base_str} 条{seed_info}"
+        )
+
+    def _dispatch_similar_semantic_refinement(self, *, scroll_to_top: bool = True) -> None:
+        query = self.search_input.text().strip()
+        if not query:
+            self._similar_subquery_submitted = ""
+            if self._similar_base_resp is not None:
+                self._render_similar_base_results(
+                    scroll_to_top=scroll_to_top, preserve_played_marks=True
+                )
+            return
+        engine = self._ensure_ai_engine()
+        if engine is None:
+            self.ai_banner.setVisible(True)
+            self.ai_banner_label.setText("AI 检索引擎不可用，请确认已安装 ai 依赖组")
+            return
+        self._similar_subquery_submitted = query
+        base_resp = self._similar_base_resp
+        if base_resp is None:
+            self.ai_banner.setVisible(True)
+            self.ai_banner_label.setText("正在检索音色相似素材并准备 AI 语义精筛…")
+            return
+        if not base_resp.records:
+            self.table_model.apply_ai_results(
+                [], {}, sort_column="relevance", sort_asc=False, preserve_played_marks=True
+            )
+            self.count_label.setText("0 / 0 条")
+            self.status_view.setText("同类精筛: 0 / 0 条")
+            seed_info = f" · 参考：{self._similar_seed_label}" if self._similar_seed_label else ""
+            self.ai_banner_label.setText(f"音色找同类内语义精筛：0 / 0 条{seed_info}")
+            return
+
+        self._query_gen += 1
+        self._pending_query_scroll_top = False
+        self._ai_search_gen += 1
+        self._pending_ai_scroll_top = self._pending_ai_scroll_top or bool(scroll_to_top)
+        self.ai_banner.setVisible(True)
+        self.ai_load_more_btn.setVisible(False)
+        self.ai_banner_label.setText(
+            f"正在「{self._similar_seed_label or '参考音频'}」的 {len(base_resp.records):,} 条同类结果中执行 AI 语义精筛…"
+        )
+        payload = {
+            "query": query,
+            "base_resp": base_resp,
+        }
+        self._ai_worker.submit(engine, self._ai_search_gen, "similar_semantic", payload)
+
     @Slot()
     def _dispatch_ai_search(self, *, scroll_to_top: bool = True) -> None:
+        if self._similar_request is not None:
+            self._dispatch_similar_semantic_refinement(scroll_to_top=scroll_to_top)
+            return
         query = self.search_input.text().strip()
         if not query:
             self._update_ai_banner_idle()
@@ -4577,21 +4931,33 @@ class BrowserWindow(QMainWindow):
         seed_range: tuple[float, float] | None,
         *,
         scroll_to_top: bool = True,
+        preserve_subquery: bool = False,
     ) -> None:
         engine = self._ensure_ai_engine()
         if engine is None:
             self.statusBar().showMessage("AI 找同类不可用，请确认已安装 ai 依赖组", 3500)
             return
+        if self._similar_request is None:
+            self._pre_similar_snapshot = self._capture_pre_similar_snapshot(file_id)
+        if not preserve_subquery:
+            self._set_search_input_silently("")
+            self._similar_subquery_submitted = ""
+            self._similar_base_resp = None
         self._similar_request = (file_id, seed_range)
+        self._similar_seed_label = self._format_similar_seed_label(file_id, seed_range)
+        self._pending_preserve_similar_marks = bool(preserve_subquery)
         if self._dup_mode:
             self._dup_mode = False
             self.dup_banner.setVisible(False)
+        self._update_search_placeholder()
         self._apply_col_layout("ai")
         self.ai_banner.setVisible(True)
         self.ai_load_more_btn.setVisible(False)
         self.exclude_same_pkg_btn.setVisible(True)
         self.ai_exit_similar_btn.setVisible(True)
-        self.ai_banner_label.setText("正在检索音色相似素材…")
+        self.ai_banner_label.setText(
+            f"正在检索与「{self._similar_seed_label}」音色相似的素材…"
+        )
         self._query_gen += 1
         self._pending_query_scroll_top = False
         self._ai_search_gen += 1
@@ -4616,24 +4982,91 @@ class BrowserWindow(QMainWindow):
     def _on_exclude_same_pkg_toggled(self, _checked: bool) -> None:
         if self._similar_request is not None:
             file_id, seed_range = self._similar_request
-            self._start_find_similar(file_id, seed_range)
+            self._start_find_similar(
+                file_id, seed_range, scroll_to_top=True, preserve_subquery=True
+            )
 
     @Slot()
     def _exit_similar_mode(self) -> None:
+        snap = self._pre_similar_snapshot
         self._similar_request = None
+        self._similar_base_resp = None
+        self._similar_seed_label = ""
+        self._similar_subquery_submitted = ""
+        self._pre_similar_snapshot = None
+        self._pending_preserve_similar_marks = False
+        self._ai_search_gen += 1
+        self._pending_ai_scroll_top = False
+        self._ai_worker.invalidate(self._ai_search_gen)
         self.exclude_same_pkg_btn.setVisible(False)
         self.ai_exit_similar_btn.setVisible(False)
+
+        target_ai_mode = snap.ai_mode if snap is not None else self._ai_mode
+        target_query = snap.query_text if snap is not None else ""
+        if target_ai_mode != self._ai_mode:
+            self.mode_keyword_btn.setChecked(not target_ai_mode)
+            self.mode_ai_btn.setChecked(target_ai_mode)
+            self._ai_mode = target_ai_mode
+            self.search_input.setProperty("aiMode", bool(target_ai_mode))
+            st = self.search_input.style()
+            if st is not None:
+                st.unpolish(self.search_input)
+                st.polish(self.search_input)
+            self.search_input.update()
+            self.ai_search_btn.setVisible(target_ai_mode)
+
+        self._set_search_input_silently(target_query)
+        self._update_search_placeholder()
+
         if self._ai_mode:
-            if self.search_input.text().strip():
-                self._dispatch_ai_search()
+            self._apply_col_layout("ai")
+            self.ai_banner.setVisible(True)
+            eff_global = self._is_global_search_active(for_search=True)
+            same_env = (
+                snap is not None
+                and self.scope_btn.isChecked() == snap.scope_global
+                and self._current_filters(ignore_sidebar_scope=eff_global) == snap.filters
+            )
+            if (
+                snap is not None
+                and snap.was_ai_results
+                and snap.ai_records is not None
+                and snap.ai_hits is not None
+                and same_env
+            ):
+                fresh_map = self.store.get_files_by_ids([r.id for r in snap.ai_records])
+                restored_recs = [fresh_map.get(r.id, r) for r in snap.ai_records if r.id in fresh_map]
+                self.table_model.apply_ai_results(
+                    restored_recs,
+                    snap.ai_hits,
+                    sort_column=snap.ai_sort_column,
+                    sort_asc=snap.ai_sort_asc,
+                )
+                self._sync_sort_indicator(snap.ai_sort_column, snap.ai_sort_asc)
+                self.table_view.scrollToTop()
+                self.ai_load_more_btn.setVisible(snap.ai_has_more)
+                self.ai_banner_label.setText(snap.ai_banner_text)
+                self.count_label.setText(snap.count_text)
+                self.status_view.setText(snap.status_view_text)
+                return
+            if target_query.strip():
+                if snap is not None and snap.was_ai_results:
+                    self._dispatch_ai_search(scroll_to_top=True)
+                else:
+                    self.ai_load_more_btn.setVisible(False)
+                    self.ai_banner_label.setText(
+                        "已返回列表（保留搜索词）；按 Enter 或点击「检索」开始搜索"
+                    )
+                    self._dispatch_query(scroll_to_top=True)
             else:
                 self._update_ai_banner_idle()
-                self._dispatch_query()
+                self._dispatch_query(scroll_to_top=True)
         else:
             self._apply_col_layout("keyword")
             self.ai_banner.setVisible(False)
             self.ai_load_more_btn.setVisible(False)
-            self._dispatch_query()
+            self._sync_sort_indicator(self._sort_column, self._sort_asc)
+            self._dispatch_query(scroll_to_top=True)
 
     @Slot(int, object)
     def _on_ai_search_finished(self, generation: int, resp: Any) -> None:
@@ -4641,6 +5074,73 @@ class BrowserWindow(QMainWindow):
             return
         should_scroll_top = self._pending_ai_scroll_top
         self._pending_ai_scroll_top = False
+        preserve_marks = self._pending_preserve_similar_marks
+        self._pending_preserve_similar_marks = False
+
+        if resp.mode == "similar":
+            self._similar_base_resp = resp
+            if getattr(resp, "seed_label", ""):
+                self._similar_seed_label = str(resp.seed_label)
+                self._update_search_placeholder()
+            sub_q = self.search_input.text().strip()
+            if (not self._ai_mode) and sub_q:
+                self._apply_similar_keyword_filter(
+                    scroll_to_top=should_scroll_top,
+                    preserve_played_marks=preserve_marks,
+                )
+                return
+            if self._ai_mode and sub_q:
+                if self._similar_subquery_submitted == sub_q:
+                    self._dispatch_similar_semantic_refinement(
+                        scroll_to_top=should_scroll_top
+                    )
+                    return
+                self._render_similar_base_results(
+                    scroll_to_top=should_scroll_top,
+                    preserve_played_marks=preserve_marks,
+                )
+                self.ai_banner_label.setText(
+                    f"{self.ai_banner_label.text()} · 按 Enter 执行语义精筛"
+                )
+                return
+            self._render_similar_base_results(
+                scroll_to_top=should_scroll_top,
+                preserve_played_marks=preserve_marks,
+            )
+            return
+
+        if resp.mode == "similar_refined":
+            hits_map = {h.file_id: h for h in resp.hits}
+            self.table_model.apply_ai_results(
+                list(resp.records),
+                hits_map,
+                sort_column="relevance",
+                sort_asc=False,
+                preserve_played_marks=True,
+            )
+            self._sync_sort_indicator("relevance", False)
+            if should_scroll_top:
+                self.table_view.scrollToTop()
+            base_resp = self._similar_base_resp
+            base_count = len(base_resp.records) if base_resp is not None else len(resp.records)
+            sub_count = len(resp.records)
+            has_more = (
+                bool(getattr(base_resp, "has_more", False)) and base_count < 5000
+                if base_resp is not None
+                else False
+            )
+            self.ai_load_more_btn.setVisible(has_more)
+            base_str = f"{base_count:,}+" if has_more else f"{base_count:,}"
+            self.count_label.setText(f"{sub_count:,} / {base_str} 条")
+            self.status_view.setText(
+                f"同类精筛: {sub_count:,} / {base_str} 条 ({resp.elapsed_ms:.0f}ms)"
+            )
+            summary = f"音色找同类内语义精筛：{sub_count:,} / {base_str} 条 ({resp.elapsed_ms:.0f}ms)"
+            if resp.note:
+                summary += f" · {resp.note}"
+            self.ai_banner_label.setText(summary)
+            return
+
         hits_map = {h.file_id: h for h in resp.hits}
         self.table_model.apply_ai_results(
             list(resp.records), hits_map, sort_column="relevance", sort_asc=False
@@ -4650,7 +5150,7 @@ class BrowserWindow(QMainWindow):
             self.table_view.scrollToTop()
 
         count = len(resp.records)
-        if resp.mode != "similar" and self.search_input.text().strip():
+        if self.search_input.text().strip():
             self._db_worker.enqueue_search_history(
                 self.search_input.text().strip(), "ai", count
             )
@@ -4658,11 +5158,10 @@ class BrowserWindow(QMainWindow):
         self.ai_load_more_btn.setVisible(has_more)
         self.count_label.setText(f"{count:,}+ 条" if has_more else f"{count:,} 条")
         self.status_view.setText(f"AI 结果: {count:,} 条 ({resp.elapsed_ms:.0f}ms)")
-        prefix = "音色找同类" if resp.mode == "similar" else "AI 语义"
         if has_more:
-            summary = f"{prefix}显示前 {count:,} 条（有更多命中 · {resp.elapsed_ms:.0f}ms）"
+            summary = f"AI 语义显示前 {count:,} 条（有更多命中 · {resp.elapsed_ms:.0f}ms）"
         else:
-            summary = f"{prefix}命中 {count:,} 条 ({resp.elapsed_ms:.0f}ms)"
+            summary = f"AI 语义命中 {count:,} 条 ({resp.elapsed_ms:.0f}ms)"
         if resp.note:
             summary += f" · {resp.note}"
         self.ai_banner_label.setText(summary)
@@ -4731,7 +5230,7 @@ class BrowserWindow(QMainWindow):
 
     @Slot()
     def _record_keyword_history(self) -> None:
-        if self._ai_mode or self._dup_mode:
+        if self._ai_mode or self._dup_mode or self._similar_request is not None:
             return
         q = self.search_input.text().strip()
         if not q:
@@ -4777,7 +5276,7 @@ class BrowserWindow(QMainWindow):
         menu.exec(self.history_btn.mapToGlobal(self.history_btn.rect().bottomLeft()))
 
     def _apply_history_entry(self, entry: Any) -> None:
-        self._similar_request = None
+        self._leave_similar_for_navigation()
         if entry.mode == "ai" and not self._ai_mode:
             self._set_search_mode(True)
         elif entry.mode == "keyword" and self._ai_mode:
@@ -4792,6 +5291,7 @@ class BrowserWindow(QMainWindow):
     @Slot(int)
     def _on_toggle_favorite(self, file_id: int) -> None:
         fav = self.store.toggle_favorite(file_id)
+        self._sync_similar_base_meta([file_id])
         self.table_model.refresh_file_meta([file_id])
         if self._current_file is not None and self._current_file.id == file_id:
             fresh = self.store.get_file(file_id)
@@ -4805,6 +5305,7 @@ class BrowserWindow(QMainWindow):
         if not file_ids:
             return
         self.store.set_favorites(file_ids, favorite)
+        self._sync_similar_base_meta(file_ids)
         self.table_model.refresh_file_meta(file_ids)
         if self._current_file is not None and self._current_file.id in file_ids:
             fresh = self.store.get_file(self._current_file.id)
@@ -4840,12 +5341,14 @@ class BrowserWindow(QMainWindow):
             fresh = self.store.get_file(fid)
             if fresh is not None:
                 self._current_file = fresh
+        self._sync_similar_base_meta([fid])
         self.table_model.refresh_file_meta([fid])
         self._db_worker.request_quick_counts()
 
     @Slot(int, str)
     def _on_inspector_note_changed(self, file_id: int, note: str) -> None:
         self.store.set_note(file_id, note)
+        self._sync_similar_base_meta([file_id])
         self.table_model.refresh_file_meta([file_id])
         if self._current_file is not None and self._current_file.id == file_id:
             fresh = self.store.get_file(file_id)
@@ -4854,6 +5357,7 @@ class BrowserWindow(QMainWindow):
 
     @Slot(object)
     def _on_sidebar_view_selected(self, target: SidebarViewTarget) -> None:
+        self._leave_similar_for_navigation()
         self._clear_search_for_directory_browse()
         if target.kind == KIND_COLLECTION_FOLDER and target.root_id is not None:
             disp = self._physical_display_path(target.root_id, target.folder_rel_path)
@@ -5111,10 +5615,18 @@ class BrowserWindow(QMainWindow):
             self._snapshot_current_col_layout(self._active_col_layout_mode)
         self._dup_mode = True
         self._similar_request = None
+        self._similar_base_resp = None
+        self._similar_seed_label = ""
+        self._similar_subquery_submitted = ""
+        self._pre_similar_snapshot = None
+        self._pending_preserve_similar_marks = False
         self._ai_search_gen += 1
         self._pending_ai_scroll_top = False
         self._pending_query_scroll_top = False
         self._ai_worker.invalidate(self._ai_search_gen)
+        self.exclude_same_pkg_btn.setVisible(False)
+        self.ai_exit_similar_btn.setVisible(False)
+        self._update_search_placeholder()
         self.ai_banner.setVisible(False)
         self.dup_banner.setVisible(True)
         self.table_view.set_ai_columns_visible(True)
@@ -5279,6 +5791,7 @@ class BrowserWindow(QMainWindow):
         if self.filter_online_cb.isChecked():
             self._refresh_active_view()
         elif self._current_file is not None:
+            self._sync_similar_base_meta([self._current_file.id])
             self.table_model.refresh_file_meta([self._current_file.id])
 
     @Slot()
@@ -5605,7 +6118,9 @@ class BrowserWindow(QMainWindow):
     def _refresh_after_metadata_change(self, file_ids: list[int] | None = None) -> None:
         self._refresh_dirty_status()
         if file_ids:
-            self.table_model.refresh_file_meta(set(int(x) for x in file_ids))
+            id_set = set(int(x) for x in file_ids)
+            self._sync_similar_base_meta(id_set)
+            self.table_model.refresh_file_meta(id_set)
             if self._current_file is not None and self._current_file.id in file_ids:
                 fresh = self.store.get_file(self._current_file.id)
                 if fresh is not None:

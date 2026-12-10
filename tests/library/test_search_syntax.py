@@ -6,7 +6,11 @@ import sqlite3
 from pathlib import Path
 
 from audiosearch.library.schema import ensure_schema, open_connection
-from audiosearch.library.search_syntax import build_where_clause
+from audiosearch.library.search_syntax import (
+    build_where_clause,
+    filter_records_by_me_query,
+)
+from audiosearch.library.store import LibraryStore
 
 
 def _seed_db(tmp_path: Path) -> sqlite3.Connection:
@@ -125,3 +129,53 @@ def test_relative_backslash_path_fragments(tmp_path):
         assert _run_query(conn, "ui\\") == ["btn.wav"]
     finally:
         conn.close()
+
+
+def test_in_memory_me_matcher_matches_sqlite_fts_and_like_parity(tmp_path):
+    db_path = tmp_path / "lib.sqlite3"
+    conn = _seed_db(tmp_path)
+    conn.close()
+    store = LibraryStore(db_path)
+    try:
+        all_recs = store.query_page(limit=100, offset=0, sort_column="filename", sort_asc=True)
+        assert len(all_recs) == 5
+
+        conn2 = open_connection(db_path)
+        try:
+            queries = [
+                "",
+                "   ",
+                "whoosh fire",
+                "fire OR water",
+                "metal -loop",
+                "metal NOT click",
+                "-loop",
+                '"heavy sub"',
+                "expl*",
+                "*splash*",
+                "8Bit*06",
+                "06",
+                "Retro",
+                "Misc06",
+                "火焰",
+                "魔法 -火焰",
+                r"Magic\whoosh",
+                "((:invalid--fts))",
+            ]
+            for q in queries:
+                sql_names = _run_query(conn2, q) if q.strip() else [r.filename for r in all_recs]
+                mem_names = sorted(r.filename for r in filter_records_by_me_query(all_recs, q))
+                assert mem_names == sql_names, f"mismatch for query={q!r}: {mem_names} != {sql_names}"
+        finally:
+            conn2.close()
+
+        # Absolute path matching (both folder prefix and exact file path)
+        assert [
+            r.filename for r in filter_records_by_me_query(all_recs, r"C:\SFX\Magic\\")
+        ] == ["water_splash_02.wav", "whoosh_fire_01.wav"]
+        assert [
+            r.filename
+            for r in filter_records_by_me_query(all_recs, r"C:\SFX\Magic\whoosh_fire_01.wav")
+        ] == ["whoosh_fire_01.wav"]
+    finally:
+        store.close()
