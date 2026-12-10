@@ -48,6 +48,10 @@ class BrowserSettings:
     ai_warmup_on_startup: bool = True
     reaper_copy_tip_dismissed: bool = False
     reaper_resource_dir: str = ""
+    lab_dock_width: int = 480
+    lab_export_dir: str = ""
+    pad_export_stems: bool = True
+    pad_auto_trim: bool = True
 
 
 def settings_path_for_db(db_path: Path) -> Path:
@@ -148,6 +152,14 @@ def load_settings(path: Path) -> BrowserSettings:
             reaper_resource_dir=str(
                 raw.get("reaper_resource_dir", defaults.reaper_resource_dir) or ""
             ).strip(),
+            lab_dock_width=max(
+                400, min(1400, int(raw.get("lab_dock_width", defaults.lab_dock_width)))
+            ),
+            lab_export_dir=str(
+                raw.get("lab_export_dir", defaults.lab_export_dir) or ""
+            ).strip(),
+            pad_export_stems=bool(raw.get("pad_export_stems", defaults.pad_export_stems)),
+            pad_auto_trim=bool(raw.get("pad_auto_trim", defaults.pad_auto_trim)),
         )
     except Exception:
         return BrowserSettings()

@@ -123,6 +123,7 @@ local function write_heartbeat(alive)
   end
   write_kv(HEARTBEAT_PATH, {
     "protocol", alive and PROTOCOL or "closed",
+    "caps", "loop_src,multitrack",
     "epoch", os.time(),
     "project", project_label(proj),
     "track_name", selected_track_label(proj),
@@ -217,7 +218,7 @@ local function exec_spot(c)
     source_owned = true
     r.SetMediaItemInfo_Value(item, "D_POSITION", pos)
     r.SetMediaItemInfo_Value(item, "D_LENGTH", item_len)
-    r.SetMediaItemInfo_Value(item, "B_LOOPSRC", 0)
+    r.SetMediaItemInfo_Value(item, "B_LOOPSRC", (c.loop_src == "1") and 1 or 0)
     r.SetMediaItemTakeInfo_Value(take, "D_STARTOFFS", start_sec)
     r.SetMediaItemTakeInfo_Value(take, "D_PLAYRATE", playrate)
     r.SetMediaItemTakeInfo_Value(take, "D_PITCH", take_pitch)
@@ -257,6 +258,156 @@ local function exec_spot(c)
   })
 end
 
+local function add_full_file_item(track, src, pos, len_sec, take_name, loop_flag)
+  local item = r.AddMediaItemToTrack(track)
+  if not item then error("无法创建 Media Item") end
+  local take = r.AddTakeToMediaItem(item)
+  if not take then error("无法创建 Take") end
+  r.SetMediaItemTake_Source(take, src)
+  r.SetMediaItemInfo_Value(item, "D_POSITION", pos)
+  r.SetMediaItemInfo_Value(item, "D_LENGTH", len_sec)
+  r.SetMediaItemInfo_Value(item, "B_LOOPSRC", loop_flag and 1 or 0)
+  r.SetMediaItemTakeInfo_Value(take, "D_STARTOFFS", 0.0)
+  r.SetMediaItemTakeInfo_Value(take, "D_PLAYRATE", 1.0)
+  r.SetMediaItemTakeInfo_Value(take, "D_PITCH", 0.0)
+  r.GetSetMediaItemTakeInfo_String(take, "P_NAME", take_name, true)
+  r.SetMediaItemSelected(item, true)
+  r.UpdateItemInProject(item)
+  return item
+end
+
+local function exec_spot_multitrack(c)
+  local rid = c.request_id or ""
+  local master_path = c.master_path or c.path or ""
+  if master_path == "" or not r.file_exists(master_path) then
+    return write_receipt(rid, false, "合成总轨文件不存在或不可读")
+  end
+
+  local stem_count = math.max(0, math.min(16, math.floor(tonumber(c.stem_count) or 0)))
+  local stems = {}
+  for i = 1, stem_count do
+    local sp = c["stem_path_" .. tostring(i)] or ""
+    local sn = c["stem_name_" .. tostring(i)] or ("Stem " .. tostring(i))
+    if sp ~= "" and r.file_exists(sp) then
+      stems[#stems + 1] = { path = sp, name = sn }
+    end
+  end
+
+  if #stems == 0 then
+    c.path = master_path
+    c.apply_tone = "0"
+    return exec_spot(c)
+  end
+
+  local master_src = r.PCM_Source_CreateFromFile(master_path)
+  if not master_src then
+    return write_receipt(rid, false, "REAPER 无法打开合成总轨音频")
+  end
+  local master_len = r.GetMediaSourceLength(master_src)
+  if not master_len or master_len <= 0 then
+    r.PCM_Source_Destroy(master_src)
+    return write_receipt(rid, false, "合成总轨时长无效")
+  end
+
+  local stem_sources = {}
+  for i = 1, #stems do
+    local s_src = r.PCM_Source_CreateFromFile(stems[i].path)
+    if not s_src then
+      r.PCM_Source_Destroy(master_src)
+      for j = 1, #stem_sources do pcall(r.PCM_Source_Destroy, stem_sources[j].src) end
+      return write_receipt(rid, false, "REAPER 无法打开分轨音频: " .. tostring(stems[i].name))
+    end
+    local s_len = r.GetMediaSourceLength(s_src)
+    stem_sources[#stem_sources + 1] = {
+      src = s_src,
+      len = (s_len and s_len > 0) and s_len or master_len,
+      name = stems[i].name,
+      owned = false,
+    }
+  end
+
+  local group_name = (c.group_name and c.group_name ~= "") and c.group_name
+    or (master_path:match("([^/\\]+)%.%w+$") or "Pad_Take")
+  local mute_stems = (c.mute_stems ~= "0")
+  local proj = 0
+  local pos = r.GetCursorPositionEx(proj)
+  local sel_track = r.GetSelectedTrack(proj, 0)
+  local insert_base = r.CountTracks(proj)
+  if sel_track then
+    local sel_num = math.floor(r.GetMediaTrackInfo_Value(sel_track, "IP_TRACKNUMBER"))
+    if sel_num >= 1 then insert_base = sel_num end
+  end
+
+  local master_owned = false
+  local mix_track_label = "[Mix] " .. group_name
+
+  r.PreventUIRefresh(1)
+  r.Undo_BeginBlock2(proj)
+  local ok, err = xpcall(function()
+    r.SelectAllMediaItems(proj, false)
+
+    -- 1. Insert Master Mix track (active & audible immediately)
+    r.InsertTrackAtIndex(insert_base, true)
+    local mix_track = r.GetTrack(proj, insert_base)
+    if not mix_track then error("无法创建总轨") end
+    r.GetSetMediaTrackInfo_String(mix_track, "P_NAME", mix_track_label, true)
+    r.SetMediaTrackInfo_Value(mix_track, "I_FOLDERDEPTH", 0)
+    add_full_file_item(mix_track, master_src, pos, master_len, group_name, false)
+    master_owned = true
+
+    -- 2. Insert Stems Folder parent track (muted by default to avoid double-summing with [Mix])
+    local folder_idx = insert_base + 1
+    r.InsertTrackAtIndex(folder_idx, true)
+    local folder_track = r.GetTrack(proj, folder_idx)
+    if not folder_track then error("无法创建分轨文件夹轨") end
+    r.GetSetMediaTrackInfo_String(folder_track, "P_NAME", group_name .. " Stems", true)
+    r.SetMediaTrackInfo_Value(folder_track, "I_FOLDERDEPTH", 1)
+    r.SetMediaTrackInfo_Value(folder_track, "I_FOLDERCOMPACT", 1)
+    if mute_stems then
+      r.SetMediaTrackInfo_Value(folder_track, "B_MUTE", 1)
+    end
+
+    -- 3. Insert each aligned stem child track; last child closes the folder (-1 net 0 depth delta)
+    for i = 1, #stem_sources do
+      local child_idx = folder_idx + i
+      r.InsertTrackAtIndex(child_idx, true)
+      local child_track = r.GetTrack(proj, child_idx)
+      if not child_track then error("无法创建分轨子轨") end
+      local entry = stem_sources[i]
+      r.GetSetMediaTrackInfo_String(child_track, "P_NAME", entry.name, true)
+      local depth_delta = (i == #stem_sources) and -1 or 0
+      r.SetMediaTrackInfo_Value(child_track, "I_FOLDERDEPTH", depth_delta)
+      add_full_file_item(child_track, entry.src, pos, entry.len, entry.name, false)
+      entry.owned = true
+    end
+
+    r.SetOnlyTrackSelected(mix_track)
+    if c.move_cursor ~= "0" then
+      r.SetEditCurPos2(proj, pos + master_len, true, false)
+    end
+  end, debug.traceback)
+  r.Undo_EndBlock2(proj, "AudioSearch Spot Multitrack: " .. group_name, -1)
+  r.PreventUIRefresh(-1)
+  r.UpdateArrange()
+
+  if not ok then
+    if not master_owned then pcall(r.PCM_Source_Destroy, master_src) end
+    for i = 1, #stem_sources do
+      if not stem_sources[i].owned then pcall(r.PCM_Source_Destroy, stem_sources[i].src) end
+    end
+    return write_receipt(rid, false, "插入多轨 REAPER 失败: " .. tostring(err))
+  end
+
+  pcall(r.Main_OnCommand, 40047, 0)
+
+  write_receipt(rid, true, "ok", {
+    "track_name", mix_track_label .. " (+" .. tostring(#stem_sources) .. " 分轨)",
+    "position", pos,
+    "length", master_len,
+    "stem_count", #stem_sources,
+  })
+end
+
 local unreadable = {}
 local function poll_inbox()
   local names = {}
@@ -283,6 +434,11 @@ local function poll_inbox()
       if os.remove(full) then
         if c.protocol == PROTOCOL and c.command == "spot" and c.request_id then
           local ok, err = pcall(exec_spot, c)
+          if not ok then
+            write_receipt(c.request_id, false, "桥脚本异常: " .. tostring(err))
+          end
+        elseif c.protocol == PROTOCOL and c.command == "spot_multitrack" and c.request_id then
+          local ok, err = pcall(exec_spot_multitrack, c)
           if not ok then
             write_receipt(c.request_id, false, "桥脚本异常: " .. tostring(err))
           end

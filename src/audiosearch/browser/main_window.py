@@ -102,7 +102,7 @@ from audiosearch.browser.reaper_setup import (
 from audiosearch.browser.reaper_shortcuts import default_reaper_ini_path
 from audiosearch.browser.reaper_shortcuts_dialog import ReaperShortcutsImportDialog
 from audiosearch.browser.reaper_spot import ReaperSpotClient
-from audiosearch.browser.runtime_paths import is_frozen
+from audiosearch.browser.runtime_paths import is_frozen, resolve_app_icon_path
 from audiosearch.browser.settings import (
     BrowserSettings,
     load_settings,
@@ -110,6 +110,8 @@ from audiosearch.browser.settings import (
     settings_path_for_db,
 )
 from audiosearch.browser.settings_dialog import SettingsDialog
+from audiosearch.browser.sound_lab_panel import TAB_PAD, TAB_SUSTAIN, SoundLabPanel
+from audiosearch.browser.sound_lab_window import SoundLabWindow
 from audiosearch.browser.theme import (
     apply_theme,
     mono_font,
@@ -1294,6 +1296,22 @@ class BrowserWindow(QMainWindow):
         self._last_device_status_key: tuple[str, str, str] | None = None
 
         self._spot_client = spot_client or ReaperSpotClient()
+        self._lab_audio: Any | None = None
+        self._sound_lab: SoundLabPanel | None = None
+        self._sound_lab_window: SoundLabWindow | None = None
+        self._lab_docked_open = False
+        self._lab_floating_open = False
+        self._inspector_before_lab = True
+        self._lab_dock_width = int(self._settings.lab_dock_width)
+        self._lab_export_dir = str(self._settings.lab_export_dir or "").strip()
+        self._pad_export_stems = bool(self._settings.pad_export_stems)
+        self._pad_auto_trim = bool(self._settings.pad_auto_trim)
+        self._saved_inspector_width = (
+            int(self._settings.h_splitter_sizes[2])
+            if len(self._settings.h_splitter_sizes) >= 3
+            else 300
+        )
+        self._ai_paused_by_lab = False
         self._ai_index = ai_index
         self._ai_engine = ai_engine
         self._ai_owns_index = ai_index is None
@@ -1549,6 +1567,13 @@ class BrowserWindow(QMainWindow):
         self.inspector_btn.setChecked(True)
         self.inspector_btn.setProperty("variant", "ghost")
 
+        self.sound_lab_btn = QPushButton("✦ 声音设计台")
+        self.sound_lab_btn.setCheckable(True)
+        self.sound_lab_btn.setProperty("variant", "ghost")
+        self.sound_lab_btn.setToolTip(
+            "打开 / 收起声音设计台（内置延展 Loop 与 XY 画板 · F3 延展 / F4 画板）"
+        )
+
         self.scan_label = QLabel("")
         self.scan_label.setProperty("role", "muted")
         self.scan_pause_btn = QPushButton("暂停扫描")
@@ -1562,6 +1587,7 @@ class BrowserWindow(QMainWindow):
         nav_right.addWidget(self.scan_label)
         nav_right.addWidget(self.scan_pause_btn)
         nav_right.addWidget(self.inspector_btn)
+        nav_right.addWidget(self.sound_lab_btn)
 
         top_layout.addWidget(nav_group, 0, 0)
         top_layout.addLayout(nav_right, 0, 1)
@@ -1828,10 +1854,15 @@ class BrowserWindow(QMainWindow):
         center_layout.addWidget(self.reaper_copy_banner)
 
         self.inspector = InspectorPanel()
+        self.right_dock = QWidget(self)
+        self._right_dock_layout = QVBoxLayout(self.right_dock)
+        self._right_dock_layout.setContentsMargins(0, 0, 0, 0)
+        self._right_dock_layout.setSpacing(0)
+        self._right_dock_layout.addWidget(self.inspector)
 
         self.h_splitter.addWidget(self.folder_tree)
         self.h_splitter.addWidget(self.center_pane)
-        self.h_splitter.addWidget(self.inspector)
+        self.h_splitter.addWidget(self.right_dock)
         self.h_splitter.setStretchFactor(0, 0)
         self.h_splitter.setStretchFactor(1, 1)
         self.h_splitter.setStretchFactor(2, 0)
@@ -2048,6 +2079,13 @@ class BrowserWindow(QMainWindow):
 
         self.inspector_btn.setChecked(s.inspector_visible)
         self.inspector.setVisible(s.inspector_visible)
+        self.right_dock.setVisible(s.inspector_visible)
+        self._lab_dock_width = max(400, min(1400, int(s.lab_dock_width)))
+        self._lab_export_dir = str(s.lab_export_dir or "").strip()
+        self._pad_export_stems = bool(s.pad_export_stems)
+        self._pad_auto_trim = bool(s.pad_auto_trim)
+        if len(s.h_splitter_sizes) >= 3 and s.h_splitter_sizes[2] >= 180:
+            self._saved_inspector_width = int(s.h_splitter_sizes[2])
 
         self.filter_online_cb.setChecked(s.hide_offline)
         self.filter_toggle_btn.setChecked(s.filter_bar_visible)
@@ -2272,6 +2310,24 @@ class BrowserWindow(QMainWindow):
         else:
             win_w = max(640, self.width())
             win_h = max(480, self.height())
+        raw_h_sizes = self.h_splitter.sizes()
+        if self._lab_docked_open and len(raw_h_sizes) == 3:
+            if raw_h_sizes[2] >= 400:
+                self._lab_dock_width = int(raw_h_sizes[2])
+            insp_w = max(220, int(self._saved_inspector_width))
+            center_w = max(320, raw_h_sizes[1] + raw_h_sizes[2] - insp_w)
+            saved_h_sizes = [raw_h_sizes[0], center_w, insp_w]
+        else:
+            saved_h_sizes = raw_h_sizes
+        if self._sound_lab is not None:
+            self._lab_export_dir = self._sound_lab.custom_export_dir
+            self._pad_export_stems = self._sound_lab.pad_tab.export_stems_cb.isChecked()
+            self._pad_auto_trim = self._sound_lab.pad_tab.auto_trim_cb.isChecked()
+        insp_vis = (
+            self._inspector_before_lab
+            if self._lab_docked_open
+            else self.inspector_btn.isChecked()
+        )
         return BrowserSettings(
             autoplay=self.autoplay_btn.isChecked(),
             loop=self.loop_btn.isChecked(),
@@ -2279,13 +2335,13 @@ class BrowserWindow(QMainWindow):
             preserve_pitch=self.preserve_pitch_btn.isChecked(),
             reset_on_switch=self.reset_switch_btn.isChecked(),
             bake_on_drag=self.bake_drag_btn.isChecked(),
-            inspector_visible=self.inspector_btn.isChecked(),
+            inspector_visible=insp_vis,
             sort_column=saved_sort,
             sort_asc=saved_sort_asc,
             window_width=win_w,
             window_height=win_h,
             window_maximized=is_max,
-            h_splitter_sizes=self.h_splitter.sizes(),
+            h_splitter_sizes=saved_h_sizes,
             v_splitter_sizes=self.v_splitter.sizes(),
             column_widths=kw_widths,
             column_order=kw_order,
@@ -2309,6 +2365,10 @@ class BrowserWindow(QMainWindow):
             ai_warmup_on_startup=self._ai_warmup_on_startup,
             reaper_copy_tip_dismissed=self._reaper_copy_tip_dismissed,
             reaper_resource_dir=self._reaper_resource_dir,
+            lab_dock_width=self._lab_dock_width,
+            lab_export_dir=self._lab_export_dir,
+            pad_export_stems=self._pad_export_stems,
+            pad_auto_trim=self._pad_auto_trim,
         )
 
     def _wire_signals(self) -> None:
@@ -2320,7 +2380,8 @@ class BrowserWindow(QMainWindow):
         self.up_btn.clicked.connect(self.go_up)
         self.add_folder_btn.clicked.connect(self._choose_and_add_root)
         self.scope_btn.toggled.connect(self._on_scope_toggled)
-        self.inspector_btn.toggled.connect(self.inspector.setVisible)
+        self.inspector_btn.toggled.connect(self._on_inspector_btn_toggled)
+        self.sound_lab_btn.clicked.connect(self._toggle_sound_lab_drawer)
         self.scan_pause_btn.clicked.connect(self._toggle_scan_pause)
 
         self.play_btn.clicked.connect(self._on_play_button)
@@ -2423,6 +2484,8 @@ class BrowserWindow(QMainWindow):
         self.table_view.batchRenameRequested.connect(self._on_batch_rename_requested)
         self.table_view.csvMetadataRequested.connect(self._on_csv_metadata_requested)
         self.table_view.writeBackMetadataRequested.connect(self._on_write_back_requested)
+        self.table_view.openSustainForFileRequested.connect(self._on_open_sustain_for_file)
+        self.table_view.sendFilesToPadRequested.connect(self._on_send_files_to_pad)
         self.table_view.statusMessageRequested.connect(
             lambda msg: self.statusBar().showMessage(msg, 6000)
         )
@@ -2446,6 +2509,10 @@ class BrowserWindow(QMainWindow):
         self.waveform.zoomRangeRequested.connect(self._on_zoom_range_requested)
         self.waveform.findSimilarRangeRequested.connect(self._on_find_similar_waveform)
         self.waveform.spectralPeaksToggled.connect(self.spectral_peaks_btn.setChecked)
+        self.waveform.openSustainLabRequested.connect(
+            lambda: self._open_sound_lab_tab(TAB_SUSTAIN)
+        )
+        self.waveform.sendToPadLayerRequested.connect(self._on_send_current_to_pad_slot)
 
         self.audition.positionChanged.connect(self._on_audition_position)
         self.audition.stateChanged.connect(self._on_audition_state)
@@ -2457,7 +2524,7 @@ class BrowserWindow(QMainWindow):
         header.sectionMoved.connect(self._on_header_layout_mutated)
         self.table_view.columnVisibilityChanged.connect(self._on_header_layout_mutated)
         self.table_model.sortChanged.connect(lambda *_args: self._schedule_save_settings())
-        self.h_splitter.splitterMoved.connect(lambda *_args: self._schedule_save_settings())
+        self.h_splitter.splitterMoved.connect(self._on_h_splitter_moved)
         self.v_splitter.splitterMoved.connect(lambda *_args: self._schedule_save_settings())
         self.folder_tree.layoutStateChanged.connect(self._schedule_save_settings)
         for toggle_btn in (
@@ -2479,16 +2546,54 @@ class BrowserWindow(QMainWindow):
     # -- Keyboard & Focus (global event filter) ----------------------------
     def eventFilter(self, watched: QObject, event: QEvent) -> bool:  # noqa: N802
         if event.type() == QEvent.Type.KeyPress and isinstance(event, QKeyEvent):
-            if isinstance(watched, QWidget) and (watched is self or self.isAncestorOf(watched)):
-                if self._handle_key_press(event):
+            if isinstance(watched, QWidget):
+                in_main = watched is self or self.isAncestorOf(watched)
+                in_lab_win = self._sound_lab_window is not None and (
+                    watched is self._sound_lab_window
+                    or self._sound_lab_window.isAncestorOf(watched)
+                )
+                if (in_main or in_lab_win) and self._handle_key_press(event, watched):
                     return True
         return super().eventFilter(watched, event)
 
-    def _handle_key_press(self, event: QKeyEvent) -> bool:
+    def _is_widget_in_sound_lab(self, widget: QWidget | None) -> bool:
+        if widget is None or self._sound_lab is None:
+            return False
+        if widget is self._sound_lab or self._sound_lab.isAncestorOf(widget):
+            return True
+        if self._sound_lab_window is not None and (
+            widget is self._sound_lab_window or self._sound_lab_window.isAncestorOf(widget)
+        ):
+            return True
+        return False
+
+    def _handle_key_press(self, event: QKeyEvent, watched: QWidget | None = None) -> bool:
         key = event.key()
         mods = event.modifiers()
-        focus = self.focusWidget()
-        in_text_input = isinstance(focus, (QLineEdit, QAbstractSpinBox, QPlainTextEdit))
+        focus = QApplication.focusWidget() or self.focusWidget() or watched
+        in_text_input = isinstance(
+            focus, (QLineEdit, QAbstractSpinBox, QPlainTextEdit)
+        ) or isinstance(watched, (QLineEdit, QAbstractSpinBox, QPlainTextEdit))
+        in_lab = self._is_widget_in_sound_lab(focus) or self._is_widget_in_sound_lab(watched)
+
+        if key == Qt.Key.Key_F3 and mods == Qt.KeyboardModifier.NoModifier:
+            if not event.isAutoRepeat():
+                self._activate_or_toggle_sound_lab(TAB_SUSTAIN)
+            return True
+
+        if key == Qt.Key.Key_F4 and mods == Qt.KeyboardModifier.NoModifier:
+            if not event.isAutoRepeat():
+                self._activate_or_toggle_sound_lab(TAB_PAD)
+            return True
+
+        if (
+            mods == Qt.KeyboardModifier.AltModifier
+            and Qt.Key.Key_1 <= key <= Qt.Key.Key_8
+            and not event.isAutoRepeat()
+        ):
+            slot_idx = int(key - Qt.Key.Key_1)
+            self._on_send_current_to_pad_slot(slot_idx)
+            return True
 
         if key == Qt.Key.Key_F and mods == Qt.KeyboardModifier.ControlModifier:
             self.search_input.setFocus(Qt.FocusReason.ShortcutFocusReason)
@@ -2508,19 +2613,47 @@ class BrowserWindow(QMainWindow):
             return True
 
         if key == Qt.Key.Key_Escape:
+            target_input = watched if isinstance(watched, QLineEdit) else focus
+            if in_text_input and target_input is not None:
+                if target_input.objectName() == "inlineParamEditor":
+                    return False
+                if in_lab:
+                    target_input.clearFocus()
+                    return True
+            if in_lab and self._lab_audio is not None:
+                self._lab_audio.stop_all()
+                return True
             if self._selection is not None:
                 self._clear_selection()
             else:
                 self._stop_playback()
             return True
 
+        if (
+            key == Qt.Key.Key_A
+            and mods == Qt.KeyboardModifier.NoModifier
+            and not in_text_input
+            and in_lab
+            and self._sound_lab is not None
+        ):
+            if not event.isAutoRepeat() and self._sound_lab.handle_a_key():
+                return True
+
         if key == Qt.Key.Key_Space and not in_text_input:
             if not event.isAutoRepeat():
-                self._on_play_button()
+                if in_lab and self._sound_lab is not None:
+                    self._sound_lab.handle_space_key()
+                else:
+                    self._on_play_button()
             return True
 
         if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and not in_text_input:
+            if focus is not None and hasattr(focus, "start_inline_edit"):
+                return False
             if not event.isAutoRepeat():
+                if in_lab and self._sound_lab is not None:
+                    self._sound_lab.handle_enter_key()
+                    return True
                 row = self.table_view.currentIndex().row()
                 if self.focusWidget() is self.table_view and row >= 0:
                     folder_entry = self.table_model.folder_at(row)
@@ -3262,6 +3395,8 @@ class BrowserWindow(QMainWindow):
     @Slot(float)
     def _apply_volume_db(self, value: float) -> None:
         self.audition.set_volume_db(float(value))
+        if self._lab_audio is not None:
+            self._lab_audio.set_volume_db(float(value))
 
     @Slot(float)
     def _on_pitch_rate_changed(self, _value: float = 0.0) -> None:
@@ -3412,6 +3547,8 @@ class BrowserWindow(QMainWindow):
         *,
         end_seconds: float | None = None,
     ) -> None:
+        if self._lab_audio is not None:
+            self._lab_audio.stop_all()
         if self._is_silent_video(rec):
             self._start_silent_video(rec, start_seconds, end_seconds=end_seconds)
         else:
@@ -3510,6 +3647,14 @@ class BrowserWindow(QMainWindow):
             rec.mtime_ns,
             require_spectral=self.spectral_peaks_btn.isChecked(),
         )
+        if (
+            self._sound_lab is not None
+            and (self._lab_docked_open or self._lab_floating_open)
+            and self._sound_lab.current_tab == TAB_SUSTAIN
+        ):
+            self._sound_lab.sustain_tab.bind_source_file(
+                rec.id, rec.full_path, self._selection, force=False
+            )
         return True
 
     @Slot(object)
@@ -3898,6 +4043,8 @@ class BrowserWindow(QMainWindow):
         self.volume_knob.apply_ui_scale(resolved)
         self.pitch_knob.apply_ui_scale(resolved)
         self.rate_knob.apply_ui_scale(resolved)
+        if self._sound_lab is not None:
+            self._sound_lab.apply_ui_scale(resolved)
 
         self._repolish(self.status_audio)
         self._repolish(self.status_mode)
@@ -3918,6 +4065,8 @@ class BrowserWindow(QMainWindow):
         setter = getattr(self.audition, "set_output_device", None)
         if callable(setter):
             matched, active_name = setter(requested, refresh_portaudio=refresh_portaudio)
+        if self._lab_audio is not None:
+            self._lab_audio.set_output_device(requested)
         self._update_device_status()
         if persist:
             self._schedule_save_settings()
@@ -4133,6 +4282,14 @@ class BrowserWindow(QMainWindow):
         self._selection = selection
         self.audition.set_selection(selection)
         self._update_transport_time(self.audition.position_seconds)
+        if (
+            self._sound_lab is not None
+            and self._current_file is not None
+            and (self._lab_docked_open or self._lab_floating_open)
+        ):
+            self._sound_lab.sustain_tab.on_main_waveform_selection_changed(
+                self._current_file.id, selection
+            )
 
     @Slot(float, float)
     def _on_selection_committed(self, start: float, end: float) -> None:
@@ -4142,6 +4299,10 @@ class BrowserWindow(QMainWindow):
         self._selection = (start, end)
         self.audition.set_selection(self._selection)
         self._update_transport_time(start)
+        if self._sound_lab is not None and (self._lab_docked_open or self._lab_floating_open):
+            self._sound_lab.sustain_tab.on_main_waveform_selection_changed(
+                rec.id, self._selection
+            )
         if self.autoplay_btn.isChecked() or self.audition.state == "playing":
             self._play_file(rec, start, end_seconds=end)
 
@@ -6029,7 +6190,13 @@ class BrowserWindow(QMainWindow):
 
         # Hide window and abort audio output immediately so Windows never ghosts the UI.
         inspector_threads = self.inspector.begin_shutdown()
+        lab_threads = self._sound_lab.begin_shutdown() if self._sound_lab is not None else []
+        if self._sound_lab_window is not None:
+            self._sound_lab_window._ignore_close_signal = True
+            self._sound_lab_window.close()
         self.hide()
+        if self._lab_audio is not None:
+            self._lab_audio.close()
         self.audition.close()
 
         # Phase 1: broadcast non-blocking cancellation to every background subsystem.
@@ -6061,6 +6228,7 @@ class BrowserWindow(QMainWindow):
             *table_threads,
             *thumb_threads,
             *inspector_threads,
+            *lab_threads,
             query_thread,
             peak_thread,
             online_thread,
@@ -6249,6 +6417,448 @@ class BrowserWindow(QMainWindow):
         dlg = CsvMetadataDialog(self.store, ids, parent=self)
         dlg.libraryChanged.connect(lambda: self._refresh_after_metadata_change(None))
         dlg.exec()
+
+    # -- Sound Lab (Sustain / Seamless Loop + XY Pad Lab) ------------------
+    def _ensure_sound_lab(self) -> SoundLabPanel:
+        if self._sound_lab is not None:
+            return self._sound_lab
+
+        from audiosearch.browser.pad_controller import SoundLabAudioController
+
+        self._lab_audio = SoundLabAudioController(
+            device_name=self._output_device_name,
+            on_will_start_audio=self._stop_playback,
+            parent=self,
+        )
+        self._lab_audio.set_volume_db(float(self.volume_knob.value()))
+        self._lab_audio.performanceActiveChanged.connect(self._on_lab_performance_active_changed)
+        self._lab_audio.deviceErrorOccurred.connect(
+            lambda msg: self.statusBar().showMessage(msg, 4500)
+        )
+
+        panel = SoundLabPanel(
+            self._lab_audio,
+            initial_export_dir=self._lab_export_dir,
+            export_stems_default=self._pad_export_stems,
+            auto_trim_default=self._pad_auto_trim,
+            resolve_file_ids_cb=self._resolve_file_ids_for_lab,
+            current_selection_cb=self._current_selection_for_lab,
+            parent=self.right_dock,
+        )
+        panel.apply_ui_scale(self._ui_scale)
+        panel.setVisible(False)
+        self._right_dock_layout.addWidget(panel)
+
+        panel.tabChanged.connect(self._on_sound_lab_tab_changed)
+        panel.popoutToggleRequested.connect(self._toggle_sound_lab_popout)
+        panel.closePanelRequested.connect(self._close_sound_lab)
+        panel.exportDirChanged.connect(self._on_lab_export_dir_changed)
+        panel.statusMessage.connect(lambda msg: self.statusBar().showMessage(msg, 4500))
+
+        panel.sustain_tab.selectSteadyRangeOnMainWaveform.connect(
+            self._on_sustain_recommended_selection
+        )
+        panel.sustain_tab.spotResultRequested.connect(self._on_sustain_spot_requested)
+        panel.pad_tab.spotBundleRequested.connect(self._on_pad_spot_bundle_requested)
+        panel.pad_tab.export_stems_cb.toggled.connect(lambda _c: self._schedule_save_settings())
+        panel.pad_tab.auto_trim_cb.toggled.connect(lambda _c: self._schedule_save_settings())
+
+        self._sound_lab = panel
+        return panel
+
+    def _ensure_sound_lab_window(self) -> SoundLabWindow:
+        if self._sound_lab_window is not None:
+            return self._sound_lab_window
+        icon_p = resolve_app_icon_path()
+        app_icon = QIcon(str(icon_p)) if icon_p is not None else None
+        win = SoundLabWindow(self, app_icon=app_icon)
+        win.userClosedWindow.connect(self._close_sound_lab)
+        self._sound_lab_window = win
+        return win
+
+    def _current_selection_for_lab(
+        self,
+    ) -> tuple[int | None, Path | None, tuple[float, float] | None]:
+        rec = self._current_file
+        if rec is None:
+            row = self.table_view.currentIndex().row()
+            if row >= 0:
+                rec = self.table_model.record_at(row)
+        if rec is None or not rec.is_available or not safe_path_exists(rec.full_path):
+            return None, None, None
+        sel = (
+            self._selection
+            if (self._current_file is not None and self._current_file.id == rec.id)
+            else None
+        )
+        return rec.id, rec.full_path, sel
+
+    def _resolve_file_ids_for_lab(
+        self, file_ids: list[int]
+    ) -> list[tuple[int | None, Path, tuple[float, float] | None]]:
+        if not file_ids:
+            return []
+        by_id = self.store.get_files_by_ids([int(fid) for fid in file_ids])
+        out: list[tuple[int | None, Path, tuple[float, float] | None]] = []
+        for raw_id in file_ids:
+            rec = by_id.get(int(raw_id))
+            if rec is None or not rec.is_available or not safe_path_exists(rec.full_path):
+                continue
+            sel = (
+                self._selection
+                if (
+                    len(file_ids) == 1
+                    and self._current_file is not None
+                    and self._current_file.id == rec.id
+                )
+                else None
+            )
+            out.append((rec.id, rec.full_path, sel))
+        return out
+
+    def _sync_lab_top_buttons(self) -> None:
+        open_any = self._lab_docked_open or self._lab_floating_open
+        b = self.sound_lab_btn.blockSignals(True)
+        self.sound_lab_btn.setChecked(open_any)
+        self.sound_lab_btn.blockSignals(b)
+
+    def _sync_right_dock_visibility(
+        self, *, entering_docked_lab: bool = False, leaving_docked_lab: bool = False
+    ) -> None:
+        sizes = self.h_splitter.sizes()
+        if entering_docked_lab:
+            self._inspector_before_lab = self.inspector_btn.isChecked()
+            if len(sizes) == 3 and self._inspector_before_lab and sizes[2] >= 180:
+                self._saved_inspector_width = int(sizes[2])
+            b = self.inspector_btn.blockSignals(True)
+            self.inspector_btn.setChecked(False)
+            self.inspector_btn.blockSignals(b)
+        elif leaving_docked_lab:
+            b = self.inspector_btn.blockSignals(True)
+            self.inspector_btn.setChecked(self._inspector_before_lab)
+            self.inspector_btn.blockSignals(b)
+
+        if self._lab_docked_open and self._sound_lab is not None:
+            self.inspector.setVisible(False)
+            self._sound_lab.setVisible(True)
+            self.right_dock.setMinimumWidth(410)
+            self.right_dock.setMaximumWidth(16777215)
+            self.right_dock.setVisible(True)
+            if entering_docked_lab and len(sizes) == 3:
+                total_right = sizes[1] + sizes[2]
+                desired = max(420, min(self._lab_dock_width, max(420, total_right - 320)))
+                self.h_splitter.setSizes([sizes[0], max(240, total_right - desired), desired])
+        else:
+            if self._sound_lab is not None and not self._lab_floating_open:
+                self._sound_lab.setVisible(False)
+            insp_on = self.inspector_btn.isChecked()
+            self.right_dock.setMinimumWidth(0)
+            self.right_dock.setMaximumWidth(16777215)
+            self.inspector.setVisible(insp_on)
+            self.right_dock.setVisible(insp_on)
+            if leaving_docked_lab and insp_on and len(sizes) == 3:
+                total_right = sizes[1] + sizes[2]
+                restored = max(220, min(self._saved_inspector_width, max(220, total_right - 320)))
+                self.h_splitter.setSizes([sizes[0], max(240, total_right - restored), restored])
+        self._sync_lab_top_buttons()
+
+    @Slot(bool)
+    def _on_inspector_btn_toggled(self, checked: bool) -> None:
+        if self._lab_docked_open and checked:
+            # Switching from docked Sound Lab back to Inspector.
+            self._inspector_before_lab = True
+            self._close_sound_lab()
+            return
+        self._sync_right_dock_visibility()
+        self._schedule_save_settings()
+
+    def _on_h_splitter_moved(self, *_args: object) -> None:
+        sz = self.h_splitter.sizes()
+        if len(sz) == 3:
+            if self._lab_docked_open and sz[2] >= 400:
+                self._lab_dock_width = int(sz[2])
+            elif not self._lab_docked_open and self.inspector_btn.isChecked() and sz[2] >= 180:
+                self._saved_inspector_width = int(sz[2])
+        self._schedule_save_settings()
+
+    @Slot()
+    def _toggle_sound_lab_drawer(self) -> None:
+        if self._lab_docked_open or self._lab_floating_open:
+            self._close_sound_lab()
+            return
+        panel = self._ensure_sound_lab()
+        self._open_sound_lab_tab(panel.current_tab)
+
+    def _activate_or_toggle_sound_lab(self, tab_key: str) -> None:
+        panel = self._ensure_sound_lab()
+        is_open = self._lab_docked_open or self._lab_floating_open
+        if is_open and panel.current_tab == tab_key:
+            self._close_sound_lab()
+            return
+        self._open_sound_lab_tab(tab_key)
+
+    def _open_sound_lab_tab(self, tab_key: str) -> SoundLabPanel:
+        panel = self._ensure_sound_lab()
+        panel.set_active_tab(tab_key)
+        if self._lab_floating_open and self._sound_lab_window is not None:
+            self._sound_lab_window.show()
+            self._sound_lab_window.raise_()
+            self._sound_lab_window.activateWindow()
+            self._sync_lab_top_buttons()
+        elif not self._lab_docked_open:
+            self._lab_docked_open = True
+            self._sync_right_dock_visibility(entering_docked_lab=True)
+        else:
+            self._sync_lab_top_buttons()
+
+        if tab_key == TAB_SUSTAIN:
+            fid, path, sel = self._current_selection_for_lab()
+            if path is not None:
+                panel.sustain_tab.bind_source_file(fid, path, sel, force=False)
+        return panel
+
+    @Slot(str)
+    def _on_sound_lab_tab_changed(self, tab_key: str) -> None:
+        self._sync_lab_top_buttons()
+        if tab_key == TAB_SUSTAIN and self._sound_lab is not None:
+            fid, path, sel = self._current_selection_for_lab()
+            if path is not None and self._sound_lab.sustain_tab.bound_file_id is None:
+                self._sound_lab.sustain_tab.bind_source_file(fid, path, sel, force=False)
+
+    @Slot()
+    def _toggle_sound_lab_popout(self) -> None:
+        panel = self._ensure_sound_lab()
+        if self._lab_floating_open and self._sound_lab_window is not None:
+            # Re-dock seamlessly into main window right drawer without interrupting audio.
+            self._sound_lab_window.unmount_panel(panel)
+            self._lab_floating_open = False
+            self._lab_docked_open = True
+            self._right_dock_layout.addWidget(panel)
+            self._sync_right_dock_visibility(entering_docked_lab=True)
+            return
+
+        # Pop out into independent floating window and restore main window Inspector.
+        was_docked = self._lab_docked_open
+        if was_docked:
+            sz = self.h_splitter.sizes()
+            if len(sz) == 3 and sz[2] >= 400:
+                self._lab_dock_width = int(sz[2])
+        self._right_dock_layout.removeWidget(panel)
+        self._lab_docked_open = False
+        self._lab_floating_open = True
+        self._sync_right_dock_visibility(leaving_docked_lab=was_docked)
+        win = self._ensure_sound_lab_window()
+        win.mount_panel(panel)
+        self._sync_lab_top_buttons()
+
+    @Slot()
+    def _close_sound_lab(self) -> None:
+        if self._lab_audio is not None:
+            self._lab_audio.stop_all()
+        was_docked = self._lab_docked_open
+        if was_docked:
+            sz = self.h_splitter.sizes()
+            if len(sz) == 3 and sz[2] >= 400:
+                self._lab_dock_width = int(sz[2])
+        if (
+            self._lab_floating_open
+            and self._sound_lab_window is not None
+            and self._sound_lab is not None
+        ):
+            self._sound_lab_window.unmount_panel(self._sound_lab)
+            self._right_dock_layout.addWidget(self._sound_lab)
+        self._lab_docked_open = False
+        self._lab_floating_open = False
+        self._inspector_before_lab = True
+        self._sync_right_dock_visibility(leaving_docked_lab=was_docked)
+        self._schedule_save_settings()
+
+    @Slot(str)
+    def _on_lab_export_dir_changed(self, new_dir: str) -> None:
+        self._lab_export_dir = str(new_dir or "").strip()
+        self._schedule_save_settings()
+
+    @Slot(bool)
+    def _on_lab_performance_active_changed(self, active: bool) -> None:
+        if active:
+            if (
+                self._ai_indexer is not None
+                and self._ai_index_thread is not None
+                and self._ai_index_thread.is_alive()
+                and not self._ai_indexer.is_paused
+            ):
+                self._ai_indexer.pause()
+                self._ai_paused_by_lab = True
+        elif self._ai_paused_by_lab:
+            self._ai_paused_by_lab = False
+            if (
+                self._ai_indexer is not None
+                and self._ai_index_thread is not None
+                and self._ai_index_thread.is_alive()
+                and self._ai_indexer.is_paused
+            ):
+                self._ai_indexer.resume()
+
+    @Slot(int, float, float)
+    def _on_sustain_recommended_selection(
+        self, file_id: int, start_sec: float, end_sec: float
+    ) -> None:
+        if self._current_file is None or self._current_file.id != file_id:
+            return
+        self._selection = (start_sec, end_sec)
+        self.waveform.set_selection(self._selection)
+        self.audition.set_selection(self._selection)
+        self._update_transport_time(start_sec)
+
+    @Slot(int)
+    def _on_open_sustain_for_file(self, file_id: int) -> None:
+        rec = self.store.get_file(int(file_id))
+        if rec is None or not rec.is_available or not safe_path_exists(rec.full_path):
+            self.statusBar().showMessage("文件离线或不存在", 3500)
+            return
+        panel = self._open_sound_lab_tab(TAB_SUSTAIN)
+        sel = (
+            self._selection
+            if (self._current_file is not None and self._current_file.id == rec.id)
+            else None
+        )
+        panel.sustain_tab.bind_source_file(rec.id, rec.full_path, sel, force=True)
+
+    @Slot(int)
+    def _on_send_current_to_pad_slot(self, slot_idx: int) -> None:
+        fid, path, sel = self._current_selection_for_lab()
+        if path is None:
+            self.statusBar().showMessage("请先选择一条有效本地音效", 3500)
+            return
+        panel = self._open_sound_lab_tab(TAB_PAD)
+        if slot_idx == -1:
+            slot_idx = next(
+                (i for i, s in enumerate(panel.pad_tab._mixer.layers) if s.clip is None),
+                0,
+            )
+        panel.pad_tab.load_file_specs(slot_idx, [(fid, path, sel)])
+
+    @Slot(list, int)
+    def _on_send_files_to_pad(self, file_ids: list[int], slot_idx: int) -> None:
+        specs = self._resolve_file_ids_for_lab(file_ids)
+        if not specs:
+            self.statusBar().showMessage("所选文件离线或无法读取", 3500)
+            return
+        panel = self._open_sound_lab_tab(TAB_PAD)
+        if slot_idx == -1:
+            slot_idx = next(
+                (i for i, s in enumerate(panel.pad_tab._mixer.layers) if s.clip is None),
+                0,
+            )
+        panel.pad_tab.load_file_specs(slot_idx, specs)
+
+    @Slot(object, bool, str)
+    def _on_sustain_spot_requested(
+        self, paths_obj: object, is_loopable: bool, label: str
+    ) -> None:
+        paths = [Path(p) for p in paths_obj] if isinstance(paths_obj, list) else []
+        if not paths:
+            return
+        st = self._spot_client.status()
+        if not st.connected:
+            self._refresh_reaper_status()
+            self.statusBar().showMessage(
+                f"已导出至 {paths[0].parent}（REAPER 未连接，可直接拖拽成品胶囊进工程）",
+                5000,
+            )
+            return
+
+        inserted = 0
+        first_pos = 0.0
+        track_name = ""
+        err_msg = ""
+        for p in paths:
+            res = self._spot_client.spot(
+                p,
+                apply_tone=False,
+                move_cursor=True,
+                loop_src=bool(is_loopable),
+                take_name=p.name,
+            )
+            if not res.ok:
+                err_msg = res.message
+                break
+            if inserted == 0:
+                first_pos = res.position
+            track_name = res.track_name or track_name
+            inserted += 1
+
+        self._refresh_reaper_status()
+        if inserted > 0:
+            if is_loopable:
+                loop_hint = (
+                    " · 已开启 REAPER 循环源"
+                    if st.supports_loop_src
+                    else " · 点底部「REAPER 已连接」更新一次桥脚本可自动开启循环源"
+                )
+            else:
+                loop_hint = ""
+            cnt_txt = f"{inserted} 条变体" if inserted > 1 else label
+            self.statusBar().showMessage(
+                f"已插入 REAPER：{track_name or '轨道'} @ {first_pos:.2f}s（{cnt_txt}{loop_hint}）",
+                4500,
+            )
+        else:
+            self.statusBar().showMessage(f"插入 REAPER 失败：{err_msg}", 4500)
+
+    @Slot(object)
+    def _on_pad_spot_bundle_requested(self, bundle_obj: object) -> None:
+        from audiosearch.pad.models import PadExportBundle
+
+        if not isinstance(bundle_obj, PadExportBundle):
+            return
+        st = self._spot_client.status()
+        if not st.connected:
+            self._refresh_reaper_status()
+            self.statusBar().showMessage(
+                f"成品已保存至 {bundle_obj.master_path}（REAPER 未连接，可直接拖拽成品胶囊）",
+                5000,
+            )
+            return
+
+        want_stems = bool(
+            bundle_obj.stem_paths
+            and self._sound_lab is not None
+            and self._sound_lab.pad_tab.export_stems_cb.isChecked()
+        )
+        if want_stems:
+            res = self._spot_client.spot_multitrack(
+                bundle_obj.master_path,
+                bundle_obj.stem_paths,
+                group_name=bundle_obj.master_path.stem,
+                mute_stems=True,
+                move_cursor=True,
+            )
+        else:
+            res = self._spot_client.spot(
+                bundle_obj.master_path,
+                apply_tone=False,
+                move_cursor=True,
+                take_name=bundle_obj.master_path.name,
+            )
+
+        self._refresh_reaper_status()
+        if res.ok:
+            if res.legacy_fallback:
+                self.statusBar().showMessage(
+                    f"已插入合成总轨 @ {res.position:.2f}s"
+                    "（点击底部「REAPER 已连接」更新一次桥脚本即可启用分轨文件夹对齐）",
+                    6500,
+                )
+            else:
+                tr_name = res.track_name or "轨道"
+                self.statusBar().showMessage(
+                    f"已插入 REAPER：{tr_name} @ {res.position:.2f}s"
+                    f"（{bundle_obj.master_path.name}）",
+                    4500,
+                )
+        else:
+            self.statusBar().showMessage(f"插入 REAPER 失败：{res.message}", 4500)
 
 
 def _fmt_clock(seconds: float) -> str:

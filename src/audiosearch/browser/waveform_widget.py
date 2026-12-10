@@ -54,6 +54,8 @@ class WaveformWidget(QWidget):
     zoomRangeRequested = Signal(float, float)  # (view_start, view_end)
     findSimilarRangeRequested = Signal(object)  # tuple[float, float] | None
     spectralPeaksToggled = Signal(bool)
+    openSustainLabRequested = Signal()
+    sendToPadLayerRequested = Signal(int)  # -1 auto, 0..7 layer, -2 random pool
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -810,6 +812,17 @@ class WaveformWidget(QWidget):
         act_similar_sel.setEnabled(has_audio and self._selection is not None)
         act_similar_all = menu.addAction("以当前音频找同类 (AI)")
         act_similar_all.setEnabled(has_audio)
+
+        act_sustain = menu.addAction("⟳ 延展 / 生成无缝 Loop… (F3)")
+        act_sustain.setEnabled(has_audio)
+        pad_menu = menu.addMenu("✦ 送入 XY 画板")
+        pad_menu.setEnabled(has_audio)
+        act_pad_auto = pad_menu.addAction("装入首个空层槽")
+        pad_menu.addSeparator()
+        pad_layer_acts = [pad_menu.addAction(f"装入 L{i + 1} (Alt+{i + 1})") for i in range(8)]
+        pad_menu.addSeparator()
+        act_pad_pool = pad_menu.addAction("加入单素材随机池")
+
         menu.addSeparator()
         act_clear = menu.addAction("清除选区 (Esc)")
         act_clear.setEnabled(has_audio and self._selection is not None)
@@ -826,6 +839,14 @@ class WaveformWidget(QWidget):
             self.findSimilarRangeRequested.emit(self._selection)
         elif chosen is act_similar_all and has_audio:
             self.findSimilarRangeRequested.emit(None)
+        elif chosen is act_sustain and has_audio:
+            self.openSustainLabRequested.emit()
+        elif chosen is act_pad_auto and has_audio:
+            self.sendToPadLayerRequested.emit(-1)
+        elif chosen is act_pad_pool and has_audio:
+            self.sendToPadLayerRequested.emit(-2)
+        elif chosen in pad_layer_acts and has_audio:
+            self.sendToPadLayerRequested.emit(pad_layer_acts.index(chosen))
         elif chosen is act_clear and self._selection is not None:
             self._selection = None
             self.selectionChanged.emit(None)
