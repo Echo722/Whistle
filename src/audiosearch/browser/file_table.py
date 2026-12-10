@@ -1249,6 +1249,8 @@ class FileTableView(QTableView):
     aiEnrichMetadataRequested = Signal(list)  # list[int]
     batchRenameRequested = Signal(list)  # list[int]
     csvMetadataRequested = Signal(list)  # list[int]
+    openSustainForFileRequested = Signal(int)  # file_id
+    sendFilesToPadRequested = Signal(list, int)  # (list[int], slot_or_-1_auto_or_-2_pool)
     statusMessageRequested = Signal(str)
 
     def __init__(
@@ -1970,6 +1972,45 @@ class FileTableView(QTableView):
             lambda _checked=False, r=idx.row(): self.findSimilarRowRequested.emit(r)
         )
         menu.addAction(similar_act)
+
+        if len(selected_ids) == 1:
+            sus_act = QAction("⟳ 延展 / 生成无缝 Loop… (F3)", menu)
+            sus_act.triggered.connect(
+                lambda _checked=False, fid=rec.id: self.openSustainForFileRequested.emit(fid)
+            )
+            menu.addAction(sus_act)
+
+        pad_title = (
+            f"✦ 送入 XY 画板 ({len(selected_ids)} 条)"
+            if len(selected_ids) > 1
+            else "✦ 送入 XY 画板"
+        )
+        pad_menu = menu.addMenu(pad_title)
+        pad_auto_act = QAction("顺填画板空层槽", pad_menu)
+        pad_auto_act.triggered.connect(
+            lambda _checked=False, fids=list(selected_ids): self.sendFilesToPadRequested.emit(
+                fids, -1
+            )
+        )
+        pad_menu.addAction(pad_auto_act)
+        pad_menu.addSeparator()
+        for layer_i in range(8):
+            l_act = QAction(f"装入 L{layer_i + 1} 起", pad_menu)
+            l_act.triggered.connect(
+                lambda _checked=False, fids=list(selected_ids), li=layer_i: (
+                    self.sendFilesToPadRequested.emit(fids, li)
+                )
+            )
+            pad_menu.addAction(l_act)
+        pad_menu.addSeparator()
+        pad_pool_act = QAction("加入单素材随机池", pad_menu)
+        pad_pool_act.triggered.connect(
+            lambda _checked=False, fids=list(selected_ids): self.sendFilesToPadRequested.emit(
+                fids, -2
+            )
+        )
+        pad_menu.addAction(pad_pool_act)
+
         menu.addSeparator()
 
         if len(selected_ids) == 1:
