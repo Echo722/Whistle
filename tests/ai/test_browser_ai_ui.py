@@ -283,7 +283,18 @@ def test_browser_ai_mode_long_file_jump_and_find_similar(tmp_path):
         assert fake_engine.calls[-1][1]["start_sec"] == pytest.approx(12.0)
         assert fake_engine.calls[-1][1]["end_sec"] == pytest.approx(18.0)
 
-        # 6. Switching back to Keyword mode restores local FTS5 list & hides AI columns
+        # 6. Clicking Keyword mode inside Find Similar stays in Similar context for sub-filtering;
+        #    clicking "返回列表" restores the pre-similar AI mode & results, and then switching
+        #    to Keyword mode restores local FTS5 list & hides AI columns.
+        win.mode_keyword_btn.click()
+        assert win.ai_exit_similar_btn.isVisible() is True
+        assert win.table_model.is_ai_mode is True
+        win.ai_exit_similar_btn.click()
+        assert win.ai_exit_similar_btn.isVisible() is False
+        assert win.mode_ai_btn.isChecked() is True
+        assert win.search_input.text() == "怪物低吼咆哮"
+        assert win.table_model.is_ai_mode is True and win.table_model.rowCount() == 2
+
         win.search_input.clear()
         win.mode_keyword_btn.click()
         _wait_until(lambda: not win.table_model.is_ai_mode and win.table_model.rowCount() == 2)
@@ -743,5 +754,338 @@ def test_ai_relevance_column_sorts_monotonically_desc_and_asc(tmp_path):
         QApplication.processEvents()
         assert _displayed_pcts() == [90, 77, 77, 60]
         assert _displayed_names() == ["b_high.wav", "a_mid.wav", "d_tie.wav", "c_low.wav"]
+    finally:
+        win.close()
+
+
+class _MultiSimilarFakeEngine:
+    """Fake AI engine with 4 files for end-to-end Find-Similar sub-search tests."""
+
+    def __init__(self, recs: dict[str, object]) -> None:
+        self.recs = recs
+        self.calls: list[tuple[str, dict]] = []
+
+    def _pool_for_seed(self, seed_id: int, *, exclude_same: bool):
+        order = [
+            "ice_seed.wav",
+            "crystal_shatter.wav",
+            "bell_chime_loop.wav",
+            "gore_splat.wav",
+        ]
+        seed = next(self.recs[n] for n in order if self.recs[n].id == seed_id)
+        candidates = [self.recs[n] for n in order if self.recs[n].id != seed_id]
+        if exclude_same:
+            candidates = [r for r in candidates if r.folder_id != seed.folder_id]
+        return seed, candidates
+
+    def find_similar_file(self, **kwargs) -> AiSearchResponse:
+        self.calls.append(("similar_file", kwargs))
+        excl = bool(kwargs.get("exclude_same_folder_or_package"))
+        lim = int(kwargs.get("limit", 500))
+        seed, pool = self._pool_for_seed(int(kwargs["file_id"]), exclude_same=excl)
+        chosen = pool[:lim]
+        hits = tuple(
+            AiSearchHit(
+                file_id=r.id,
+                rank=idx + 1,
+                score=0.92 - idx * 0.06,
+                relevance_pct=92 - idx * 6,
+                hit_reason=f"音色相似 {92 - idx * 6}%",
+                audio_score=0.92 - idx * 0.06,
+            )
+            for idx, r in enumerate(chosen)
+        )
+        return AiSearchResponse(
+            mode="similar",
+            query_text=seed.filename,
+            hits=hits,
+            records=tuple(chosen),
+            total_indexed_text=4,
+            total_indexed_audio=4,
+            elapsed_ms=4.5,
+            seed_file_id=seed.id,
+            seed_label=seed.filename,
+            has_more=len(pool) > lim,
+            result_limit=lim,
+        )
+
+    def search_semantic(self, **kwargs) -> AiSearchResponse:
+        self.calls.append(("semantic", kwargs))
+        q = str(kwargs.get("query") or "")
+        allowed = kwargs.get("allowed_file_ids")
+        candidates = [
+            self.recs["crystal_shatter.wav"],
+            self.recs["bell_chime_loop.wav"],
+        ]
+        if "-loop" in q or "不要铃声" in q:
+            candidates = [self.recs["crystal_shatter.wav"]]
+        if allowed is not None:
+            candidates = [r for r in candidates if r.id in allowed]
+        hits = tuple(
+            AiSearchHit(
+                file_id=r.id,
+                rank=idx + 1,
+                score=0.88 - idx * 0.1,
+                relevance_pct=94 - idx * 10,
+                hit_reason="文本+声波",
+                text_score=0.80,
+                audio_score=0.34,
+            )
+            for idx, r in enumerate(candidates)
+        )
+        return AiSearchResponse(
+            mode="semantic",
+            query_text=q,
+            hits=hits,
+            records=tuple(candidates),
+            total_indexed_text=4,
+            total_indexed_audio=4,
+            elapsed_ms=6.0,
+        )
+
+
+def test_keyword_mode_find_similar_subsearch_and_return_restores_snapshot(tmp_path):
+    create_app([])
+    sfx = tmp_path / "sfx_kw_sim"
+    _make_wav(sfx / "PackA" / "ice_seed.wav", seconds=0.5)
+    _make_wav(sfx / "PackA" / "crystal_shatter.wav", seconds=0.6)
+    _make_wav(sfx / "PackB" / "bell_chime_loop.wav", seconds=1.2)
+    _make_wav(sfx / "PackB" / "gore_splat.wav", seconds=0.4)
+
+    db_path = tmp_path / "kw_sim.sqlite3"
+    store = LibraryStore(db_path)
+    root = store.add_root(sfx)
+    LibraryScanner(db_path).scan_root(root.id)
+    recs = {r.filename: r for r in next(store.iter_files_for_indexing())}
+    store.close()
+
+    engine = _MultiSimilarFakeEngine(recs)
+    win = BrowserWindow(
+        db_path,
+        audition=_FakeAudition(),
+        ai_engine=engine,
+        ai_index=_FakeVectorIndex(),
+    )
+    win.show()
+    _wait_until(lambda: win.table_model.rowCount() == 4)
+
+    try:
+        # 1. Keyword search "ice_seed" narrows main list to 1 row
+        win.search_input.setText("ice_seed")
+        _wait_until(lambda: win.table_model.rowCount() == 1)
+        assert win.table_model.record_at(0).filename == "ice_seed.wav"
+
+        # 2. Trigger Find Similar on row 0 -> clears search box for sub-search, shows 3 similar files
+        win.table_view.findSimilarRowRequested.emit(0)
+        _wait_until(lambda: win.table_model.is_ai_mode and win.table_model.rowCount() == 3)
+        assert win.search_input.text() == ""
+        assert "ice_seed.wav" in win.search_input.placeholderText()
+        assert win.ai_exit_similar_btn.isVisible() is True
+
+        # Mark one item as played and ensure sub-filtering preserves played marks
+        win.table_model.mark_played(recs["crystal_shatter.wav"].id, True)
+        assert win.table_model.is_played_marked(recs["crystal_shatter.wav"].id) is True
+
+        # 3. Type ME syntax sub-queries in Keyword mode -> 0ms in-memory filtering without extra AI calls
+        calls_before = len(engine.calls)
+        win.search_input.setText("-gore -loop")
+        QApplication.processEvents()
+        assert len(engine.calls) == calls_before
+        assert win.table_model.rowCount() == 1
+        assert win.table_model.record_at(0).filename == "crystal_shatter.wav"
+        assert "1 / 3 条" in win.count_label.text()
+        assert "音色找同类内筛选：1 / 3 条" in win.ai_banner_label.text()
+        assert win.table_model.is_played_marked(recs["crystal_shatter.wav"].id) is True
+
+        # Sub-search inside similar list must NOT pollute search history
+        QTest.keyClick(win.search_input, Qt.Key.Key_Return)
+        QTest.qWait(50)
+        assert all(e.query != "-gore -loop" for e in win.store.list_search_history())
+
+        # 4. Clearing search box restores full 3-item similar list without exiting Find Similar
+        win.search_input.clear()
+        QApplication.processEvents()
+        assert win.ai_exit_similar_btn.isVisible() is True
+        assert win.table_model.rowCount() == 3
+        assert win.count_label.text() == "3 条"
+
+        # 5. Re-apply sub-filter "crystal OR bell" (2/3), then toggle "排除同目录/同包" -> refreshes pool & keeps filter!
+        win.search_input.setText("crystal OR bell")
+        QApplication.processEvents()
+        assert win.table_model.rowCount() == 2
+        win.exclude_same_pkg_btn.click()  # Excludes PackA (crystal_shatter), leaving PackB (bell_chime_loop, gore_splat)
+        _wait_until(
+            lambda: len(engine.calls) == calls_before + 1 and win.table_model.rowCount() == 1
+        )
+        assert win.table_model.record_at(0).filename == "bell_chime_loop.wav"
+        assert "1 / 2 条" in win.count_label.text()
+
+        # 6. Click "返回列表" -> exits Find Similar, restores "ice_seed" & original 1-item Keyword result!
+        win.ai_exit_similar_btn.click()
+        _wait_until(lambda: not win.table_model.is_ai_mode and win.table_model.rowCount() == 1)
+        assert win.ai_exit_similar_btn.isVisible() is False
+        assert win.ai_banner.isVisible() is False
+        assert win.mode_keyword_btn.isChecked() is True
+        assert win.search_input.text() == "ice_seed"
+        assert win.table_model.record_at(0).filename == "ice_seed.wav"
+    finally:
+        win.close()
+
+
+def test_similar_mode_switch_between_keyword_and_ai_semantic_refinement(tmp_path):
+    create_app([])
+    sfx = tmp_path / "sfx_switch_sim"
+    _make_wav(sfx / "PackA" / "ice_seed.wav", seconds=0.5)
+    _make_wav(sfx / "PackA" / "crystal_shatter.wav", seconds=0.6)
+    _make_wav(sfx / "PackB" / "bell_chime_loop.wav", seconds=1.2)
+    _make_wav(sfx / "PackB" / "gore_splat.wav", seconds=0.4)
+
+    db_path = tmp_path / "switch_sim.sqlite3"
+    store = LibraryStore(db_path)
+    root = store.add_root(sfx)
+    LibraryScanner(db_path).scan_root(root.id)
+    recs = {r.filename: r for r in next(store.iter_files_for_indexing())}
+    store.close()
+
+    engine = _MultiSimilarFakeEngine(recs)
+    win = BrowserWindow(
+        db_path,
+        audition=_FakeAudition(),
+        ai_engine=engine,
+        ai_index=_FakeVectorIndex(),
+    )
+    win.show()
+    _wait_until(lambda: win.table_model.rowCount() == 4)
+    reason_col = [c[0] for c in COLUMNS].index("hit_reason")
+
+    try:
+        # Enter Find Similar from Keyword mode
+        seed_row = next(
+            i
+            for i in range(win.table_model.rowCount())
+            if win.table_model.record_at(i).filename == "ice_seed.wav"
+        )
+        win.table_view.findSimilarRowRequested.emit(seed_row)
+        _wait_until(lambda: win.table_model.is_ai_mode and win.table_model.rowCount() == 3)
+
+        # Switch to AI Semantic mode inside Find Similar -> stays in Find Similar!
+        win.mode_ai_btn.click()
+        assert win.mode_ai_btn.isChecked() is True
+        assert win.ai_exit_similar_btn.isVisible() is True
+        assert win.ai_search_btn.isVisible() is True
+
+        # Submit AI semantic sub-query via "检索" button -> refines inside the 3 similar files with fused reason
+        win.search_input.setText("清脆冰晶")
+        win.ai_search_btn.click()
+        _wait_until(
+            lambda: win.table_model.rowCount() == 2
+            and "语义精筛" in win.ai_banner_label.text()
+        )
+        assert win.ai_exit_similar_btn.isVisible() is True
+        assert "2 / 3 条" in win.count_label.text()
+        first_reason = str(win.table_model.data(win.table_model.index(0, reason_col)))
+        assert first_reason.startswith("同类 ") and "文本+声波" in first_reason
+
+        # Refine further via Enter key
+        win.search_input.setText("清脆冰晶 -loop")
+        QTest.keyClick(win.search_input, Qt.Key.Key_Return)
+        _wait_until(lambda: win.table_model.rowCount() == 1)
+        assert win.table_model.record_at(0).filename == "crystal_shatter.wav"
+        assert "1 / 3 条" in win.count_label.text()
+
+        # Clearing search box in AI mode restores full 3-item base similar list immediately
+        win.search_input.clear()
+        QApplication.processEvents()
+        assert win.table_model.rowCount() == 3
+        assert win.ai_exit_similar_btn.isVisible() is True
+
+        # Click "返回列表" -> restores original Keyword mode!
+        win.ai_exit_similar_btn.click()
+        _wait_until(lambda: not win.table_model.is_ai_mode and win.table_model.rowCount() == 4)
+        assert win.mode_keyword_btn.isChecked() is True
+        assert win.ai_banner.isVisible() is False
+    finally:
+        win.close()
+
+
+def test_chained_find_similar_and_sidebar_navigation_exit(tmp_path):
+    create_app([])
+    sfx = tmp_path / "sfx_chain_nav"
+    _make_wav(sfx / "PackA" / "ice_seed.wav", seconds=0.5)
+    _make_wav(sfx / "PackA" / "crystal_shatter.wav", seconds=0.6)
+    _make_wav(sfx / "PackB" / "bell_chime_loop.wav", seconds=1.2)
+    _make_wav(sfx / "PackB" / "gore_splat.wav", seconds=0.4)
+
+    db_path = tmp_path / "chain_nav.sqlite3"
+    store = LibraryStore(db_path)
+    root = store.add_root(sfx)
+    LibraryScanner(db_path).scan_root(root.id)
+    recs = {r.filename: r for r in next(store.iter_files_for_indexing())}
+    store.close()
+
+    engine = _MultiSimilarFakeEngine(recs)
+    win = BrowserWindow(
+        db_path,
+        audition=_FakeAudition(),
+        ai_engine=engine,
+        ai_index=_FakeVectorIndex(),
+    )
+    win.show()
+    _wait_until(lambda: win.table_model.rowCount() == 4)
+
+    try:
+        # 1. Chained Find Similar (A -> filter -> B) keeps initial main-list snapshot ("ice_seed")
+        win.search_input.setText("ice_seed")
+        _wait_until(lambda: win.table_model.rowCount() == 1)
+        win.table_view.findSimilarRowRequested.emit(0)
+        _wait_until(lambda: win.table_model.is_ai_mode and win.table_model.rowCount() == 3)
+
+        win.search_input.setText("gore")
+        QApplication.processEvents()
+        assert win.table_model.rowCount() == 1
+        assert win.table_model.record_at(0).filename == "gore_splat.wav"
+
+        # Chain Find Similar on gore_splat.wav -> clears "gore", updates seed to gore_splat.wav
+        win.table_view.findSimilarRowRequested.emit(0)
+        _wait_until(
+            lambda: win.search_input.text() == ""
+            and "gore_splat.wav" in win.search_input.placeholderText()
+            and win.table_model.rowCount() == 3
+        )
+
+        # Clicking "返回列表" returns to the initial main-list snapshot ("ice_seed")
+        win.ai_exit_similar_btn.click()
+        _wait_until(lambda: not win.table_model.is_ai_mode and win.table_model.rowCount() == 1)
+        assert win.search_input.text() == "ice_seed"
+        assert win.table_model.record_at(0).filename == "ice_seed.wav"
+
+        # 2. Clicking left folder tree or quick sidebar while in Find Similar (even with scope_btn unchecked)
+        #    exits Find Similar automatically and browses the clicked folder/view!
+        assert win.scope_btn.isChecked() is False
+        win.table_view.findSimilarRowRequested.emit(0)
+        _wait_until(lambda: win.table_model.is_ai_mode and win.table_model.rowCount() == 3)
+        win.search_input.setText("crystal")
+        QApplication.processEvents()
+        assert win.table_model.rowCount() == 1
+
+        root_item = win.folder_tree.find_root_item(root.id)
+        assert root_item is not None
+        win.folder_tree.expandItem(root_item)
+        _wait_until(lambda: root_item.childCount() == 2)
+        pack_b = root_item.child(1)
+        assert pack_b.text(0) == "PackB"
+
+        win.folder_tree.setCurrentItem(pack_b)
+        _wait_until(
+            lambda: not win.table_model.is_ai_mode and win.table_model.rowCount() == 2
+        )
+        assert win.ai_exit_similar_btn.isVisible() is False
+        assert win.ai_banner.isVisible() is False
+        assert win.search_input.text() == ""
+        names_b = {
+            win.table_model.record_at(0).filename,
+            win.table_model.record_at(1).filename,
+        }
+        assert names_b == {"bell_chime_loop.wav", "gore_splat.wav"}
     finally:
         win.close()

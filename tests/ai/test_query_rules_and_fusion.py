@@ -599,3 +599,148 @@ def test_semantic_relevance_monotonic_and_bounded_no_desc_compensation(tmp_path)
         eng_d.close()
         idx_d.close()
         store_d.close()
+
+
+def test_refine_similar_semantic_fusion_and_pure_exclusions(tmp_path):
+    sfx = tmp_path / "sfx_sim_refine"
+    _touch_wav(sfx / "PackA" / "seed_roar.wav", seconds=0.5)
+    _touch_wav(sfx / "PackA" / "Monster_Roar_Explosion.wav", seconds=0.5)
+    _touch_wav(sfx / "PackB" / "Long_Dungeon_Ambience.wav", seconds=25.0)
+    _touch_wav(sfx / "PackB" / "Bonus_LargeMonster_2.wav", seconds=0.5)
+    _touch_wav(sfx / "PackC" / "Outside_Pool_Monster.wav", seconds=0.5)
+
+    db_path = tmp_path / "sim_refine.sqlite3"
+    store = LibraryStore(db_path)
+    root = store.add_root(sfx)
+    LibraryScanner(db_path).scan_root(root.id)
+    recs = {r.filename: r for r in next(store.iter_files_for_indexing())}
+    with store._conn() as conn:
+        conn.execute(
+            "UPDATE files SET description = 'Monster roar explosion' WHERE id = ?",
+            (recs["Monster_Roar_Explosion.wav"].id,),
+        )
+        conn.execute(
+            "UPDATE files SET description = 'Dark dungeon ambience monster' WHERE id = ?",
+            (recs["Long_Dungeon_Ambience.wav"].id,),
+        )
+        conn.execute(
+            "UPDATE files SET description = 'Monster roar heavy' WHERE id = ?",
+            (recs["Outside_Pool_Monster.wav"].id,),
+        )
+
+    vec_idx = LibraryVectorIndex(tmp_path / "vec_sim_refine" / "small", profile="small")
+    vec_idx.append_text_batch(
+        [
+            (recs["seed_roar.wav"].id, recs["seed_roar.wav"].mtime_ns, "sha256:" + "0" * 64),
+            (
+                recs["Monster_Roar_Explosion.wav"].id,
+                recs["Monster_Roar_Explosion.wav"].mtime_ns,
+                "sha256:" + "1" * 64,
+            ),
+            (
+                recs["Long_Dungeon_Ambience.wav"].id,
+                recs["Long_Dungeon_Ambience.wav"].mtime_ns,
+                "sha256:" + "2" * 64,
+            ),
+            (
+                recs["Bonus_LargeMonster_2.wav"].id,
+                recs["Bonus_LargeMonster_2.wav"].mtime_ns,
+                "sha256:" + "3" * 64,
+            ),
+            (
+                recs["Outside_Pool_Monster.wav"].id,
+                recs["Outside_Pool_Monster.wav"].mtime_ns,
+                "sha256:" + "4" * 64,
+            ),
+        ],
+        np.stack(
+            [
+                _axis(0, 0.50),
+                _axis(0, 0.99),
+                _axis(0, 0.92),
+                _axis(0, 0.35),
+                _axis(0, 0.99),  # Very strong text match, but OUTSIDE the similar pool!
+            ]
+        ),
+    )
+    vec_idx.append_audio_batch(
+        [
+            (recs["seed_roar.wav"].id, recs["seed_roar.wav"].mtime_ns),
+            (recs["Monster_Roar_Explosion.wav"].id, recs["Monster_Roar_Explosion.wav"].mtime_ns),
+            (recs["Long_Dungeon_Ambience.wav"].id, recs["Long_Dungeon_Ambience.wav"].mtime_ns),
+            (recs["Bonus_LargeMonster_2.wav"].id, recs["Bonus_LargeMonster_2.wav"].mtime_ns),
+            (recs["Outside_Pool_Monster.wav"].id, recs["Outside_Pool_Monster.wav"].mtime_ns),
+        ],
+        [
+            (recs["seed_roar.wav"].id, recs["seed_roar.wav"].mtime_ns, 0.0, 0.5),
+            (
+                recs["Monster_Roar_Explosion.wav"].id,
+                recs["Monster_Roar_Explosion.wav"].mtime_ns,
+                0.0,
+                0.5,
+            ),
+            (
+                recs["Long_Dungeon_Ambience.wav"].id,
+                recs["Long_Dungeon_Ambience.wav"].mtime_ns,
+                15.0,
+                25.0,
+            ),
+            (
+                recs["Bonus_LargeMonster_2.wav"].id,
+                recs["Bonus_LargeMonster_2.wav"].mtime_ns,
+                0.0,
+                0.5,
+            ),
+            (
+                recs["Outside_Pool_Monster.wav"].id,
+                recs["Outside_Pool_Monster.wav"].mtime_ns,
+                0.0,
+                0.5,
+            ),
+        ],
+        np.stack(
+            [
+                _axis(10, 1.0),
+                _axis(10, 0.96) + _axis(12, 0.28),
+                _axis(10, 0.80) + _axis(12, 0.60),
+                _axis(10, 0.94) + _axis(12, 0.34),
+                _axis(15, 1.0),  # Orthogonal audio -> not in seed_roar's similar pool!
+            ]
+        ),
+    )
+
+    mock = _MockDualEncoder()
+    engine = AiSearchEngine(store, vec_idx, text_encoder=mock, audio_encoder=mock)
+    try:
+        base_sim = engine.find_similar_file(recs["seed_roar.wav"].id, min_score=0.60)
+        base_names = [r.filename for r in base_sim.records]
+        assert "Outside_Pool_Monster.wav" not in base_names
+        assert set(base_names) == {
+            "Monster_Roar_Explosion.wav",
+            "Bonus_LargeMonster_2.wav",
+            "Long_Dungeon_Ambience.wav",
+        }
+
+        # 1. Positive semantic + exclusion strictly stays inside base_sim and fuses 50/50
+        refined = engine.refine_similar_semantic("怪物低吼咆哮 -爆炸", base_resp=base_sim)
+        assert refined.mode == "similar_refined"
+        refined_names = [r.filename for r in refined.records]
+        assert "Outside_Pool_Monster.wav" not in refined_names
+        assert "Monster_Roar_Explosion.wav" not in refined_names
+        assert set(refined_names) == {"Bonus_LargeMonster_2.wav", "Long_Dungeon_Ambience.wav"}
+        assert all(h.hit_reason.startswith("同类 ") for h in refined.hits)
+        long_hit = next(h for h in refined.hits if h.file_id == recs["Long_Dungeon_Ambience.wav"].id)
+        assert long_hit.hit_start_sec == pytest.approx(15.0)
+        assert "0:15-0:25" in long_hit.hit_reason
+
+        # 2. Pure exclusion query inside similar pool works without positive terms
+        pure_excl = engine.refine_similar_semantic("-explosion", base_resp=base_sim)
+        assert pure_excl.mode == "similar_refined"
+        assert [r.filename for r in pure_excl.records] == [
+            "Bonus_LargeMonster_2.wav",
+            "Long_Dungeon_Ambience.wav",
+        ]
+    finally:
+        engine.close()
+        vec_idx.close()
+        store.close()

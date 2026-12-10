@@ -365,6 +365,7 @@ class AiSearchEngine:
         folder_id: int | None = None,
         folder_rel_path: str = "",
         filters: QueryFilter | None = None,
+        allowed_file_ids: set[int] | None = None,
         limit: int = 500,
         candidate_pool: int | None = None,
         text_min_score: float = DEFAULT_TEXT_MIN_SCORE,
@@ -421,12 +422,33 @@ class AiSearchEngine:
                 result_limit=eff_limit,
             )
 
-        scoped_ids = self._resolve_scope(
-            root_id=root_id,
-            folder_id=folder_id,
-            folder_rel_path=folder_rel_path,
-            filters=filters,
-        )
+        if allowed_file_ids is not None:
+            if (
+                root_id is None
+                and folder_id is None
+                and not folder_rel_path
+                and (filters is None or filters.is_default())
+            ):
+                scoped_ids: set[int] | None = set(allowed_file_ids)
+            else:
+                resolved = self._resolve_scope(
+                    root_id=root_id,
+                    folder_id=folder_id,
+                    folder_rel_path=folder_rel_path,
+                    filters=filters,
+                )
+                scoped_ids = (
+                    set(allowed_file_ids)
+                    if resolved is None
+                    else (resolved & set(allowed_file_ids))
+                )
+        else:
+            scoped_ids = self._resolve_scope(
+                root_id=root_id,
+                folder_id=folder_id,
+                folder_rel_path=folder_rel_path,
+                filters=filters,
+            )
         if scoped_ids is not None and not scoped_ids:
             return AiSearchResponse(
                 mode="semantic",
@@ -848,6 +870,190 @@ class AiSearchEngine:
             result_limit=eff_limit,
         )
 
+    def refine_similar_semantic(
+        self,
+        query: str,
+        *,
+        base_resp: AiSearchResponse,
+        text_min_score: float = DEFAULT_TEXT_MIN_SCORE,
+        audio_min_score: float = DEFAULT_AUDIO_MIN_SCORE,
+    ) -> AiSearchResponse:
+        """Refine an already-retrieved ``similar`` result pool via AI semantic search."""
+        t0 = time.perf_counter()
+        plan: AiQueryPlan = analyze_ai_query(query)
+        if not plan.raw_query:
+            return base_resp
+
+        if not base_resp.records:
+            return AiSearchResponse(
+                mode="similar_refined",
+                query_text=plan.raw_query,
+                hits=(),
+                records=(),
+                total_indexed_text=base_resp.total_indexed_text,
+                total_indexed_audio=base_resp.total_indexed_audio,
+                elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 1),
+                seed_file_id=base_resp.seed_file_id,
+                seed_label=base_resp.seed_label,
+                seed_range=base_resp.seed_range,
+                note=base_resp.note,
+                total_candidates=0,
+                has_more=base_resp.has_more,
+                result_limit=base_resp.result_limit,
+            )
+
+        # Pure exclusion inside a similar pool ("-loop" / "不要人声"): strip excluded items.
+        if not plan.positive_text_query and not plan.audio_prompt:
+            base_hits = {h.file_id: h for h in base_resp.hits}
+            kept_records: list[FileRecord] = []
+            kept_hits: list[AiSearchHit] = []
+            for rec in base_resp.records:
+                if _matches_exclusions(rec, plan.hard_exclusions):
+                    continue
+                b_hit = base_hits.get(rec.id)
+                if b_hit is None:
+                    continue
+                kept_records.append(rec)
+                kept_hits.append(
+                    AiSearchHit(
+                        file_id=b_hit.file_id,
+                        rank=len(kept_hits) + 1,
+                        score=b_hit.score,
+                        relevance_pct=b_hit.relevance_pct,
+                        hit_reason=b_hit.hit_reason,
+                        text_score=b_hit.text_score,
+                        audio_score=b_hit.audio_score,
+                        hit_start_sec=b_hit.hit_start_sec,
+                        hit_end_sec=b_hit.hit_end_sec,
+                    )
+                )
+            notes: list[str] = []
+            if base_resp.seed_label:
+                notes.append(f"参考：{base_resp.seed_label}")
+            if plan.hard_exclusions:
+                notes.append(f"硬排除：{'、'.join(plan.hard_exclusions)}")
+            return AiSearchResponse(
+                mode="similar_refined",
+                query_text=plan.raw_query,
+                hits=tuple(kept_hits),
+                records=tuple(kept_records),
+                total_indexed_text=base_resp.total_indexed_text,
+                total_indexed_audio=base_resp.total_indexed_audio,
+                elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 1),
+                exclusions=plan.hard_exclusions,
+                note=" | ".join(notes),
+                seed_file_id=base_resp.seed_file_id,
+                seed_label=base_resp.seed_label,
+                seed_range=base_resp.seed_range,
+                total_candidates=len(kept_records),
+                has_more=base_resp.has_more,
+                result_limit=base_resp.result_limit,
+            )
+
+        allowed_ids = {r.id for r in base_resp.records}
+        sem_resp = self.search_semantic(
+            query,
+            allowed_file_ids=allowed_ids,
+            limit=max(1, len(allowed_ids)),
+            candidate_pool=max(len(allowed_ids), 1000),
+            text_min_score=text_min_score,
+            audio_min_score=audio_min_score,
+        )
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+        return fuse_similar_and_semantic(base_resp, sem_resp, elapsed_ms=elapsed_ms)
+
+
+def fuse_similar_and_semantic(
+    base_resp: AiSearchResponse,
+    sem_resp: AiSearchResponse,
+    *,
+    elapsed_ms: float | None = None,
+) -> AiSearchResponse:
+    """Fuse reference acoustic similarity (50%) with AI semantic score (50%) on ``base_resp``."""
+    base_hits = {h.file_id: h for h in base_resp.hits}
+    base_recs = {r.id: r for r in base_resp.records}
+
+    fused_entries: list[tuple[int, float, int, FileRecord, AiSearchHit, AiSearchHit]] = []
+    for sem_hit in sem_resp.hits:
+        fid = sem_hit.file_id
+        b_hit = base_hits.get(fid)
+        rec = base_recs.get(fid)
+        if b_hit is None or rec is None:
+            continue
+        if sem_resp.exclusions and _matches_exclusions(rec, sem_resp.exclusions):
+            continue
+        raw_avg = 0.5 * float(b_hit.relevance_pct) + 0.5 * float(sem_hit.relevance_pct)
+        fused_pct = min(99, max(1, int(round(raw_avg))))
+        fused_score = (
+            0.5 * (float(b_hit.relevance_pct) / 100.0)
+            + 0.5 * (float(sem_hit.relevance_pct) / 100.0)
+            + 1e-4 * (0.5 * float(b_hit.score) + 0.5 * float(sem_hit.score))
+        )
+        fused_entries.append((fused_pct, fused_score, fid, rec, b_hit, sem_hit))
+
+    fused_entries.sort(key=lambda item: (-item[0], -item[1], item[2]))
+
+    hits: list[AiSearchHit] = []
+    records: list[FileRecord] = []
+    for rank, (fused_pct, fused_score, fid, rec, b_hit, sem_hit) in enumerate(
+        fused_entries, start=1
+    ):
+        sem_base_reason = sem_hit.hit_reason.split(" · ", 1)[0].strip() or "语义匹配"
+        hit_start = (
+            sem_hit.hit_start_sec
+            if sem_hit.hit_start_sec is not None
+            else b_hit.hit_start_sec
+        )
+        hit_end = (
+            sem_hit.hit_end_sec
+            if sem_hit.hit_end_sec is not None
+            else b_hit.hit_end_sec
+        )
+        reason = f"同类 {b_hit.relevance_pct}% · {sem_base_reason}"
+        if hit_start is not None and hit_end is not None:
+            reason += f" · {_fmt_window_clock(hit_start)}-{_fmt_window_clock(hit_end)}"
+        hits.append(
+            AiSearchHit(
+                file_id=fid,
+                rank=rank,
+                score=fused_score,
+                relevance_pct=fused_pct,
+                hit_reason=reason,
+                text_score=sem_hit.text_score,
+                audio_score=(
+                    sem_hit.audio_score if sem_hit.audio_score is not None else b_hit.audio_score
+                ),
+                hit_start_sec=hit_start,
+                hit_end_sec=hit_end,
+            )
+        )
+        records.append(rec)
+
+    note_parts: list[str] = []
+    if base_resp.seed_label:
+        note_parts.append(f"参考：{base_resp.seed_label}")
+    if sem_resp.note:
+        note_parts.append(sem_resp.note)
+
+    return AiSearchResponse(
+        mode="similar_refined",
+        query_text=sem_resp.query_text,
+        hits=tuple(hits),
+        records=tuple(records),
+        total_indexed_text=sem_resp.total_indexed_text,
+        total_indexed_audio=sem_resp.total_indexed_audio,
+        elapsed_ms=sem_resp.elapsed_ms if elapsed_ms is None else elapsed_ms,
+        audio_prompt=sem_resp.audio_prompt,
+        exclusions=sem_resp.exclusions,
+        note=" · ".join(note_parts),
+        seed_file_id=base_resp.seed_file_id,
+        seed_label=base_resp.seed_label,
+        seed_range=base_resp.seed_range,
+        total_candidates=len(fused_entries),
+        has_more=base_resp.has_more,
+        result_limit=base_resp.result_limit,
+    )
+
 
 __all__ = [
     "DEFAULT_AUDIO_MIN_SCORE",
@@ -856,4 +1062,5 @@ __all__ = [
     "AiSearchEngine",
     "AiSearchHit",
     "AiSearchResponse",
+    "fuse_similar_and_semantic",
 ]

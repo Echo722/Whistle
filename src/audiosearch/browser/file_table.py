@@ -602,9 +602,11 @@ class FileTableModel(QAbstractTableModel):
         *,
         sort_column: str = "relevance",
         sort_asc: bool = False,
+        preserve_played_marks: bool = False,
     ) -> None:
         self.beginResetModel()
-        self._played_mark_ids.clear()
+        if not preserve_played_marks:
+            self._played_mark_ids.clear()
         self._snapshot_gen += 1
         self._in_flight_pages.clear()
         self._loader.invalidate(self._snapshot_gen)
@@ -625,6 +627,15 @@ class FileTableModel(QAbstractTableModel):
         self._total_count = len(self._ai_records)
         self.endResetModel()
         self.headerDataChanged.emit(Qt.Orientation.Horizontal, 0, len(COLUMNS) - 1)
+
+    def ai_snapshot(self) -> tuple[list[FileRecord], dict[int, Any], str, bool]:
+        """Return a shallow copy of current AI records, hits map, and sort state."""
+        return (
+            list(self._ai_records),
+            dict(self._ai_hits),
+            self._sort_column,
+            self._sort_asc,
+        )
 
     def apply_duplicate_results(
         self, dup_rows: list[Any], *, reset_marks: bool = False
