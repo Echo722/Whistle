@@ -27,6 +27,8 @@ Whistle/
     ai/               增量 float16 向量库、R3 中英规则、双塔检索与 AI 元数据补全
     retrieval/        中文自然语言查询规则解释（query/interpret.py）
     integrations/     REAPER Spot 文件通道底层协议（channel.py）
+    agent/            whistle-cli 零端口 File IPC 守护核、多层批量双塔检索、声学解剖与试听切片
+  tools/whistle-cli/  100% 标准库零依赖 CLI 前端与 AI Agent Skill（对齐 reaper-cli）
   reaper/             REAPER Spot Lua 桥脚本
   packaging/          PyInstaller 全量 AI 打包配置、图标生成与一键构建脚本
   tests/              自动化行为与 UI 测试
@@ -48,6 +50,19 @@ uv run --locked --group desktop --group playback --group ai python -m audiosearc
 uv run --locked --group desktop --group playback --group ai audiosearch browser
 uv run --locked --group playback audiosearch scan samples/audio
 uv run --locked --group playback --group ai audiosearch index --db .local/library.sqlite3
+```
+
+### AI Agent 命令行与 Skill（`whistle-cli`，配合 `reaper-cli` 使用）
+
+零外部依赖前端，支持在任意工作目录下跨盘检索百万级素材、切分连录子变体、计算瞬态峰值 `peak_src_sec` 与基频音高，并导出 `24 kHz` 防呆试听小样：
+
+- **桌面端一键部署（推荐普通用户 / 便携版）**：启动 `Whistle.exe` → 打开顶部「设置 (`Ctrl+,`) → 检索与集成」→ 点击 **「一键安装 AI 命令行与 Skill」**，自动将 `whistle-cli` 加入用户 `PATH`、绑定当前曲库并向已安装的 Codex / Claude / Cursor / Antigravity 部署 Skill。
+- **开发者命令行部署**：
+
+```powershell
+uv tool install --force .\tools\whistle-cli
+whistle-cli setup --dir .
+whistle-cli doctor
 ```
 
 > 如 Windows 开发机开启过低完整性沙箱导致无法与 REAPER 拖拽或写通道，可执行 `icacls ".\.venv\Scripts\python.exe" /setintegritylevel Medium` 恢复普通权限后启动。

@@ -58,7 +58,7 @@ def build_patch(
     if not (src_pkg / "__init__.py").is_file():
         raise FileNotFoundError(f"未找到包目录：{src_pkg}")
 
-    built_at = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    built_at = dt.datetime.now(dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     patch_manifest = json.dumps(
         {
             "version": clean_ver,
@@ -86,6 +86,18 @@ def build_patch(
         if file_path.suffix.lower() in _EXCLUDED_SUFFIXES:
             continue
         files_to_pack.append((file_path, f"audiosearch/{rel.as_posix()}"))
+
+    src_cli_pkg = root / "tools" / "whistle-cli" / "whistle_cli"
+    if (src_cli_pkg / "__init__.py").is_file():
+        for file_path in sorted(src_cli_pkg.rglob("*")):
+            if not file_path.is_file():
+                continue
+            rel = file_path.relative_to(src_cli_pkg)
+            if any(part in _EXCLUDED_DIR_NAMES for part in rel.parts[:-1]):
+                continue
+            if file_path.suffix.lower() in _EXCLUDED_SUFFIXES:
+                continue
+            files_to_pack.append((file_path, f"whistle_cli/{rel.as_posix()}"))
 
     src_lua = root / "reaper" / "audiosearch_spot_bridge.lua"
     if src_lua.is_file():
@@ -131,12 +143,22 @@ def build_patch(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Build Whistle <1 MB hot-update patch and latest.json")
-    parser.add_argument("--version", default=None, help="Release version (default: APP_VERSION from updater.py)")
+    parser = argparse.ArgumentParser(
+        description="Build Whistle <1 MB hot-update patch and latest.json"
+    )
+    parser.add_argument(
+        "--version", default=None, help="Release version (default: APP_VERSION from updater.py)"
+    )
     parser.add_argument("--notes", default="", help="Release notes")
-    parser.add_argument("--repo", default="Echo722/Whistle", help="GitHub repository slug (owner/name)")
-    parser.add_argument("--min-runtime-abi", type=int, default=None, help="Minimum compatible runtime ABI")
-    parser.add_argument("--out-dir", default=".local/dist/patches", help="Output directory for zip and latest.json")
+    parser.add_argument(
+        "--repo", default="Echo722/Whistle", help="GitHub repository slug (owner/name)"
+    )
+    parser.add_argument(
+        "--min-runtime-abi", type=int, default=None, help="Minimum compatible runtime ABI"
+    )
+    parser.add_argument(
+        "--out-dir", default=".local/dist/patches", help="Output directory for zip and latest.json"
+    )
     args = parser.parse_args(argv)
 
     zip_path, latest_path = build_patch(

@@ -1,0 +1,418 @@
+"""Zero-port File IPC client, runtime config locator, and on-demand headless worker spawner.
+
+100% Python 3.12+ standard library — zero external dependencies, zero network ports.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import json
+import os
+import subprocess
+import sys
+import time
+import uuid
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+DATA_DIR_ENV = "WHISTLE_CLI_DATA_DIR"
+LEGACY_DATA_DIR_ENV = "AUDIOSEARCH_DATA_DIR"
+IPC_DIRNAME = "ipc"
+HEARTBEAT_FILENAME = "worker.heartbeat.json"
+POLL_INTERVAL_SEC = 0.02
+DEFAULT_CALL_TIMEOUT_SEC = 120.0
+DEFAULT_SPAWN_TIMEOUT_SEC = 15.0
+
+
+class WorkerError(RuntimeError):
+    """Raised when the Whistle runtime worker cannot be reached or returns an error."""
+
+
+@dataclass(frozen=True, slots=True)
+class RuntimeConfig:
+    data_dir: Path
+    db_path: Path
+    models_dir: Path | None
+    runtime_kind: str  # "venv" | "frozen"
+    runner_exe: Path | None
+    resolved_via: str
+    pythonpath: Path | None = None
+
+
+def config_base_dir() -> Path:
+    if sys.platform == "win32":
+        base = os.environ.get("APPDATA") or str(Path.home() / "AppData" / "Roaming")
+        return Path(base)
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Application Support"
+    base = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
+    return Path(base)
+
+
+def config_path() -> Path:
+    return config_base_dir() / "whistle-cli" / "config.json"
+
+
+def _atomic_write_text(dst: Path, text: str) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_name(f".{dst.name}.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp")
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, dst)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def read_saved_config() -> dict[str, Any] | None:
+    p = config_path()
+    if not p.is_file():
+        return None
+    try:
+        data = json.loads(p.read_text(encoding="utf-8-sig"))
+        return data if isinstance(data, dict) else None
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def write_saved_config(payload: dict[str, Any]) -> Path:
+    p = config_path()
+    _atomic_write_text(p, json.dumps(payload, indent=2, ensure_ascii=False))
+    return p
+
+
+def _infer_runner_near(data_dir: Path) -> tuple[str, Path | None]:
+    """Guess ``(runtime_kind, runner_exe)`` from a Whistle repo or portable app folder."""
+    if getattr(sys, "frozen", False):
+        return "frozen", Path(sys.executable).resolve()
+
+    parent = data_dir.resolve().parent
+    # Case 1: Development repository (<repo>/.local -> <repo>/.venv/Scripts/python.exe)
+    venv_py = (
+        parent / ".venv" / "Scripts" / "python.exe"
+        if os.name == "nt"
+        else parent / ".venv" / "bin" / "python"
+    )
+    if venv_py.is_file():
+        return "venv", venv_py
+
+    # Case 2: Portable frozen directory (<Whistle>/data -> <Whistle>/whistle-cli.exe)
+    cli_exe = parent / ("whistle-cli.exe" if os.name == "nt" else "whistle-cli")
+    if cli_exe.is_file():
+        return "frozen", cli_exe
+    return "venv", None
+
+
+def _infer_models_dir(data_dir: Path, saved_models: str | None = None) -> Path | None:
+    env_m = os.environ.get("AUDIOSEARCH_MODELS_DIR", "").strip()
+    if env_m:
+        return Path(env_m).expanduser()
+    if saved_models:
+        p = Path(saved_models)
+        if p.is_dir():
+            return p
+    for cand in (
+        data_dir / "models" / "hf",
+        data_dir.parent / "models" / "hf",
+    ):
+        if cand.is_dir():
+            return cand
+    return None
+
+
+def resolve_runtime_config(explicit_db: str | Path | None = None) -> RuntimeConfig:
+    """Resolve Whistle database & worker runner path.
+
+    Priority: ``--db`` > ``WHISTLE_CLI_DATA_DIR`` / ``AUDIOSEARCH_DATA_DIR`` >
+    ``%APPDATA%/whistle-cli/config.json`` > frozen exe ``data/`` > ``./.local``.
+    """
+    saved = read_saved_config() or {}
+    saved_runner = Path(saved["runner_exe"]) if saved.get("runner_exe") else None
+    if saved_runner is not None and not saved_runner.is_file():
+        saved_runner = None
+    saved_py_path = Path(saved["pythonpath"]) if saved.get("pythonpath") else None
+    if saved_py_path is not None and not saved_py_path.is_dir():
+        saved_py_path = None
+    saved_kind = str(saved.get("runtime_kind") or "venv")
+
+    if explicit_db is not None:
+        db_p = Path(explicit_db).expanduser().resolve()
+        data_dir = db_p.parent
+        kind, runner = _infer_runner_near(data_dir)
+        return RuntimeConfig(
+            data_dir=data_dir,
+            db_path=db_p,
+            models_dir=_infer_models_dir(data_dir, saved.get("models_dir")),
+            runtime_kind=kind if runner is not None else saved_kind,
+            runner_exe=runner or saved_runner,
+            resolved_via="--db argument",
+            pythonpath=saved_py_path,
+        )
+
+    for env_name in (DATA_DIR_ENV, LEGACY_DATA_DIR_ENV):
+        env_val = os.environ.get(env_name, "").strip()
+        if env_val:
+            data_dir = Path(env_val).expanduser().resolve()
+            db_p = data_dir / "library.sqlite3"
+            kind, runner = _infer_runner_near(data_dir)
+            return RuntimeConfig(
+                data_dir=data_dir,
+                db_path=db_p,
+                models_dir=_infer_models_dir(data_dir, saved.get("models_dir")),
+                runtime_kind=kind if runner is not None else saved_kind,
+                runner_exe=runner or saved_runner,
+                resolved_via=f"env {env_name}",
+                pythonpath=saved_py_path,
+            )
+
+    if saved.get("db_path") or saved.get("data_dir"):
+        db_p = (
+            Path(saved["db_path"]).resolve()
+            if saved.get("db_path")
+            else (Path(saved["data_dir"]).resolve() / "library.sqlite3")
+        )
+        data_dir = db_p.parent
+        kind, inferred_runner = _infer_runner_near(data_dir)
+        runner = saved_runner or inferred_runner
+        eff_kind = saved_kind if saved_runner is not None else kind
+        return RuntimeConfig(
+            data_dir=data_dir,
+            db_path=db_p,
+            models_dir=_infer_models_dir(data_dir, saved.get("models_dir")),
+            runtime_kind=eff_kind,
+            runner_exe=runner,
+            resolved_via=f"config file {config_path()}",
+            pythonpath=saved_py_path,
+        )
+
+    if getattr(sys, "frozen", False):
+        exe_dir = Path(sys.executable).resolve().parent
+        data_dir = exe_dir / "data"
+        return RuntimeConfig(
+            data_dir=data_dir,
+            db_path=data_dir / "library.sqlite3",
+            models_dir=_infer_models_dir(data_dir),
+            runtime_kind="frozen",
+            runner_exe=Path(sys.executable).resolve(),
+            resolved_via="portable executable directory",
+        )
+
+    cwd_local = (Path.cwd() / ".local").resolve()
+    kind, runner = _infer_runner_near(cwd_local)
+    return RuntimeConfig(
+        data_dir=cwd_local,
+        db_path=cwd_local / "library.sqlite3",
+        models_dir=_infer_models_dir(cwd_local),
+        runtime_kind=kind,
+        runner_exe=runner,
+        resolved_via="cwd default (./.local)",
+    )
+
+
+def pid_is_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        STILL_ACTIVE = 259
+        handle = ctypes.windll.kernel32.OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid)
+        )
+        if not handle:
+            return False
+        try:
+            code = ctypes.c_ulong(0)
+            ok = ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(code))
+            return bool(ok and code.value == STILL_ACTIVE)
+        finally:
+            ctypes.windll.kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def ipc_dir_for(cfg: RuntimeConfig) -> Path:
+    return cfg.data_dir / IPC_DIRNAME
+
+
+def get_worker_heartbeat(cfg: RuntimeConfig, *, max_age_sec: float = 8.0) -> dict[str, Any] | None:
+    hb_file = ipc_dir_for(cfg) / HEARTBEAT_FILENAME
+    if not hb_file.is_file():
+        return None
+    try:
+        data = json.loads(hb_file.read_text(encoding="utf-8"))
+        pid = int(data.get("pid") or 0)
+        hb_at = float(data.get("heartbeat_at") or 0.0)
+        if (time.time() - hb_at) > max_age_sec:
+            return None
+        if not pid_is_alive(pid):
+            return None
+        return data
+    except (OSError, ValueError, TypeError, json.JSONDecodeError):
+        return None
+
+
+def spawn_headless_worker(
+    cfg: RuntimeConfig,
+    *,
+    idle_timeout_sec: float = 1200.0,
+    wait_ready_sec: float = DEFAULT_SPAWN_TIMEOUT_SEC,
+) -> dict[str, Any]:
+    """Start a detached background Whistle worker process and wait until its heartbeat is live."""
+    existing = get_worker_heartbeat(cfg)
+    if existing is not None:
+        return existing
+
+    if cfg.runner_exe is None or not cfg.runner_exe.is_file():
+        raise WorkerError(
+            "Whistle runtime executable is not configured or missing. "
+            "Launch Whistle Desktop once, or run: "
+            "`whistle-cli configure --dir <path-to-Whistle-repo-or-app>`."
+        )
+    if not cfg.db_path.is_file():
+        raise WorkerError(f"Whistle library database does not exist: {cfg.db_path}")
+
+    cmd: list[str]
+    if cfg.runtime_kind == "frozen":
+        cmd = [
+            str(cfg.runner_exe),
+            "worker-daemon",
+            "--db",
+            str(cfg.db_path),
+            "--idle-timeout",
+            str(idle_timeout_sec),
+        ]
+    else:
+        cmd = [
+            str(cfg.runner_exe),
+            "-m",
+            "audiosearch.agent.ipc_worker",
+            "--db",
+            str(cfg.db_path),
+            "--idle-timeout",
+            str(idle_timeout_sec),
+        ]
+    if cfg.models_dir is not None:
+        cmd.extend(["--models-dir", str(cfg.models_dir)])
+
+    env = os.environ.copy()
+    env.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
+    env.setdefault("TRANSFORMERS_VERBOSITY", "error")
+    if cfg.pythonpath is not None and cfg.pythonpath.is_dir():
+        existing_pp = env.get("PYTHONPATH", "")
+        env["PYTHONPATH"] = (
+            f"{cfg.pythonpath}{os.pathsep}{existing_pp}" if existing_pp else str(cfg.pythonpath)
+        )
+
+    ipc_dir_for(cfg).mkdir(parents=True, exist_ok=True)
+    log_dir = cfg.data_dir / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    log_path = log_dir / "whistle-cli-worker.log"
+    log_fh = log_path.open("ab")
+    popen_kwargs: dict[str, Any] = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": log_fh,
+        "stderr": subprocess.STDOUT,
+        "cwd": str(cfg.data_dir.parent),
+        "env": env,
+    }
+    if os.name == "nt":
+        CREATE_NEW_PROCESS_GROUP = 0x00000200
+        CREATE_NO_WINDOW = 0x08000000
+        popen_kwargs["creationflags"] = CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
+    else:
+        popen_kwargs["start_new_session"] = True
+
+    try:
+        subprocess.Popen(cmd, **popen_kwargs)
+    finally:
+        log_fh.close()
+
+    deadline = time.monotonic() + wait_ready_sec
+    while time.monotonic() < deadline:
+        hb = get_worker_heartbeat(cfg)
+        if hb is not None:
+            return hb
+        time.sleep(0.05)
+
+    raise WorkerError(
+        f"Timed out after {wait_ready_sec:.1f}s waiting for Whistle background worker to start "
+        f"(runner: {cfg.runner_exe})."
+    )
+
+
+def call_worker(
+    action: str,
+    params: dict[str, Any] | None = None,
+    *,
+    cfg: RuntimeConfig,
+    timeout: float = DEFAULT_CALL_TIMEOUT_SEC,
+    auto_spawn: bool = True,
+) -> Any:
+    """Send a File IPC request to the active Whistle worker and wait for ``<id>.res.json``."""
+    hb = get_worker_heartbeat(cfg)
+    if hb is None:
+        if not auto_spawn:
+            raise WorkerError("Whistle worker is not running.")
+        hb = spawn_headless_worker(cfg)
+    worker_pid = int(hb.get("pid") or 0)
+
+    ipc_dir = ipc_dir_for(cfg)
+    ipc_dir.mkdir(parents=True, exist_ok=True)
+    req_id = uuid.uuid4().hex
+    req_path = ipc_dir / f"{req_id}.req.json"
+    res_path = ipc_dir / f"{req_id}.res.json"
+
+    payload = {"id": req_id, "action": action, "params": params or {}}
+    _atomic_write_text(req_path, json.dumps(payload, ensure_ascii=False))
+
+    deadline = time.monotonic() + timeout
+    next_alive_check = time.monotonic() + 1.0
+    while True:
+        if res_path.is_file():
+            try:
+                raw = res_path.read_text(encoding="utf-8")
+                data = json.loads(raw)
+            except (OSError, json.JSONDecodeError):
+                time.sleep(POLL_INTERVAL_SEC)
+                continue
+            try:
+                res_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            if not data.get("ok"):
+                err = data.get("error") or "Unknown Whistle worker error"
+                raise WorkerError(str(err))
+            return data.get("result")
+
+        now = time.monotonic()
+        if worker_pid > 0 and now >= next_alive_check:
+            next_alive_check = now + 1.0
+            if not pid_is_alive(worker_pid) and not res_path.is_file():
+                req_path.unlink(missing_ok=True)
+                log_p = cfg.data_dir / "logs" / "whistle-cli-worker.log"
+                tail = ""
+                if log_p.is_file():
+                    try:
+                        lines = log_p.read_text(encoding="utf-8", errors="replace").splitlines()
+                        tail = "\n".join(lines[-15:])
+                    except OSError:
+                        pass
+                detail = f"\n--- worker log ---\n{tail}" if tail else ""
+                raise WorkerError(
+                    f"Whistle worker (pid={worker_pid}) exited unexpectedly "
+                    f"during {action!r}.{detail}"
+                )
+
+        if now > deadline:
+            req_path.unlink(missing_ok=True)
+            raise WorkerError(
+                f"Timed out after {timeout:.1f}s waiting for Whistle worker "
+                f"response (action={action!r})."
+            )
+        time.sleep(POLL_INTERVAL_SEC)

@@ -19,8 +19,10 @@ datas: list[tuple[str, str]] = [
 binaries: list[tuple[str, str]] = []
 hiddenimports: list[str] = [
     *collect_submodules("audiosearch"),
+    *collect_submodules("whistle_cli"),
     *collect_submodules("mutagen"),
 ]
+datas += collect_data_files("whistle_cli")
 
 for pkg in ("_sounddevice_data", "_soundfile_data", "pedalboard", "av"):
     d, b, h = collect_all(pkg)
@@ -81,7 +83,7 @@ if not WITH_AI:
 
 a = Analysis(  # noqa: F821
     [str(ROOT / "packaging" / "launcher.py")],
-    pathex=[str(ROOT / "src")],
+    pathex=[str(ROOT), str(ROOT / "src"), str(ROOT / "tools" / "whistle-cli")],
     binaries=binaries,
     datas=datas,
     hiddenimports=hiddenimports,
@@ -116,8 +118,43 @@ exe = EXE(  # noqa: F821
     icon=str(icon_file) if icon_file.is_file() else None,
 )
 
+cli_a = Analysis(  # noqa: F821
+    [str(ROOT / "packaging" / "cli_launcher.py")],
+    pathex=[str(ROOT), str(ROOT / "src"), str(ROOT / "tools" / "whistle-cli")],
+    binaries=[],
+    datas=[],
+    hiddenimports=["packaging.launcher", *collect_submodules("whistle_cli")],
+    hookspath=[],
+    hooksconfig={},
+    runtime_hooks=[],
+    excludes=excludes,
+    noarchive=False,
+    optimize=0,
+)
+cli_pyz = PYZ(cli_a.pure)  # noqa: F821
+
+cli_exe = EXE(  # noqa: F821
+    cli_pyz,
+    cli_a.scripts,
+    [],
+    exclude_binaries=True,
+    name="whistle-cli",
+    debug=False,
+    bootloader_ignore_signals=False,
+    strip=False,
+    upx=False,
+    console=True,
+    disable_windowed_traceback=False,
+    argv_emulation=False,
+    target_arch=None,
+    codesign_identity=None,
+    entitlements_file=None,
+    icon=str(icon_file) if icon_file.is_file() else None,
+)
+
 coll = COLLECT(  # noqa: F821
     exe,
+    cli_exe,
     a.binaries,
     a.datas,
     strip=False,

@@ -1238,6 +1238,7 @@ class BrowserWindow(QMainWindow):
         spot_client: ReaperSpotClient | None = None,
         ai_engine: Any | None = None,
         ai_index: Any | None = None,
+        enable_agent_ipc: bool | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -1290,6 +1291,7 @@ class BrowserWindow(QMainWindow):
         self._has_lingering_workers = False
         self._ai_prune_thread: threading.Thread | None = None
         self._update_thread: threading.Thread | None = None
+        self._agent_ipc_server: Any | None = None
         self._last_reaper_status_key: tuple[str, str, str] | None = None
         self._last_device_status_key: tuple[str, str, str] | None = None
 
@@ -1460,6 +1462,32 @@ class BrowserWindow(QMainWindow):
         self._dispatch_query()
         if self._ai_warmup_on_startup:
             self._ai_warmup_timer.start()
+        should_enable_ipc = (
+            (not bool(sys.modules.get("pytest")))
+            if enable_agent_ipc is None
+            else bool(enable_agent_ipc)
+        )
+        if should_enable_ipc:
+            self._start_agent_ipc_server()
+
+    def _start_agent_ipc_server(self) -> None:
+        try:
+            from audiosearch.agent.ipc_worker import WhistleIpcServer, write_global_cli_config
+            from audiosearch.agent.search_service import WhistleAgentService
+
+            write_global_cli_config(db_path=self.store.db_path)
+            svc = WhistleAgentService(
+                self.store.db_path,
+                profile=self._settings.ai_profile,
+                store=self.store,
+                engine_getter=self._ensure_ai_engine,
+                index_getter=self._ensure_ai_index,
+                owner="desktop",
+            )
+            self._agent_ipc_server = WhistleIpcServer(svc)
+            self._agent_ipc_server.start_background()
+        except Exception:
+            self._agent_ipc_server = None
 
     @property
     def has_lingering_workers(self) -> bool:
@@ -6050,6 +6078,11 @@ class BrowserWindow(QMainWindow):
             self._dup_scanner.cancel()
         if self._ai_indexer is not None:
             self._ai_indexer.cancel()
+        agent_ipc_thread = (
+            self._agent_ipc_server.begin_shutdown()
+            if self._agent_ipc_server is not None
+            else None
+        )
         engine_to_close = self._ai_engine if self._ai_owns_engine else None
         ai_worker_thread = self._ai_worker.begin_shutdown(engine_to_close=engine_to_close)
         query_thread = self._query_worker.begin_shutdown()
@@ -6081,6 +6114,7 @@ class BrowserWindow(QMainWindow):
             self._ai_index_thread,
             self._ai_prune_thread,
             self._update_thread,
+            agent_ipc_thread,
         ]
         seen_threads: set[int] = set()
         fast_threads: list[threading.Thread] = []
