@@ -198,12 +198,32 @@ def launch_browser(
 
 
 def main(argv: list[str] | None = None) -> int:
+    eff_argv = list(sys.argv[1:] if argv is None else argv)
+    if eff_argv and eff_argv[0] == "--worker-daemon":
+        from audiosearch.agent.ipc_worker import run_headless_worker_cli
+
+        return run_headless_worker_cli(eff_argv[1:])
+    if len(eff_argv) >= 3 and eff_argv[0] == "--cli-redirect":
+        out_p, err_p = Path(eff_argv[1]), Path(eff_argv[2])
+        from whistle_cli.cli import main as whistle_cli_main
+
+        with (
+            out_p.open("w", encoding="utf-8", errors="replace") as out_fh,
+            err_p.open("w", encoding="utf-8", errors="replace") as err_fh,
+        ):
+            old_out, old_err = sys.stdout, sys.stderr
+            sys.stdout, sys.stderr = out_fh, err_fh
+            try:
+                return int(whistle_cli_main(eff_argv[3:]))
+            finally:
+                sys.stdout, sys.stderr = old_out, old_err
+
     parser = argparse.ArgumentParser(prog="audiosearch-browser")
     parser.add_argument("--db", type=Path, default=None)
     parser.add_argument("--data-dir", type=Path, default=None)
     parser.add_argument("--add-root", type=Path, default=None)
     parser.add_argument("--smoke-test", action="store_true")
-    args = parser.parse_args(argv)
+    args = parser.parse_args(eff_argv)
 
     if args.db is not None:
         db_path = args.db

@@ -227,14 +227,18 @@ def inspect_cli_integration_status(
         runner_exists = Path(str(cfg_data["runner_exe"])).is_file()
 
     # Check both current process PATH and persistent Windows User PATH
-    cli_name = "whistle-cli.exe" if os.name == "nt" else "whistle-cli"
+    cli_names = ("whistle-cli.exe", "whistle-cli.cmd") if os.name == "nt" else ("whistle-cli",)
     which_hit = shutil.which("whistle-cli")
     user_path_raw, _ = read_user_path()
     user_path_hit: str | None = None
     for entry in (e.strip() for e in user_path_raw.split(os.pathsep) if e.strip()):
-        cand = Path(os.path.expandvars(entry.strip('"'))) / cli_name
-        if cand.is_file():
-            user_path_hit = str(cand)
+        entry_dir = Path(os.path.expandvars(entry.strip('"')))
+        for cname in cli_names:
+            cand = entry_dir / cname
+            if cand.is_file():
+                user_path_hit = str(cand)
+                break
+        if user_path_hit:
             break
 
     cli_exe = user_path_hit or which_hit or ""
@@ -307,11 +311,50 @@ def deploy_cli_and_skills(
             else Path(sys.executable).resolve().parent
         )
         cli_cand = exe_dir / cli_bin_name
-        runner_exe = cli_cand if cli_cand.is_file() else Path(sys.executable).resolve()
+        gui_cand = exe_dir / ("Whistle.exe" if os.name == "nt" else "Whistle")
+        runner_exe = (
+            cli_cand
+            if cli_cand.is_file()
+            else (gui_cand if gui_cand.is_file() else Path(sys.executable).resolve())
+        )
         runtime_kind = "frozen"
         pythonpath_str = ""
-        cli_bin_dir = exe_dir
-        cli_exe_path = str(cli_cand if cli_cand.is_file() else runner_exe)
+        if cli_cand.is_file():
+            cli_bin_dir = exe_dir
+            cli_exe_path = str(cli_cand)
+        elif os.name == "nt":
+            # Hot-patched v0.2.x portable bundle (before full zip rebuild): create console shim
+            local_bin = home / ".local" / "bin"
+            local_bin.mkdir(parents=True, exist_ok=True)
+            ps_shim = local_bin / "whistle-cli.ps1"
+            cmd_shim = local_bin / "whistle-cli.cmd"
+            ps_shim.write_text(
+                '$id = [guid]::NewGuid().ToString("N")\r\n'
+                '$out = Join-Path $env:TEMP "wcli-out-$id.txt"\r\n'
+                '$err = Join-Path $env:TEMP "wcli-err-$id.txt"\r\n'
+                "try {\r\n"
+                f'  $p = Start-Process -FilePath "{runner_exe}" '
+                '-ArgumentList (@("--cli-redirect", $out, $err) + $args) -Wait -PassThru\r\n'
+                "  if (Test-Path $out) { [Console]::Out.Write([IO.File]::ReadAllText($out)) }\r\n"
+                "  if (Test-Path $err) { [Console]::Error.Write([IO.File]::ReadAllText($err)) }\r\n"
+                "  exit $p.ExitCode\r\n"
+                "} finally {\r\n"
+                "  Remove-Item -Force -ErrorAction SilentlyContinue $out, $err\r\n"
+                "}\r\n",
+                encoding="utf-8",
+            )
+            cmd_shim.write_text(
+                "@echo off\r\n"
+                "powershell -NoProfile -ExecutionPolicy Bypass "
+                '-File "%~dp0whistle-cli.ps1" %*\r\n',
+                encoding="utf-8",
+            )
+            cli_bin_dir = local_bin
+            cli_exe_path = str(cmd_shim)
+            notes.append("已为在线热更新版自动生成 whistle-cli 命令行桥接器")
+        else:
+            cli_bin_dir = exe_dir
+            cli_exe_path = str(runner_exe)
     else:
         runtime_kind = "venv"
         runner_exe = Path(sys.executable).resolve()

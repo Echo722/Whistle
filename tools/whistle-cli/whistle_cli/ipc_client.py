@@ -279,9 +279,14 @@ def spawn_headless_worker(
 
     cmd: list[str]
     if cfg.runtime_kind == "frozen":
+        subcmd = (
+            "--worker-daemon"
+            if cfg.runner_exe.stem.casefold() == "whistle"
+            else "worker-daemon"
+        )
         cmd = [
             str(cfg.runner_exe),
-            "worker-daemon",
+            subcmd,
             "--db",
             str(cfg.db_path),
             "--idle-timeout",
