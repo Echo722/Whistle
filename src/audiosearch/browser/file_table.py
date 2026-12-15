@@ -66,6 +66,7 @@ from audiosearch.browser.waveform_delegate import (
     WaveformItemDelegate,
     paint_selection_chrome,
 )
+from audiosearch.library.natural_sort import natural_path_sort_key, natural_sort_key
 from audiosearch.library.store import FileRecord, FolderRecord, LibraryStore, QueryFilter
 
 PAGE_SIZE = 200
@@ -788,22 +789,24 @@ class FileTableModel(QAbstractTableModel):
             return
         if sort_column == "hit_reason":
             self._ai_records.sort(
-                key=lambda r: str(getattr(self._ai_hits.get(r.id), "hit_reason", "")).casefold(),
+                key=lambda r: natural_sort_key(
+                    str(getattr(self._ai_hits.get(r.id), "hit_reason", ""))
+                ),
                 reverse=not ascending,
             )
             return
         attr_map = {
-            "filename": lambda r: r.filename.casefold(),
+            "filename": lambda r: natural_sort_key(r.filename),
             "favorite": lambda r: 1 if r.favorite else 0,
-            "description": lambda r: r.description.casefold(),
+            "description": lambda r: natural_sort_key(r.description),
             "duration_sec": lambda r: r.duration_sec,
             "sample_rate": lambda r: r.sample_rate,
             "channels": lambda r: r.channels,
             "bit_depth": lambda r: r.bit_depth,
-            "ext": lambda r: r.ext.casefold(),
+            "ext": lambda r: natural_sort_key(r.ext),
             "size_bytes": lambda r: r.size_bytes,
-            "package": lambda r: r.package.casefold(),
-            "rel_path": lambda r: r.rel_path.casefold(),
+            "package": lambda r: natural_sort_key(r.package),
+            "rel_path": lambda r: natural_path_sort_key(r.rel_path),
         }
         key_fn = attr_map.get(sort_column, attr_map["filename"])
         self._ai_records.sort(key=key_fn, reverse=not ascending)

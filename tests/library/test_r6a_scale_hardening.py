@@ -256,10 +256,10 @@ def test_query_page_deferred_join_and_reverse_offset_parity(tmp_path: Path):
         )
         plan_rows = store._conn().execute(
             f"EXPLAIN QUERY PLAN SELECT f.id {id_body} "
-            "ORDER BY f.filename COLLATE NOCASE ASC, f.id ASC LIMIT 5 OFFSET 10",
+            "ORDER BY f.filename_nat ASC, f.id ASC LIMIT 5 OFFSET 10",
             id_params,
         ).fetchall()
-        assert any("COVERING INDEX idx_files_filename" in str(r[3]) for r in plan_rows)
+        assert any("COVERING INDEX idx_files_filename_nat" in str(r[3]) for r in plan_rows)
 
         # Parity across sort columns, ASC/DESC, and offsets (first half, midpoint, second half, end)
         for sort_col in ("filename", "duration_sec", "favorite", "played_at", "size_bytes"):
