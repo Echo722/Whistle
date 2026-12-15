@@ -21,7 +21,13 @@ from pathlib import Path
 from typing import Any
 
 from whistle_cli import __version__
-from whistle_cli.installer import SKILL_TARGETS, InstallError, configure_whistle, install_skill
+from whistle_cli.installer import (
+    SKILL_TARGETS,
+    InstallError,
+    configure_whistle,
+    install_skill,
+    setup_all,
+)
 from whistle_cli.ipc_client import (
     RuntimeConfig,
     WorkerError,
@@ -149,6 +155,19 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
 def _cmd_configure(args: argparse.Namespace) -> int:
     try:
         configure_whistle(
+            whistle_dir=args.dir,
+            db_path=args.db,
+            models_dir=args.models_dir,
+        )
+    except InstallError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def _cmd_setup(args: argparse.Namespace) -> int:
+    try:
+        setup_all(
             whistle_dir=args.dir,
             db_path=args.db,
             models_dir=args.models_dir,
@@ -525,6 +544,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_cfg.add_argument("--db", help="explicit path to library.sqlite3")
     p_cfg.add_argument("--models-dir", help="explicit HuggingFace cache directory")
 
+    # setup (one-command onboarding)
+    p_setup = sub.add_parser(
+        "setup", help="one-step onboarding: bind config, add to User PATH, and install all Skills"
+    )
+    p_setup.add_argument("--dir", help="path to AudioSearchTool repo or portable Whistle folder")
+    p_setup.add_argument("--db", help="explicit path to library.sqlite3")
+    p_setup.add_argument("--models-dir", help="explicit HuggingFace cache directory")
+
     # install-skill
     p_skill = sub.add_parser(
         "install-skill", help="install bundled SKILL.md into an agent's skills directory"
@@ -670,6 +697,7 @@ def main(argv: list[str] | None = None) -> int:
     handlers = {
         "doctor": _cmd_doctor,
         "configure": _cmd_configure,
+        "setup": _cmd_setup,
         "install-skill": _cmd_install_skill,
         "status": _cmd_status,
         "search": _cmd_search,

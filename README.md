@@ -56,11 +56,12 @@ uv run --locked --group playback --group ai audiosearch index --db .local/librar
 
 零外部依赖前端，支持在任意工作目录下跨盘检索百万级素材、切分连录子变体、计算瞬态峰值 `peak_src_sec` 与基频音高，并导出 `24 kHz` 防呆试听小样：
 
+- **桌面端一键部署（推荐普通用户 / 便携版）**：启动 `Whistle.exe` → 打开顶部「设置 (`Ctrl+,`) → 检索与集成」→ 点击 **「一键安装 AI 命令行与 Skill」**，自动将 `whistle-cli` 加入用户 `PATH`、绑定当前曲库并向已安装的 Codex / Claude / Cursor / Antigravity 部署 Skill。
+- **开发者命令行部署**：
+
 ```powershell
 uv tool install --force .\tools\whistle-cli
-whistle-cli configure --dir .
-whistle-cli install-skill                      # 默认 ~/.agents/skills/whistle-cli/SKILL.md
-whistle-cli install-skill --target codex       # ~/.codex/skills/whistle-cli/SKILL.md
+whistle-cli setup --dir .
 whistle-cli doctor
 ```
 

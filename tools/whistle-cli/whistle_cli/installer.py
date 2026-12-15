@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import ctypes
 import os
+import sys
 from importlib import resources
 from pathlib import Path
 
@@ -134,3 +136,85 @@ def configure_whistle(
     print(f"runtime runner  : {runner_exe} ({runtime_kind})")
     print(f"models dir      : {resolved_models or '(auto/HF_HOME)'}")
     return cfg_file
+
+
+def _add_dir_to_win32_user_path(target_dir: Path) -> bool:
+    if sys.platform != "win32":
+        return False
+    import winreg
+
+    resolved_str = str(target_dir.resolve())
+    target_key = os.path.normpath(resolved_str).rstrip("\\/").casefold()
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment", 0, winreg.KEY_READ) as key:
+            raw_val, reg_type = winreg.QueryValueEx(key, "Path")
+            raw_path = str(raw_val or "")
+    except OSError:
+        raw_path, reg_type = "", int(winreg.REG_EXPAND_SZ)
+
+    entries = [e.strip() for e in raw_path.split(";") if e.strip()]
+    if any(
+        os.path.normpath(os.path.expandvars(e.strip('"'))).rstrip("\\/").casefold() == target_key
+        for e in entries
+    ):
+        return False
+
+    entries.append(resolved_str)
+    eff_type = (
+        int(reg_type)
+        if reg_type in (winreg.REG_SZ, winreg.REG_EXPAND_SZ)
+        else int(winreg.REG_EXPAND_SZ)
+    )
+    with winreg.CreateKeyEx(
+        winreg.HKEY_CURRENT_USER, "Environment", 0, winreg.KEY_SET_VALUE
+    ) as key:
+        winreg.SetValueEx(key, "Path", 0, eff_type, ";".join(entries))
+
+    try:
+        res = ctypes.c_size_t(0)
+        ctypes.windll.user32.SendMessageTimeoutW(
+            0xFFFF, 0x001A, 0, "Environment", 0x0002, 1000, ctypes.byref(res)
+        )
+    except Exception:
+        pass
+    return True
+
+
+def setup_all(
+    *,
+    whistle_dir: str | None = None,
+    db_path: str | None = None,
+    models_dir: str | None = None,
+) -> None:
+    """One-command setup: bind config.json, add CLI dir to User PATH, and install all Skills."""
+    if whistle_dir is None and getattr(sys, "frozen", False):
+        whistle_dir = str(Path(sys.executable).resolve().parent)
+    configure_whistle(whistle_dir=whistle_dir, db_path=db_path, models_dir=models_dir)
+
+    cli_dir = Path(sys.executable).resolve().parent
+    if _add_dir_to_win32_user_path(cli_dir):
+        print(f"user PATH added : {cli_dir}")
+    else:
+        print(f"user PATH ok    : {cli_dir}")
+
+    home = Path.home()
+    skill_bytes = resources.files("whistle_cli").joinpath("skill_data", "SKILL.md").read_bytes()
+    auto_targets = [
+        ("agents", True, home / ".agents" / "skills"),
+        ("codex", (home / ".codex").is_dir(), home / ".codex" / "skills"),
+        (
+            "antigravity",
+            (home / ".gemini" / "config").is_dir(),
+            home / ".gemini" / "config" / "skills",
+        ),
+        ("claude", (home / ".claude").is_dir(), home / ".claude" / "skills"),
+        ("cursor", (home / ".cursor").is_dir(), home / ".cursor" / "skills"),
+        ("gemini", (home / ".gemini").is_dir(), home / ".gemini" / "skills"),
+    ]
+    for name, enabled, root in auto_targets:
+        if not enabled:
+            continue
+        dst = root / SKILL_NAME / "SKILL.md"
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_bytes(skill_bytes)
+        print(f"installed skill : [{name}] {dst}")

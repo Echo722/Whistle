@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (
     QGridLayout,
     QHBoxLayout,
     QLabel,
+    QMessageBox,
     QPushButton,
     QScrollArea,
     QStackedWidget,
@@ -98,7 +99,9 @@ class SettingsDialog(QDialog):
         # Bottom action footer
         footer = QFrame(self)
         footer.setObjectName("topBar")
-        footer.setStyleSheet("QFrame#topBar { border-top: 1px solid #34322E; border-bottom: none; }")
+        footer.setStyleSheet(
+            "QFrame#topBar { border-top: 1px solid #34322E; border-bottom: none; }"
+        )
         foot_layout = QHBoxLayout(footer)
         foot_layout.setContentsMargins(16, 10, 16, 10)
         foot_layout.setSpacing(8)
@@ -319,6 +322,30 @@ class SettingsDialog(QDialog):
         shortcuts_lbl.setWordWrap(True)
         int_box.addWidget(shortcuts_lbl)
         layout.addWidget(int_card)
+
+        cli_card, cli_box = self._make_card("AI 命令行与 Skill (whistle-cli)")
+        cli_row = QHBoxLayout()
+        cli_row.setContentsMargins(0, 0, 0, 0)
+        cli_row.setSpacing(10)
+        self.cli_status_label = QLabel("")
+        self.cli_status_label.setProperty("role", "muted")
+        self.cli_status_label.setWordWrap(True)
+        self.cli_deploy_btn = QPushButton("一键安装 AI 命令行与 Skill")
+        self.cli_deploy_btn.setProperty("variant", "secondary")
+        self.cli_deploy_btn.clicked.connect(self._on_deploy_whistle_cli)
+        cli_row.addWidget(self.cli_status_label, 1)
+        cli_row.addWidget(self.cli_deploy_btn)
+        cli_box.addLayout(cli_row)
+
+        cli_tip_lbl = QLabel(
+            "一键将 whistle-cli 加入当前用户 PATH、绑定当前曲库，并自动向本机已安装的 "
+            "Codex / Claude / Cursor / Antigravity 部署 Skill（移动目录后再次点击即可修复）。"
+        )
+        cli_tip_lbl.setProperty("role", "muted")
+        cli_tip_lbl.setWordWrap(True)
+        cli_box.addWidget(cli_tip_lbl)
+        layout.addWidget(cli_card)
+
         layout.addStretch(1)
         return page
 
@@ -356,15 +383,12 @@ class SettingsDialog(QDialog):
                 self.ai_limit_combo.setCurrentIndex(limit_idx)
             self.exclude_same_pkg_cb.setChecked(self._window.exclude_same_pkg_btn.isChecked())
             self.global_scope_cb.setChecked(self._window.scope_btn.isChecked())
-            self.index_video_cb.setChecked(
-                bool(getattr(self._window, "_index_video_files", True))
-            )
-            self.ai_warmup_cb.setChecked(
-                bool(getattr(self._window, "_ai_warmup_on_startup", True))
-            )
+            self.index_video_cb.setChecked(bool(getattr(self._window, "_index_video_files", True)))
+            self.ai_warmup_cb.setChecked(bool(getattr(self._window, "_ai_warmup_on_startup", True)))
 
             self._populate_output_devices()
             self._refresh_reaper_label()
+            self._refresh_cli_label()
         finally:
             self._syncing = False
 
@@ -481,6 +505,51 @@ class SettingsDialog(QDialog):
     def _on_open_reaper_setup(self) -> None:
         self._window._open_reaper_setup_dialog()
         self._refresh_reaper_label()
+
+    def _refresh_cli_label(self) -> None:
+        try:
+            from audiosearch.agent.setup_helper import inspect_cli_integration_status
+
+            st = inspect_cli_integration_status(self._window.store.db_path)
+            self.cli_status_label.setText(st.summary_text)
+            self.cli_deploy_btn.setText(
+                "一键安装 AI 命令行与 Skill" if st.needs_repair else "重新部署 / 更新 Skill"
+            )
+        except Exception as exc:
+            self.cli_status_label.setText(f"当前状态：检测失败 · {exc}")
+            self.cli_deploy_btn.setText("一键安装 AI 命令行与 Skill")
+
+    @Slot()
+    def _on_deploy_whistle_cli(self) -> None:
+        try:
+            from audiosearch.agent.setup_helper import deploy_cli_and_skills
+
+            report = deploy_cli_and_skills(self._window.store.db_path)
+        except Exception as exc:
+            QMessageBox.warning(
+                self,
+                "部署 whistle-cli 失败",
+                f"部署过程中出现错误：\n{type(exc).__name__}: {exc}",
+            )
+            self._refresh_cli_label()
+            return
+
+        self._refresh_cli_label()
+        targets = ", ".join(t for t, _ in report.installed_skills)
+        path_note = (
+            f"已写入用户 PATH：{report.path_dir_added}\n"
+            "（新开的 AI 客户端或终端会话将立即识别 whistle-cli）"
+            if report.path_updated
+            else f"PATH 已包含：{report.path_dir_added}"
+        )
+        QMessageBox.information(
+            self,
+            "AI 命令行与 Skill 已就绪",
+            f"可执行文件：{report.cli_exe_path}\n"
+            f"绑定曲库：{self._window.store.db_path}\n"
+            f"{path_note}\n"
+            f"已更新 Skill：{targets}",
+        )
 
     @Slot(bool)
     def _on_index_video_toggled(self, checked: bool) -> None:

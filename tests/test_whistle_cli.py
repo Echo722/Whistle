@@ -455,3 +455,113 @@ def test_install_skill_to_custom_dir(tmp_path: Path) -> None:
     assert "name: whistle-cli" in content
     assert "insert_audio_items" in content
     assert "peak_src_sec" in content
+
+
+def test_one_click_setup_helper_portable_move_and_skill_autodetect(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from audiosearch.agent.setup_helper import (
+        deploy_cli_and_skills,
+        inspect_cli_integration_status,
+    )
+
+    fake_home = tmp_path / "home"
+    fake_appdata = tmp_path / "appdata"
+    (fake_home / ".codex").mkdir(parents=True)
+    (fake_home / ".claude").mkdir(parents=True)
+
+    # Simulate persistent Windows User PATH (REG_EXPAND_SZ = 2)
+    reg_state: dict[str, Any] = {"path": r"%USERPROFILE%\bin;C:\Tools", "type": 2}
+
+    def _read_path() -> tuple[str, int]:
+        return str(reg_state["path"]), int(reg_state["type"])
+
+    def _write_path(val: str, rtype: int) -> None:
+        reg_state["path"] = val
+        reg_state["type"] = rtype
+
+    cli_name = "whistle-cli.exe" if __import__("os").name == "nt" else "whistle-cli"
+    monkeypatch.setenv("PATH", "")
+
+    # 1. Initial portable folder at D_drive/Whistle
+    app_v1 = tmp_path / "D_drive" / "Whistle"
+    app_v1.mkdir(parents=True)
+    (app_v1 / cli_name).write_bytes(b"MZ-stub")
+    db_v1 = app_v1 / "data" / "library.sqlite3"
+    LibraryStore(db_v1).close()
+
+    st0 = inspect_cli_integration_status(
+        db_v1, home_dir=fake_home, appdata_dir=fake_appdata, read_user_path=_read_path
+    )
+    assert st0.needs_repair is True
+
+    rep1 = deploy_cli_and_skills(
+        db_v1,
+        home_dir=fake_home,
+        appdata_dir=fake_appdata,
+        frozen_exe_dir=app_v1,
+        read_user_path=_read_path,
+        write_user_path=_write_path,
+    )
+    assert str(app_v1.resolve()) in reg_state["path"].split(";")
+    assert reg_state["type"] == 2  # Preserved REG_EXPAND_SZ!
+    target_names = [t for t, _ in rep1.installed_skills]
+    assert target_names == ["agents", "codex", "claude"]
+    assert not (fake_home / ".cursor").exists()
+
+    st1 = inspect_cli_integration_status(
+        db_v1, home_dir=fake_home, appdata_dir=fake_appdata, read_user_path=_read_path
+    )
+    assert st1.needs_repair is False
+    assert "已就绪" in st1.summary_text
+
+    # 2. Simulate user moving portable Whistle folder from D_drive to E_drive
+    app_v2 = tmp_path / "E_drive" / "Whistle"
+    app_v2.parent.mkdir(parents=True)
+    app_v1.rename(app_v2)
+    db_v2 = app_v2 / "data" / "library.sqlite3"
+    monkeypatch.setenv("PATH", "")
+
+    st_moved = inspect_cli_integration_status(
+        db_v2, home_dir=fake_home, appdata_dir=fake_appdata, read_user_path=_read_path
+    )
+    assert st_moved.needs_repair is True
+    assert "目录变更" in st_moved.summary_text
+
+    deploy_cli_and_skills(
+        db_v2,
+        home_dir=fake_home,
+        appdata_dir=fake_appdata,
+        frozen_exe_dir=app_v2,
+        read_user_path=_read_path,
+        write_user_path=_write_path,
+    )
+    path_parts = reg_state["path"].split(";")
+    assert str(app_v2.resolve()) in path_parts
+    assert str(app_v1.resolve()) not in path_parts  # Stale moved directory pruned!
+
+    st2 = inspect_cli_integration_status(
+        db_v2, home_dir=fake_home, appdata_dir=fake_appdata, read_user_path=_read_path
+    )
+    assert st2.needs_repair is False
+
+
+def test_settings_dialog_renders_whistle_cli_card(tmp_path: Path) -> None:
+    from audiosearch.browser.main_window import BrowserWindow, create_app
+    from audiosearch.browser.settings_dialog import SettingsDialog
+
+    create_app([])
+    db_path = tmp_path / "ui" / "library.sqlite3"
+    win = BrowserWindow(db_path=db_path, enable_agent_ipc=False)
+    try:
+        dlg = SettingsDialog(win, initial_tab="search")
+        try:
+            assert "当前状态：" in dlg.cli_status_label.text()
+            assert dlg.cli_deploy_btn.text() in (
+                "一键安装 AI 命令行与 Skill",
+                "重新部署 / 更新 Skill",
+            )
+        finally:
+            dlg.close()
+    finally:
+        win.close()
