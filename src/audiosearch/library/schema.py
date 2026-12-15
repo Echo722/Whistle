@@ -3,7 +3,17 @@
 from __future__ import annotations
 
 import sqlite3
+import threading
 from pathlib import Path
+
+from audiosearch.library.natural_sort import (
+    natural_path_sort_key,
+    natural_path_sort_key_with_leaf,
+    natural_sort_key,
+)
+
+SCHEMA_USER_VERSION = 7
+SYNC_NAT_BACKFILL_MAX_ROWS = 50_000
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS roots (
@@ -34,6 +44,8 @@ CREATE TABLE IF NOT EXISTS files (
     folder_id INTEGER REFERENCES folders(id) ON DELETE SET NULL,
     rel_path TEXT NOT NULL,
     filename TEXT NOT NULL,
+    filename_nat TEXT NOT NULL DEFAULT '',
+    rel_path_nat TEXT NOT NULL DEFAULT '',
     ext TEXT NOT NULL,
     size_bytes INTEGER NOT NULL DEFAULT 0,
     mtime_ns INTEGER NOT NULL DEFAULT 0,
@@ -196,8 +208,6 @@ CREATE INDEX IF NOT EXISTS idx_folders_root_parent ON folders(root_id, parent_id
 CREATE INDEX IF NOT EXISTS idx_folders_parent ON folders(parent_id);
 CREATE INDEX IF NOT EXISTS idx_files_root_folder ON files(root_id, folder_id);
 CREATE INDEX IF NOT EXISTS idx_files_folder ON files(folder_id);
-CREATE INDEX IF NOT EXISTS idx_files_relpath_nocase ON files(rel_path COLLATE NOCASE);
-CREATE INDEX IF NOT EXISTS idx_files_filename ON files(filename COLLATE NOCASE);
 CREATE INDEX IF NOT EXISTS idx_files_description ON files(description COLLATE NOCASE);
 CREATE INDEX IF NOT EXISTS idx_files_duration ON files(duration_sec);
 CREATE INDEX IF NOT EXISTS idx_files_sample_rate ON files(sample_rate);
@@ -228,6 +238,8 @@ def open_connection(db_path: Path, *, read_only: bool = False) -> sqlite3.Connec
         path.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(str(path), check_same_thread=False)
     conn.row_factory = sqlite3.Row
+    conn.create_function("nat_key", 1, natural_sort_key, deterministic=True)
+    conn.create_function("nat_path_key", 1, natural_path_sort_key, deterministic=True)
     conn.execute("PRAGMA foreign_keys = ON")
     conn.execute("PRAGMA busy_timeout = 5000")
     conn.execute("PRAGMA cache_size = -65536")
@@ -310,10 +322,10 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
                 VALUES (new.id, new.filename, new.rel_path, new.package, new.description, new.embedded_text);
             END;
             DROP INDEX IF EXISTS idx_files_root_relpath;
-            CREATE INDEX IF NOT EXISTS idx_files_relpath_nocase ON files(rel_path COLLATE NOCASE);
             """
         )
         conn.execute("PRAGMA user_version = 6")
+        user_version = 6
     else:
         trig_row = conn.execute(
             "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'files_au'"
@@ -330,4 +342,118 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
                 END;
                 """
             )
+
+    file_cols = {
+        str(r["name"]) for r in conn.execute("PRAGMA table_info(files)").fetchall()
+    }
+    if "filename_nat" not in file_cols:
+        conn.execute("ALTER TABLE files ADD COLUMN filename_nat TEXT NOT NULL DEFAULT ''")
+    if "rel_path_nat" not in file_cols:
+        conn.execute("ALTER TABLE files ADD COLUMN rel_path_nat TEXT NOT NULL DEFAULT ''")
+
+    conn.execute(
+        """
+        CREATE TRIGGER IF NOT EXISTS files_nat_ai AFTER INSERT ON files
+        WHEN new.filename_nat = '' AND new.filename != '' BEGIN
+            UPDATE files
+            SET filename_nat = nat_key(new.filename),
+                rel_path_nat = nat_path_key(new.rel_path)
+            WHERE id = new.id;
+        END
+        """
+    )
+
+    if user_version < SCHEMA_USER_VERSION:
+        est_row = conn.execute(
+            "SELECT COALESCE(SUM(file_count), 0) FROM roots"
+        ).fetchone()
+        est_count = int(est_row[0]) if est_row is not None else 0
+        if est_count == 0:
+            probe = conn.execute(
+                f"SELECT COUNT(*) FROM (SELECT 1 FROM files LIMIT {SYNC_NAT_BACKFILL_MAX_ROWS + 1})"
+            ).fetchone()
+            est_count = int(probe[0]) if probe is not None else 0
+        if est_count <= SYNC_NAT_BACKFILL_MAX_ROWS:
+            backfill_natural_sort_columns(conn)
+    else:
+        conn.executescript(
+            """
+            CREATE INDEX IF NOT EXISTS idx_files_filename_nat ON files(filename_nat);
+            CREATE INDEX IF NOT EXISTS idx_files_relpath_nat ON files(rel_path_nat);
+            """
+        )
+        missing = conn.execute(
+            "SELECT 1 FROM files WHERE (filename_nat = '' AND filename != '') "
+            "OR (rel_path_nat = '' AND rel_path != '') LIMIT 1"
+        ).fetchone()
+        if missing is not None:
+            backfill_natural_sort_columns(conn)
+
     conn.commit()
+
+
+def is_natural_sort_indexed(conn: sqlite3.Connection) -> bool:
+    """Return True when v7 natural sort columns are fully populated and indexed."""
+    ver = int(conn.execute("PRAGMA user_version").fetchone()[0])
+    if ver < SCHEMA_USER_VERSION:
+        return False
+    rows = conn.execute(
+        "SELECT name FROM sqlite_master WHERE type = 'index' "
+        "AND name IN ('idx_files_filename_nat', 'idx_files_relpath_nat')"
+    ).fetchall()
+    return len(rows) == 2
+
+
+def backfill_natural_sort_columns(
+    conn: sqlite3.Connection,
+    *,
+    cancel_event: threading.Event | None = None,
+    batch_size: int = 25_000,
+) -> bool:
+    """Populate ``filename_nat`` / ``rel_path_nat`` in short WAL batches and build v7 indexes.
+
+    Returns ``True`` when the database reaches ``SCHEMA_USER_VERSION`` (v7) with covering
+    natural-sort indexes ready, or ``False`` if interrupted via ``cancel_event``.
+    """
+    last_id = 0
+    while True:
+        if cancel_event is not None and cancel_event.is_set():
+            return False
+        batch = conn.execute(
+            "SELECT id, filename, rel_path FROM files "
+            "WHERE id > ? AND ((filename_nat = '' AND filename != '') "
+            "OR (rel_path_nat = '' AND rel_path != '')) "
+            "ORDER BY id ASC LIMIT ?",
+            (last_id, int(batch_size)),
+        ).fetchall()
+        if not batch:
+            break
+        updates: list[tuple[str, str, int]] = []
+        for row in batch:
+            fid = int(row["id"])
+            fn = str(row["filename"] or "")
+            rp = str(row["rel_path"] or "")
+            fk = natural_sort_key(fn)
+            rk = natural_path_sort_key_with_leaf(rp, fk)
+            updates.append((fk, rk, fid))
+        if cancel_event is not None and cancel_event.is_set():
+            return False
+        with conn:
+            conn.executemany(
+                "UPDATE files SET filename_nat = ?, rel_path_nat = ? WHERE id = ?",
+                updates,
+            )
+        last_id = int(batch[-1]["id"])
+
+    if cancel_event is not None and cancel_event.is_set():
+        return False
+
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_files_filename_nat ON files(filename_nat)")
+    if cancel_event is not None and cancel_event.is_set():
+        return False
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_files_relpath_nat ON files(rel_path_nat)")
+    conn.execute("DROP INDEX IF EXISTS idx_files_filename")
+    conn.execute("DROP INDEX IF EXISTS idx_files_relpath_nocase")
+    conn.execute(f"PRAGMA user_version = {SCHEMA_USER_VERSION}")
+    conn.commit()
+    return True

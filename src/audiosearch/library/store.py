@@ -18,6 +18,10 @@ from audiosearch.library.metadata_fields import (
     compute_file_summary_columns,
     extract_canonical_from_raw,
 )
+from audiosearch.library.natural_sort import (
+    natural_path_sort_key_with_leaf,
+    natural_sort_key,
+)
 from audiosearch.library.peaks import (
     PeakData,
     deserialize_peaks,
@@ -25,7 +29,12 @@ from audiosearch.library.peaks import (
     peaks_to_thumbnail_spectral,
     serialize_peaks,
 )
-from audiosearch.library.schema import ensure_schema, open_connection
+from audiosearch.library.schema import (
+    backfill_natural_sort_columns,
+    ensure_schema,
+    is_natural_sort_indexed,
+    open_connection,
+)
 from audiosearch.library.search_syntax import (
     _escape_like,
     build_where_clause,
@@ -43,7 +52,7 @@ def safe_path_exists(path: str | Path) -> bool:
 
 
 SORT_COLUMN_SQL: dict[str, str] = {
-    "filename": "f.filename COLLATE NOCASE",
+    "filename": "f.filename_nat",
     "favorite": "COALESCE(um.favorite, 0)",
     "description": "f.description COLLATE NOCASE",
     "duration_sec": "f.duration_sec",
@@ -53,7 +62,7 @@ SORT_COLUMN_SQL: dict[str, str] = {
     "ext": "f.ext COLLATE NOCASE",
     "size_bytes": "f.size_bytes",
     "package": "f.package COLLATE NOCASE",
-    "rel_path": "f.rel_path COLLATE NOCASE",
+    "rel_path": "f.rel_path_nat",
     "played_at": "COALESCE(rp.played_at, 0.0)",
 }
 
@@ -234,7 +243,41 @@ class LibraryStore:
         self._lock = threading.Lock()
         self._conns: list[tuple[int, sqlite3.Connection]] = []
         self._index_version = 0
-        ensure_schema(self._conn())
+        conn = self._conn()
+        ensure_schema(conn)
+        self._nat_index_ready = is_natural_sort_indexed(conn)
+
+    @property
+    def is_natural_sort_ready(self) -> bool:
+        with self._lock:
+            return self._nat_index_ready
+
+    def ensure_natural_sort_index(
+        self,
+        *,
+        cancel_event: threading.Event | None = None,
+        batch_size: int = 25_000,
+    ) -> bool:
+        """Complete v7 natural-sort column backfill & covering indexes if deferred on large DBs.
+
+        Returns ``True`` if this call upgraded the DB from unindexed to indexed state.
+        """
+        if self.is_natural_sort_ready:
+            return False
+        conn = self._conn()
+        if is_natural_sort_indexed(conn):
+            with self._lock:
+                self._nat_index_ready = True
+            return False
+        done = backfill_natural_sort_columns(
+            conn, cancel_event=cancel_event, batch_size=batch_size
+        )
+        if done:
+            with self._lock:
+                self._nat_index_ready = True
+            self.bump_index_version()
+            return True
+        return False
 
     @property
     def index_version(self) -> int:
@@ -369,16 +412,17 @@ class LibraryStore:
         self.bump_index_version()
 
     def list_roots(self) -> list[RootRecord]:
-        rows = (
-            self._conn()
-            .execute(
-                "SELECT * FROM roots "
-                "ORDER BY CASE WHEN sort_order > 0 THEN 0 ELSE 1 END, "
-                "sort_order ASC, label COLLATE NOCASE, id ASC"
+        rows = self._conn().execute("SELECT * FROM roots").fetchall()
+        items = [(int(r["sort_order"] or 0), _row_to_root(r)) for r in rows]
+        items.sort(
+            key=lambda pair: (
+                0 if pair[0] > 0 else 1,
+                pair[0],
+                natural_sort_key(pair[1].label),
+                pair[1].id,
             )
-            .fetchall()
         )
-        return [_row_to_root(r) for r in rows]
+        return [rec for _, rec in items]
 
     def reorder_roots(self, ordered_root_ids: list[int]) -> None:
         current_ids = [r.id for r in self.list_roots()]
@@ -704,9 +748,10 @@ class LibraryStore:
                         (child_rel, int(desc["id"])),
                     )
                 conn.execute(
-                    "UPDATE files SET rel_path = ? || SUBSTR(rel_path, ?), is_available = 1 "
+                    "UPDATE files SET rel_path = ? || SUBSTR(rel_path, ?), "
+                    "rel_path_nat = nat_path_key(? || SUBSTR(rel_path, ?)), is_available = 1 "
                     "WHERE root_id = ? AND rel_path >= ? AND rel_path < ?",
-                    (f"{new_rel}/", cut, int(root_id), old_prefix, old_upper),
+                    (f"{new_rel}/", cut, f"{new_rel}/", cut, int(root_id), old_prefix, old_upper),
                 )
                 conn.execute(
                     "UPDATE collection_folders SET folder_rel_path = ?, "
@@ -794,14 +839,16 @@ class LibraryStore:
 
             conn.execute(
                 "UPDATE files SET root_id = ?, folder_id = NULL, "
-                "rel_path = SUBSTR(rel_path, ?), is_available = 1 "
+                "rel_path = SUBSTR(rel_path, ?), rel_path_nat = nat_path_key(SUBSTR(rel_path, ?)), "
+                "is_available = 1 "
                 "WHERE root_id = ? AND folder_id = ?",
-                (dest_root_id, cut, int(root_id), int(folder_id)),
+                (dest_root_id, cut, cut, int(root_id), int(folder_id)),
             )
             conn.execute(
-                "UPDATE files SET root_id = ?, rel_path = SUBSTR(rel_path, ?), is_available = 1 "
+                "UPDATE files SET root_id = ?, rel_path = SUBSTR(rel_path, ?), "
+                "rel_path_nat = nat_path_key(SUBSTR(rel_path, ?)), is_available = 1 "
                 "WHERE root_id = ? AND rel_path >= ? AND rel_path < ?",
-                (dest_root_id, cut, int(root_id), old_prefix, old_upper),
+                (dest_root_id, cut, cut, int(root_id), old_prefix, old_upper),
             )
             conn.execute("DELETE FROM folders WHERE id = ?", (int(folder_id),))
             self._recompute_root_counts(conn, int(root_id))
@@ -855,17 +902,17 @@ class LibraryStore:
         conn = self._conn()
         if parent_id is None:
             rows = conn.execute(
-                "SELECT * FROM folders WHERE root_id = ? AND parent_id IS NULL "
-                "ORDER BY name COLLATE NOCASE",
+                "SELECT * FROM folders WHERE root_id = ? AND parent_id IS NULL",
                 (root_id,),
             ).fetchall()
         else:
             rows = conn.execute(
-                "SELECT * FROM folders WHERE root_id = ? AND parent_id = ? "
-                "ORDER BY name COLLATE NOCASE",
+                "SELECT * FROM folders WHERE root_id = ? AND parent_id = ?",
                 (root_id, parent_id),
             ).fetchall()
-        return [_row_to_folder(r) for r in rows]
+        folders = [_row_to_folder(r) for r in rows]
+        folders.sort(key=lambda f: (natural_sort_key(f.name), f.id))
+        return folders
 
     def has_child_folders(self, folder_id: int) -> bool:
         row = (
@@ -1283,6 +1330,30 @@ class LibraryStore:
         row = self._conn().execute(f"SELECT COUNT(*) AS c {body}", params).fetchone()
         return 0 if row is None else int(row["c"])
 
+    def _resolve_sort_expr(
+        self,
+        sort_column: str,
+        *,
+        query: str = "",
+        root_id: int | None = None,
+        folder_id: int | None = None,
+        folder_rel_path: str | None = None,
+        filters: QueryFilter | None = None,
+    ) -> str:
+        col = sort_column if sort_column in SORT_COLUMN_SQL else "filename"
+        if self.is_natural_sort_ready or col not in ("filename", "rel_path"):
+            return SORT_COLUMN_SQL[col]
+        is_unfiltered_global = (
+            not query.strip()
+            and root_id is None
+            and folder_id is None
+            and not folder_rel_path
+            and (filters is None or filters.is_default())
+        )
+        if is_unfiltered_global:
+            return "f.filename COLLATE NOCASE" if col == "filename" else "f.rel_path COLLATE NOCASE"
+        return "nat_key(f.filename)" if col == "filename" else "nat_path_key(f.rel_path)"
+
     def query_page(
         self,
         *,
@@ -1300,7 +1371,14 @@ class LibraryStore:
     ) -> list[FileRecord]:
         if limit <= 0 or offset < 0:
             return []
-        sort_expr = SORT_COLUMN_SQL.get(sort_column, SORT_COLUMN_SQL["filename"])
+        sort_expr = self._resolve_sort_expr(
+            sort_column,
+            query=query,
+            root_id=root_id,
+            folder_id=folder_id,
+            folder_rel_path=folder_rel_path,
+            filters=filters,
+        )
         direction = "ASC" if sort_asc else "DESC"
         id_body, params = self._build_id_query_parts(
             query=query,
@@ -1371,7 +1449,14 @@ class LibraryStore:
         batch_size: int = 50_000,
     ) -> array.array | None:
         """Stream ordered ``files.id`` values into a compact int64 ``array('q')``."""
-        sort_expr = SORT_COLUMN_SQL.get(sort_column, SORT_COLUMN_SQL["filename"])
+        sort_expr = self._resolve_sort_expr(
+            sort_column,
+            query=query,
+            root_id=root_id,
+            folder_id=folder_id,
+            folder_rel_path=folder_rel_path,
+            filters=filters,
+        )
         direction = "ASC" if sort_asc else "DESC"
         id_body, params = self._build_id_query_parts(
             query=query,
@@ -1415,7 +1500,14 @@ class LibraryStore:
     ) -> int | None:
         """Return 0-based position of ``file_id`` under the exact ``query_page`` sort order."""
         target_id = int(file_id)
-        sort_expr = SORT_COLUMN_SQL.get(sort_column, SORT_COLUMN_SQL["filename"])
+        sort_expr = self._resolve_sort_expr(
+            sort_column,
+            query=query,
+            root_id=root_id,
+            folder_id=folder_id,
+            folder_rel_path=folder_rel_path,
+            filters=filters,
+        )
         direction = "ASC" if sort_asc else "DESC"
         id_body, params = self._build_id_query_parts(
             query=query,
@@ -1921,9 +2013,12 @@ class LibraryStore:
                     (f"__tmp_ren_{int(fid)}_{int(now * 1e6)}", int(fid)),
                 )
             for fid, new_rel, new_name in renames:
+                fk = natural_sort_key(new_name)
+                rk = natural_path_sort_key_with_leaf(new_rel, fk)
                 conn.execute(
-                    "UPDATE files SET rel_path = ?, filename = ?, indexed_at = ? WHERE id = ?",
-                    (new_rel, new_name, now, int(fid)),
+                    "UPDATE files SET rel_path = ?, filename = ?, filename_nat = ?, "
+                    "rel_path_nat = ?, indexed_at = ? WHERE id = ?",
+                    (new_rel, new_name, fk, rk, now, int(fid)),
                 )
         self.bump_index_version()
 
@@ -2311,9 +2406,7 @@ class LibraryStore:
     # -- R4: unified collections (folders + files) -------------------------
     def list_collections(self) -> list[CollectionRecord]:
         conn = self._conn()
-        rows = conn.execute(
-            "SELECT * FROM collections ORDER BY sort_order ASC, name COLLATE NOCASE ASC, id ASC"
-        ).fetchall()
+        rows = conn.execute("SELECT * FROM collections").fetchall()
         out: list[CollectionRecord] = []
         for r in rows:
             cid = int(r["id"])
@@ -2330,6 +2423,7 @@ class LibraryStore:
                     file_count=item_count,
                 )
             )
+        out.sort(key=lambda c: (c.sort_order, natural_sort_key(c.name), c.id))
         return out
 
     def create_collection(self, name: str) -> CollectionRecord:
@@ -2415,13 +2509,12 @@ class LibraryStore:
             self._conn()
             .execute(
                 "SELECT cf.*, r.path AS root_path FROM collection_folders cf "
-                "JOIN roots r ON r.id = cf.root_id WHERE cf.collection_id = ? "
-                "ORDER BY CASE WHEN cf.sort_order > 0 THEN 0 ELSE 1 END, cf.sort_order ASC, cf.label COLLATE NOCASE, cf.id ASC",
+                "JOIN roots r ON r.id = cf.root_id WHERE cf.collection_id = ?",
                 (int(collection_id),),
             )
             .fetchall()
         )
-        return [
+        items = [
             CollectionFolderRecord(
                 id=int(r["id"]),
                 collection_id=int(r["collection_id"]),
@@ -2434,15 +2527,22 @@ class LibraryStore:
             )
             for r in rows
         ]
+        items.sort(
+            key=lambda cf: (
+                0 if cf.sort_order > 0 else 1,
+                cf.sort_order,
+                natural_sort_key(cf.label),
+                cf.id,
+            )
+        )
+        return items
 
     def list_all_collection_folders(self) -> dict[int, list[CollectionFolderRecord]]:
         rows = (
             self._conn()
             .execute(
                 "SELECT cf.*, r.path AS root_path FROM collection_folders cf "
-                "JOIN roots r ON r.id = cf.root_id "
-                "ORDER BY cf.collection_id ASC, CASE WHEN cf.sort_order > 0 THEN 0 ELSE 1 END, "
-                "cf.sort_order ASC, cf.label COLLATE NOCASE, cf.id ASC"
+                "JOIN roots r ON r.id = cf.root_id"
             )
             .fetchall()
         )
@@ -2459,6 +2559,15 @@ class LibraryStore:
                 sort_order=int(r["sort_order"] or 0),
             )
             out.setdefault(rec.collection_id, []).append(rec)
+        for bucket in out.values():
+            bucket.sort(
+                key=lambda cf: (
+                    0 if cf.sort_order > 0 else 1,
+                    cf.sort_order,
+                    natural_sort_key(cf.label),
+                    cf.id,
+                )
+            )
         return out
 
     def add_folder_to_collection(

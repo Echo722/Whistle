@@ -625,6 +625,7 @@ class _OnlineCheckWorker:
 class _DbMaintenanceSignals(QObject):
     quickCountsReady = Signal(int, int, int, int)  # (total, fav, recent, dup_groups)
     offlineRefreshDone = Signal(bool)  # changed
+    naturalSortIndexReady = Signal()
 
 
 class _DbMaintenanceWorker:
@@ -644,6 +645,7 @@ class _DbMaintenanceWorker:
         self._search_histories: deque[tuple[str, str, int]] = deque()
         self._offline_targets: deque[tuple[int | None, str | None]] = deque()
         self._need_quick_counts = False
+        self._nat_backfill_pending = False
         self._analyze_pending = False
         self._analyze_force = False
         self._stop = False
@@ -698,6 +700,14 @@ class _DbMaintenanceWorker:
             self._ensure_thread_locked()
             self._cond.notify()
 
+    def enqueue_natural_sort_backfill(self) -> None:
+        with self._cond:
+            if self._stop:
+                return
+            self._nat_backfill_pending = True
+            self._ensure_thread_locked()
+            self._cond.notify()
+
     def enqueue_analyze(self, *, force: bool = False) -> None:
         with self._cond:
             if self._stop:
@@ -713,6 +723,7 @@ class _DbMaintenanceWorker:
             self._stop = True
             self._need_quick_counts = False
             self._offline_targets.clear()
+            self._nat_backfill_pending = False
             self._analyze_pending = False
             th = self._thread
             self._cond.notify_all()
@@ -748,6 +759,7 @@ class _DbMaintenanceWorker:
                 hist_item: tuple[str, str, int] | None = None
                 offline_item: tuple[int | None, str | None] | None = None
                 do_counts = False
+                do_nat_backfill = False
                 do_analyze = False
                 analyze_force = False
 
@@ -758,6 +770,7 @@ class _DbMaintenanceWorker:
                         and not self._search_histories
                         and not self._offline_targets
                         and not self._need_quick_counts
+                        and not self._nat_backfill_pending
                         and not self._analyze_pending
                     ):
                         self._cond.wait()
@@ -773,6 +786,9 @@ class _DbMaintenanceWorker:
                     elif self._need_quick_counts:
                         self._need_quick_counts = False
                         do_counts = True
+                    elif self._nat_backfill_pending:
+                        self._nat_backfill_pending = False
+                        do_nat_backfill = True
                     elif self._analyze_pending:
                         self._analyze_pending = False
                         analyze_force = self._analyze_force
@@ -831,6 +847,21 @@ class _DbMaintenanceWorker:
                             self._signals.quickCountsReady.emit(
                                 total, fav, recent, dup_groups
                             )
+                        except RuntimeError:
+                            return
+                    continue
+
+                if do_nat_backfill:
+                    upgraded = False
+                    try:
+                        upgraded = self._store.ensure_natural_sort_index(
+                            cancel_event=self._closing_event
+                        )
+                    except Exception:
+                        upgraded = False
+                    if upgraded and not self._stop and not self._closing_event.is_set():
+                        try:
+                            self._signals.naturalSortIndexReady.emit()
                         except RuntimeError:
                             return
                     continue
@@ -1352,6 +1383,7 @@ class BrowserWindow(QMainWindow):
         self._db_signals = _DbMaintenanceSignals(self)
         self._db_signals.quickCountsReady.connect(self._on_quick_counts_ready)
         self._db_signals.offlineRefreshDone.connect(self._on_offline_refresh_done)
+        self._db_signals.naturalSortIndexReady.connect(self._on_natural_sort_index_ready)
         self._db_worker = _DbMaintenanceWorker(
             self.store, self._db_signals, self._closing_event
         )
@@ -1460,6 +1492,8 @@ class BrowserWindow(QMainWindow):
         if is_frozen():
             self._silent_update_timer.start()
         self._dispatch_query()
+        if not self.store.is_natural_sort_ready:
+            self._db_worker.enqueue_natural_sort_backfill()
         if self._ai_warmup_on_startup:
             self._ai_warmup_timer.start()
         should_enable_ipc = (
@@ -5832,6 +5866,18 @@ class BrowserWindow(QMainWindow):
         elif self._current_file is not None:
             self._sync_similar_base_meta([self._current_file.id])
             self.table_model.refresh_file_meta([self._current_file.id])
+
+    @Slot()
+    def _on_natural_sort_index_ready(self) -> None:
+        if self._closing:
+            return
+        self.table_model.invalidate_id_cache()
+        if (
+            not self.table_model.is_ai_mode
+            and not self.table_model.is_duplicate_mode
+            and self._sort_column in ("filename", "rel_path")
+        ):
+            self._dispatch_query(scroll_to_top=False)
 
     @Slot()
     def _schedule_online_check(self) -> None:

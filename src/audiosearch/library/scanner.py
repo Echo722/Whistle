@@ -15,6 +15,7 @@ from pathlib import Path
 from audiosearch.audioio.video import VIDEO_EXTENSIONS, is_video_path, probe_video
 from audiosearch.audioio.wav import read_wav_info
 from audiosearch.catalog.embedded import EmbeddedMetadata, read_embedded_metadata
+from audiosearch.library.natural_sort import natural_path_sort_key_with_leaf, natural_sort_key
 from audiosearch.library.schema import ensure_schema, open_connection
 
 AUDIO_EXTENSIONS = frozenset({".wav", ".aif", ".aiff", ".flac", ".ogg", ".mp3", ".opus"})
@@ -181,7 +182,8 @@ class LibraryScanner:
                     except OSError:
                         errors += 1
 
-                subdirs.sort(key=lambda e: e.name.casefold())
+                subdirs.sort(key=lambda e: natural_sort_key(e.name))
+                audio_entries.sort(key=lambda e: natural_sort_key(e.name))
                 missing_subs = [
                     (sub, f"{cur_rel}/{sub.name}" if cur_rel else sub.name)
                     for sub in subdirs
@@ -671,18 +673,23 @@ def _flush_batch(conn: sqlite3.Connection, rows: list[_ScannedFile]) -> None:
         return
     with conn:
         for item in rows:
+            fn_nat = natural_sort_key(item.filename)
+            rp_nat = natural_path_sort_key_with_leaf(item.rel_path, fn_nat)
             if item.existing_id is None:
                 cur = conn.execute(
                     """
                     INSERT INTO files(
-                        root_id, folder_id, rel_path, filename, ext, size_bytes, mtime_ns,
+                        root_id, folder_id, rel_path, filename, filename_nat, rel_path_nat,
+                        ext, size_bytes, mtime_ns,
                         duration_sec, sample_rate, channels, bit_depth, package, description,
                         embedded_text, bext_json, ixml_json, is_available, indexed_at
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
                     ON CONFLICT(root_id, rel_path) DO UPDATE SET
                         folder_id = excluded.folder_id,
                         filename = excluded.filename,
+                        filename_nat = excluded.filename_nat,
+                        rel_path_nat = excluded.rel_path_nat,
                         ext = excluded.ext,
                         size_bytes = excluded.size_bytes,
                         mtime_ns = excluded.mtime_ns,
@@ -703,6 +710,8 @@ def _flush_batch(conn: sqlite3.Connection, rows: list[_ScannedFile]) -> None:
                         item.folder_id,
                         item.rel_path,
                         item.filename,
+                        fn_nat,
+                        rp_nat,
                         item.ext,
                         item.size_bytes,
                         item.mtime_ns,
@@ -746,7 +755,8 @@ def _flush_batch(conn: sqlite3.Connection, rows: list[_ScannedFile]) -> None:
                 conn.execute(
                     """
                     UPDATE files SET
-                        folder_id = ?, filename = ?, ext = ?, size_bytes = ?, mtime_ns = ?,
+                        folder_id = ?, filename = ?, filename_nat = ?, rel_path_nat = ?,
+                        ext = ?, size_bytes = ?, mtime_ns = ?,
                         duration_sec = ?, sample_rate = ?, channels = ?, bit_depth = ?,
                         package = ?, description = ?, embedded_text = ?, bext_json = ?,
                         ixml_json = ?, is_available = 1, indexed_at = ?
@@ -755,6 +765,8 @@ def _flush_batch(conn: sqlite3.Connection, rows: list[_ScannedFile]) -> None:
                     (
                         item.folder_id,
                         item.filename,
+                        fn_nat,
+                        rp_nat,
                         item.ext,
                         item.size_bytes,
                         item.mtime_ns,

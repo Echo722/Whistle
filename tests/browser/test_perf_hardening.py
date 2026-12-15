@@ -125,13 +125,14 @@ def test_schema_v6_migration_indexes_and_fts_trigger(tmp_path: Path) -> None:
             """
         )
         ensure_schema(conn)
-        assert int(conn.execute("PRAGMA user_version").fetchone()[0]) == 6
+        assert int(conn.execute("PRAGMA user_version").fetchone()[0]) == 7
 
         indexes = {
             r["name"]
             for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'index'").fetchall()
         }
-        assert "idx_files_relpath_nocase" in indexes
+        assert "idx_files_relpath_nat" in indexes
+        assert "idx_files_filename_nat" in indexes
         assert "idx_files_root_relpath" not in indexes
 
         root = store.add_root(lib_dir)
@@ -143,10 +144,10 @@ def test_schema_v6_migration_indexes_and_fts_trigger(tmp_path: Path) -> None:
         eqp_rel = " | ".join(
             str(r["detail"])
             for r in conn.execute(
-                "EXPLAIN QUERY PLAN SELECT f.id FROM files f ORDER BY f.rel_path COLLATE NOCASE LIMIT 10"
+                "EXPLAIN QUERY PLAN SELECT f.id FROM files f ORDER BY f.rel_path_nat LIMIT 10"
             ).fetchall()
         )
-        assert "idx_files_relpath_nocase" in eqp_rel
+        assert "idx_files_relpath_nat" in eqp_rel
         assert "USE TEMP B-TREE" not in eqp_rel.upper()
 
         eqp_ext = " | ".join(
