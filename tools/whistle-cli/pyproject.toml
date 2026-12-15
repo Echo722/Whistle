@@ -1,0 +1,20 @@
+[project]
+name = "whistle-cli"
+version = "0.2.9"
+description = "Zero-dependency CLI and Agent Skill for Whistle 1M+ SFX library hybrid search, acoustic transient/pitch inspection, and AI audition slicing"
+requires-python = ">=3.12"
+dependencies = []
+
+[project.scripts]
+whistle-cli = "whistle_cli.cli:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["whistle_cli*"]
+
+[tool.setuptools.package-data]
+whistle_cli = ["skill_data/SKILL.md"]

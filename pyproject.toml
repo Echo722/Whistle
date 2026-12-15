@@ -41,17 +41,17 @@ ai = [
 ]
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/audiosearch"]
+packages = ["src/audiosearch", "tools/whistle-cli/whistle_cli"]
 
 [tool.hatch.build.targets.sdist]
 include = [
-    "/src", "/tests", "/reaper", "/packaging", "/docs", "/README.md", "/AGENTS.md",
+    "/src", "/tools", "/tests", "/reaper", "/packaging", "/docs", "/README.md", "/AGENTS.md",
     "/pyproject.toml", "/uv.lock", "/.python-version",
 ]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = [".", "tests"]
+pythonpath = [".", "src", "tools/whistle-cli", "tests"]
 addopts = "-ra"
 cache_dir = ".local/cache/pytest"
 

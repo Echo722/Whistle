@@ -1,0 +1,488 @@
+"""100% Python standard-library read-only SQLite fast path for status & FTS5 keyword search.
+
+Allows ``whistle-cli status`` and ``whistle-cli search --mode keyword`` to finish in <40 ms
+with zero VRAM and without spawning any background worker process.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import sqlite3
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+from urllib.parse import quote
+
+_TOKEN_RE = re.compile(r'"([^"]*)"|(\S+)')
+_MAX_DESC_CHARS = 160
+
+
+def _safe_exists(path: str | Path) -> bool:
+    try:
+        return Path(path).exists()
+    except OSError:
+        return False
+
+
+def _open_ro(db_path: Path) -> sqlite3.Connection:
+    if not db_path.is_file():
+        raise FileNotFoundError(f"Whistle SQLite database not found: {db_path}")
+    posix_path = db_path.resolve().as_posix()
+    if not posix_path.startswith("/"):
+        uri = f"file:/{quote(posix_path, safe='/:')}?mode=ro"
+    else:
+        uri = f"file:{quote(posix_path, safe='/:')}?mode=ro"
+    conn = sqlite3.connect(uri, uri=True, timeout=5.0)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def _normalize_slashes(value: str) -> str:
+    return re.sub(r"\\+", "/", value)
+
+
+def _escape_like(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+@dataclass(frozen=True, slots=True)
+class _Term:
+    raw: str
+    quoted: bool
+    negated: bool
+
+    @property
+    def fts_core(self) -> str:
+        return _normalize_slashes(self.raw if self.quoted else self.raw.strip("*"))
+
+    @property
+    def is_fts_compatible(self) -> bool:
+        core = self.fts_core
+        if len(core) < 3:
+            return False
+        if not self.quoted and "*" in core:
+            return False
+        return True
+
+    def to_fts_expr(self) -> str:
+        escaped = self.fts_core.replace('"', '""')
+        return f'"{escaped}"'
+
+    def to_like_pattern(self) -> str:
+        text = _normalize_slashes(self.raw)
+        if not self.quoted and "*" in text:
+            escaped = _escape_like(text).replace("*", "%")
+            if not escaped.startswith("%"):
+                escaped = f"%{escaped}"
+            if not escaped.endswith("%"):
+                escaped = f"{escaped}%"
+            return escaped
+        return f"%{_escape_like(text)}%"
+
+
+def _tokenize_me(query: str) -> list[list[_Term]]:
+    tokens: list[tuple[str, bool]] = []
+    for m in _TOKEN_RE.finditer(query.strip()):
+        if m.group(1) is not None:
+            tokens.append((m.group(1), True))
+        else:
+            tokens.append((m.group(2), False))
+
+    groups: list[list[_Term]] = [[]]
+    pending_not = False
+    for raw, quoted in tokens:
+        if not quoted and raw.upper() == "OR":
+            if groups[-1]:
+                groups.append([])
+            pending_not = False
+            continue
+        if not quoted and raw.upper() == "NOT":
+            pending_not = True
+            continue
+        negated = pending_not
+        pending_not = False
+        if not quoted and raw.startswith("-") and len(raw) > 1:
+            negated = True
+            raw = raw[1:]
+        if raw:
+            groups[-1].append(_Term(raw=raw, quoted=quoted, negated=negated))
+    return [g for g in groups if g]
+
+
+def _term_like_sql(term: _Term, alias: str = "f") -> tuple[str, list[str]]:
+    pat = term.to_like_pattern()
+    cols = (
+        f"{alias}.filename",
+        f"{alias}.description",
+        f"{alias}.package",
+        f"{alias}.rel_path",
+        f"{alias}.embedded_text",
+    )
+    ors = " OR ".join(f"{c} LIKE ? ESCAPE '\\'" for c in cols)
+    return f"({ors})", [pat] * len(cols)
+
+
+def _build_me_where(query: str, alias: str = "f") -> tuple[bool, list[str], list[Any]]:
+    groups = _tokenize_me(query)
+    if not groups:
+        return False, [], []
+
+    can_pure_fts = all(
+        any(not t.negated for t in g) and all(t.is_fts_compatible for t in g) for g in groups
+    )
+    if can_pure_fts:
+        exprs: list[str] = []
+        for g in groups:
+            pos = [t.to_fts_expr() for t in g if not t.negated]
+            neg = [t.to_fts_expr() for t in g if t.negated]
+            e = " AND ".join(pos) if len(pos) > 1 else pos[0]
+            if len(pos) > 1 and neg:
+                e = f"({e})"
+            for n in neg:
+                e = f"{e} NOT {n}"
+            exprs.append(f"({e})" if len(groups) > 1 else e)
+        return True, ["files_fts MATCH ?"], [" OR ".join(exprs)]
+
+    if len(groups) == 1:
+        g = groups[0]
+        fts_pos = [t.to_fts_expr() for t in g if not t.negated and t.is_fts_compatible]
+        fts_neg = [t for t in g if t.negated and t.is_fts_compatible]
+        likes = [t for t in g if not t.is_fts_compatible]
+        clauses: list[str] = []
+        params: list[Any] = []
+        join_fts = False
+        if fts_pos:
+            join_fts = True
+            e = " AND ".join(fts_pos) if len(fts_pos) > 1 else fts_pos[0]
+            if len(fts_pos) > 1 and fts_neg:
+                e = f"({e})"
+            for n in fts_neg:
+                e = f"{e} NOT {n.to_fts_expr()}"
+            clauses.append("files_fts MATCH ?")
+            params.append(e)
+        else:
+            for n in fts_neg:
+                clauses.append(
+                    f"{alias}.id NOT IN (SELECT rowid FROM files_fts WHERE files_fts MATCH ?)"
+                )
+                params.append(n.to_fts_expr())
+        for t in likes:
+            sql, p = _term_like_sql(t, alias)
+            clauses.append(f"NOT {sql}" if t.negated else sql)
+            params.extend(p)
+        return join_fts, clauses, params
+
+    or_sqls: list[str] = []
+    params = []
+    for g in groups:
+        and_sqls: list[str] = []
+        for t in g:
+            if t.is_fts_compatible:
+                sub = f"{alias}.id IN (SELECT rowid FROM files_fts WHERE files_fts MATCH ?)"
+                and_sqls.append(f"NOT ({sub})" if t.negated else sub)
+                params.append(t.to_fts_expr())
+            else:
+                sql, p = _term_like_sql(t, alias)
+                and_sqls.append(f"NOT {sql}" if t.negated else sql)
+                params.extend(p)
+        or_sqls.append(f"({' AND '.join(and_sqls)})")
+    return False, [f"({' OR '.join(or_sqls)})"], params
+
+
+def read_vector_coverage_ro(
+    data_dir: Path, total_files: int, profile: str = "large"
+) -> dict[str, Any]:
+    idx_db = data_dir / "vectors" / profile / "index.sqlite3"
+    text_indexed = 0
+    audio_indexed = 0
+    audio_windows = 0
+    if idx_db.is_file():
+        conn = _open_ro(idx_db)
+        try:
+            r1 = conn.execute(
+                "SELECT COUNT(DISTINCT file_id) AS c FROM text_rows WHERE active = 1"
+            ).fetchone()
+            text_indexed = int(r1["c"]) if r1 else 0
+            r2 = conn.execute(
+                "SELECT COUNT(DISTINCT file_id) AS fc, COUNT(*) AS wc "
+                "FROM audio_rows WHERE active = 1"
+            ).fetchone()
+            if r2:
+                audio_indexed = int(r2["fc"])
+                audio_windows = int(r2["wc"])
+        except sqlite3.Error:
+            pass
+        finally:
+            conn.close()
+
+    if total_files > 0:
+        ct = min(total_files, max(0, text_indexed))
+        ca = min(total_files, max(0, audio_indexed))
+        pct = round(min(100.0, ((ct + ca) / (2.0 * total_files)) * 100.0), 2)
+    else:
+        pct = 0.0
+    return {
+        "profile": profile,
+        "text_indexed": text_indexed,
+        "audio_indexed": audio_indexed,
+        "audio_windows": audio_windows,
+        "coverage_pct": pct,
+    }
+
+
+def query_status_ro(db_path: Path, *, worker_hb: dict[str, Any] | None = None) -> dict[str, Any]:
+    conn = _open_ro(db_path)
+    try:
+        total_row = conn.execute("SELECT COUNT(*) AS c FROM files").fetchone()
+        total_files = int(total_row["c"]) if total_row else 0
+
+        root_rows = conn.execute(
+            "SELECT id, path, label, is_online, file_count, status FROM roots "
+            "ORDER BY CASE WHEN sort_order > 0 THEN 0 ELSE 1 END, "
+            "sort_order ASC, label COLLATE NOCASE"
+        ).fetchall()
+        roots = [
+            {
+                "id": int(r["id"]),
+                "label": str(r["label"]),
+                "path": str(r["path"]),
+                "is_online": bool(r["is_online"]) and _safe_exists(str(r["path"])),
+                "file_count": int(r["file_count"]),
+                "status": str(r["status"]),
+            }
+            for r in root_rows
+        ]
+
+        collections: list[dict[str, Any]] = []
+        has_col = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='collections'"
+        ).fetchone()
+        if has_col:
+            col_rows = conn.execute(
+                "SELECT id, name FROM collections ORDER BY sort_order ASC, name COLLATE NOCASE"
+            ).fetchall()
+            for c in col_rows:
+                cid = int(c["id"])
+                fc_row = conn.execute(
+                    "SELECT COUNT(*) AS c FROM collection_folders WHERE collection_id = ?", (cid,)
+                ).fetchone()
+                it_row = conn.execute(
+                    "SELECT COUNT(*) AS c FROM collection_files WHERE collection_id = ?", (cid,)
+                ).fetchone()
+                collections.append(
+                    {
+                        "id": cid,
+                        "name": str(c["name"]),
+                        "folder_count": int(fc_row["c"]) if fc_row else 0,
+                        "direct_item_count": int(it_row["c"]) if it_row else 0,
+                    }
+                )
+    finally:
+        conn.close()
+
+    vectors = read_vector_coverage_ro(db_path.parent, total_files)
+    worker_info = (
+        {
+            "running": True,
+            "owner": worker_hb.get("owner", "unknown"),
+            "pid": worker_hb.get("pid"),
+            "models_loaded": worker_hb.get("models_loaded", []),
+        }
+        if worker_hb is not None
+        else {"running": False, "owner": None, "pid": None, "models_loaded": []}
+    )
+    return {
+        "ok": True,
+        "db_path": str(db_path),
+        "data_dir": str(db_path.parent),
+        "total_files": total_files,
+        "roots": roots,
+        "vectors": vectors,
+        "collections": collections,
+        "worker": worker_info,
+    }
+
+
+def _truncate(text: str) -> str:
+    clean = " ".join((text or "").split())
+    return clean if len(clean) <= _MAX_DESC_CHARS else clean[: _MAX_DESC_CHARS - 1].rstrip() + "…"
+
+
+def search_keyword_ro(
+    db_path: Path,
+    query: str,
+    *,
+    min_dur: float | None = None,
+    max_dur: float | None = None,
+    ext: str | None = None,
+    favorites_only: bool = False,
+    online_only: bool = True,
+    collection: int | str | None = None,
+    root_id: int | None = None,
+    folder_rel_path: str = "",
+    limit: int = 15,
+) -> dict[str, Any]:
+    """Execute read-only FTS5 trigram keyword search directly via stdlib sqlite3."""
+    t0 = time.perf_counter()
+    conn = _open_ro(db_path)
+    try:
+        online_roots: set[int] = set()
+        root_paths: dict[int, str] = {}
+        for r in conn.execute("SELECT id, path, is_online FROM roots").fetchall():
+            rid = int(r["id"])
+            rp = str(r["path"])
+            root_paths[rid] = rp
+            if bool(r["is_online"]) and _safe_exists(rp):
+                online_roots.add(rid)
+
+        join_fts, where_parts, params = _build_me_where(query, alias="f")
+        from_sql = "FROM files f JOIN roots r ON r.id = f.root_id"
+
+        has_hidden_tbl = (
+            conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='hidden_files'"
+            ).fetchone()
+            is not None
+        )
+        if has_hidden_tbl:
+            has_hidden = conn.execute("SELECT 1 FROM hidden_files LIMIT 1").fetchone() is not None
+            if has_hidden:
+                from_sql += " LEFT JOIN hidden_files hf ON hf.file_id = f.id"
+                where_parts.append("hf.file_id IS NULL")
+
+        if favorites_only:
+            from_sql += " JOIN user_meta um ON um.file_id = f.id"
+            where_parts.append("um.favorite = 1")
+
+        if join_fts:
+            from_sql += " JOIN files_fts ON files_fts.rowid = f.id"
+
+        if online_only:
+            if not online_roots:
+                return {
+                    "mode": "keyword",
+                    "query": query,
+                    "count": 0,
+                    "total_candidates": 0,
+                    "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+                    "note": "所有挂载根目录当前均处于离线状态",
+                    "hits": [],
+                }
+            ph = ",".join("?" for _ in online_roots)
+            where_parts.append(f"f.is_available = 1 AND f.root_id IN ({ph})")
+            params.extend(sorted(online_roots))
+
+        if ext:
+            ext_norm = ext.strip().lower().lstrip(".")
+            if ext_norm == "aif":
+                where_parts.append("f.ext COLLATE NOCASE IN ('aif', 'aiff')")
+            elif ext_norm:
+                where_parts.append("f.ext COLLATE NOCASE = ?")
+                params.append(ext_norm)
+
+        if min_dur is not None:
+            where_parts.append("f.duration_sec >= ?")
+            params.append(float(min_dur))
+        if max_dur is not None:
+            where_parts.append("f.duration_sec <= ?")
+            params.append(float(max_dur))
+
+        if collection is not None and str(collection).strip() != "":
+            raw_c = str(collection).strip()
+            if raw_c.isdigit():
+                cid = int(raw_c)
+            else:
+                crow = conn.execute(
+                    "SELECT id FROM collections WHERE LOWER(name) = LOWER(?)", (raw_c,)
+                ).fetchone()
+                if crow is None:
+                    raise ValueError(f"Collection not found: {collection!r}")
+                cid = int(crow["id"])
+
+            col_ors: list[str] = [
+                "f.id IN (SELECT file_id FROM collection_files WHERE collection_id = ?)"
+            ]
+            col_params: list[Any] = [cid]
+            mounts = conn.execute(
+                "SELECT root_id, folder_rel_path FROM collection_folders WHERE collection_id = ?",
+                (cid,),
+            ).fetchall()
+            for m in mounts:
+                m_rid = int(m["root_id"])
+                m_rp = str(m["folder_rel_path"] or "").strip("/")
+                if not m_rp:
+                    col_ors.append("f.root_id = ?")
+                    col_params.append(m_rid)
+                else:
+                    col_ors.append("(f.root_id = ? AND f.rel_path >= ? AND f.rel_path < ?)")
+                    col_params.extend([m_rid, f"{m_rp}/", f"{m_rp}0"])
+            where_parts.append(f"({' OR '.join(col_ors)})")
+            params.extend(col_params)
+
+        if root_id is not None:
+            where_parts.append("f.root_id = ?")
+            params.append(int(root_id))
+        clean_folder = folder_rel_path.strip("/")
+        if clean_folder:
+            where_parts.append("f.rel_path >= ? AND f.rel_path < ?")
+            params.extend([f"{clean_folder}/", f"{clean_folder}0"])
+
+        where_sql = f" WHERE {' AND '.join(where_parts)}" if where_parts else ""
+        eff_limit = max(1, min(int(limit), 200))
+
+        count_row = conn.execute(f"SELECT COUNT(*) AS c {from_sql}{where_sql}", params).fetchone()
+        total = int(count_row["c"]) if count_row else 0
+
+        rows = conn.execute(
+            f"SELECT f.id, f.root_id, f.rel_path, f.filename, f.package, f.description, "
+            f"f.embedded_text, f.duration_sec, f.sample_rate, f.channels, f.bit_depth "
+            f"{from_sql}{where_sql} "
+            f"ORDER BY f.filename COLLATE NOCASE ASC, f.id ASC LIMIT ?",
+            [*params, eff_limit],
+        ).fetchall()
+
+        hits: list[dict[str, Any]] = []
+        for rank, row in enumerate(rows, start=1):
+            rid = int(row["root_id"])
+            full_p = Path(root_paths[rid]) / Path(str(row["rel_path"]))
+            dur = round(float(row["duration_sec"]), 4)
+            fid = int(row["id"])
+            hints: list[str] = []
+            if dur > 2.2:
+                hints.append(
+                    f"duration {dur:.2f}s: run `whistle-cli inspect --ids {fid}` "
+                    "to split multi-take bounds & get exact peak_src_sec"
+                )
+            hits.append(
+                {
+                    "rank": rank,
+                    "file_id": fid,
+                    "path": os.fspath(full_p),
+                    "filename": str(row["filename"]),
+                    "package": str(row["package"] or ""),
+                    "description": _truncate(str(row["description"] or row["embedded_text"] or "")),
+                    "duration_sec": dur,
+                    "sample_rate": int(row["sample_rate"]),
+                    "channels": int(row["channels"]),
+                    "bit_depth": int(row["bit_depth"]),
+                    "score": None,
+                    "relevance_pct": None,
+                    "hit_reason": "关键词匹配",
+                    "hit_window": None,
+                    "hints": hints,
+                }
+            )
+
+        return {
+            "mode": "keyword",
+            "query": query,
+            "count": len(hits),
+            "total_candidates": total,
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+            "note": "",
+            "hits": hits,
+        }
+    finally:
+        conn.close()
