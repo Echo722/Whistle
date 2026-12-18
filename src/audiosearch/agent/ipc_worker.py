@@ -190,6 +190,8 @@ class WhistleIpcServer:
             return self.service.inspect_items(params)
         if action == "preview":
             return self.service.prepare_previews(params)
+        if action == "audition":
+            return self.service.prepare_audition(params)
         if action == "unload_models":
             if self.service.owner == "headless":
                 self.service.unload_gpu_models()

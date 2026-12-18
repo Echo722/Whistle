@@ -16,6 +16,7 @@ from typing import Any
 from urllib.parse import quote
 
 _TOKEN_RE = re.compile(r'"([^"]*)"|(\S+)')
+_DRIVE_ABS_RE = re.compile(r"^[A-Za-z]:[\\/]")
 _MAX_DESC_CHARS = 160
 
 
@@ -45,6 +46,146 @@ def _normalize_slashes(value: str) -> str:
 
 def _escape_like(value: str) -> str:
     return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _extract_abs_path_query(query: str) -> str | None:
+    s = query.strip()
+    if not s:
+        return None
+    if len(s) >= 2 and s[0] == s[-1] and s[0] in ('"', "'") and s[0] not in s[1:-1]:
+        s = s[1:-1].strip()
+    if not s:
+        return None
+    if _DRIVE_ABS_RE.match(s):
+        return s
+    if s.startswith("\\\\") and len(s) >= 3 and s[2] != "\\":
+        return s
+    if os.name != "nt" and s.startswith("/") and len(s) >= 2:
+        return s
+    return None
+
+
+def _normalize_abs_path(raw: str) -> tuple[str, str, bool]:
+    trailing_sep = raw.endswith(("\\", "/"))
+    if raw.startswith("\\\\") or raw.startswith("//"):
+        rest = re.sub(r"[\\/]+", "/", raw[2:]).rstrip("/")
+        norm = f"//{rest}" if rest else "//"
+        return norm.casefold(), norm, trailing_sep
+    if _DRIVE_ABS_RE.match(raw):
+        norm = re.sub(r"[\\/]+", "/", raw)
+        if len(norm) > 3:
+            norm = norm.rstrip("/")
+        return norm.casefold(), norm, trailing_sep
+    norm = re.sub(r"/+", "/", raw.replace("\\", "/"))
+    if len(norm) > 1:
+        norm = norm.rstrip("/")
+    return norm.casefold(), norm, trailing_sep
+
+
+def _resolve_abs_path_where(
+    conn: sqlite3.Connection, root_paths: dict[int, str], query: str
+) -> tuple[bool, list[str], list[Any]] | None:
+    raw_abs = _extract_abs_path_query(query)
+    if raw_abs is None:
+        return None
+    norm_cf, norm_orig, trailing_sep = _normalize_abs_path(raw_abs)
+    root_entries: list[tuple[int, str, str]] = []
+    for rid, rp in root_paths.items():
+        r_cf, r_orig, _ = _normalize_abs_path(rp)
+        if r_cf:
+            root_entries.append((rid, r_cf, r_orig))
+    root_entries.sort(key=lambda item: len(item[1]), reverse=True)
+
+    for rid, root_cf, _root_orig in root_entries:
+        if norm_cf == root_cf:
+            return False, ["f.root_id = ?"], [rid]
+        prefix_cf = root_cf if root_cf.endswith("/") else f"{root_cf}/"
+        if norm_cf.startswith(prefix_cf):
+            rel_orig = norm_orig[len(prefix_cf) :].strip("/")
+            if not rel_orig:
+                return False, ["f.root_id = ?"], [rid]
+            rel_cf = rel_orig.casefold()
+
+            if not trailing_sep:
+                row = conn.execute(
+                    "SELECT id FROM files WHERE root_id = ? AND rel_path = ? LIMIT 1",
+                    (rid, rel_orig),
+                ).fetchone()
+                hit_id = None if row is None else int(row["id"])
+                if hit_id is None:
+                    if len(rel_orig) >= 3:
+                        fts_term = '"' + rel_orig.replace('"', '""') + '"'
+                        cand_rows = conn.execute(
+                            "SELECT f.id, f.rel_path FROM files f "
+                            "JOIN files_fts ON files_fts.rowid = f.id "
+                            "WHERE f.root_id = ? AND files_fts MATCH ?",
+                            (rid, fts_term),
+                        ).fetchall()
+                        for cand in cand_rows:
+                            if str(cand["rel_path"]).casefold() == rel_cf:
+                                hit_id = int(cand["id"])
+                                break
+                    else:
+                        cand = conn.execute(
+                            "SELECT id FROM files WHERE root_id = ? "
+                            "AND rel_path = ? COLLATE NOCASE LIMIT 1",
+                            (rid, rel_orig),
+                        ).fetchone()
+                        if cand is not None:
+                            hit_id = int(cand["id"])
+                if hit_id is not None:
+                    return False, ["f.id = ?"], [hit_id]
+
+            f_row = conn.execute(
+                "SELECT rel_path FROM folders WHERE root_id = ? AND rel_path = ? LIMIT 1",
+                (rid, rel_orig),
+            ).fetchone()
+            if f_row is None:
+                f_row = conn.execute(
+                    "SELECT rel_path FROM folders WHERE root_id = ? "
+                    "AND rel_path = ? COLLATE NOCASE LIMIT 1",
+                    (rid, rel_orig),
+                ).fetchone()
+            if f_row is not None:
+                exact_rel = str(f_row["rel_path"]).strip("/")
+                return (
+                    False,
+                    ["f.root_id = ?", "f.rel_path >= ?", "f.rel_path < ?"],
+                    [rid, f"{exact_rel}/", f"{exact_rel}0"],
+                )
+
+            like_pat = f"{_escape_like(rel_orig)}%"
+            if len(rel_orig) >= 3:
+                fts_term = '"' + rel_orig.replace('"', '""') + '"'
+                return (
+                    True,
+                    [
+                        "files_fts MATCH ?",
+                        "f.root_id = ?",
+                        "f.rel_path LIKE ? ESCAPE '\\'",
+                    ],
+                    [fts_term, rid, like_pat],
+                )
+            return (
+                False,
+                ["f.root_id = ?", "f.rel_path LIKE ? ESCAPE '\\'"],
+                [rid, like_pat],
+            )
+
+    prefix_root_ids: list[int] = []
+    for rid, root_cf, _ in root_entries:
+        if root_cf == norm_cf:
+            prefix_root_ids.append(rid)
+        elif norm_cf.endswith("/") and root_cf.startswith(norm_cf):
+            prefix_root_ids.append(rid)
+        elif not trailing_sep and root_cf.startswith(norm_cf):
+            prefix_root_ids.append(rid)
+        elif trailing_sep and root_cf.startswith(f"{norm_cf}/"):
+            prefix_root_ids.append(rid)
+    if prefix_root_ids:
+        ph = ",".join("?" for _ in prefix_root_ids)
+        return False, [f"f.root_id IN ({ph})"], prefix_root_ids
+    return False, ["0 = 1"], []
 
 
 @dataclass(frozen=True, slots=True)
@@ -310,7 +451,64 @@ def _truncate(text: str) -> str:
     return clean if len(clean) <= _MAX_DESC_CHARS else clean[: _MAX_DESC_CHARS - 1].rstrip() + "…"
 
 
-def search_keyword_ro(
+def _package_bucket_key(package: str, rel_path: str, root_id: int) -> str:
+    pkg = (package or "").strip().casefold()
+    if pkg:
+        return f"pkg:{pkg}"
+    parent = Path(rel_path or "").parent.as_posix().strip("/").casefold()
+    return f"dir:{root_id}:{parent}"
+
+
+def _diversify_rows(
+    rows: list[Any],
+    *,
+    limit: int,
+    sort_mode: str,
+    max_per_package: int | None,
+    diversity: str | None,
+) -> list[Any]:
+    div = (diversity or "").strip().lower()
+    eff_cap = max_per_package
+    if eff_cap is None and div == "high":
+        eff_cap = 2
+
+    if sort_mode == "filename":
+        if not eff_cap or eff_cap <= 0:
+            return rows[:limit]
+        counts: dict[str, int] = {}
+        kept: list[Any] = []
+        for row in rows:
+            bkey = _package_bucket_key(
+                str(row["package"] or ""), str(row["rel_path"] or ""), int(row["root_id"])
+            )
+            c = counts.get(bkey, 0)
+            if c >= eff_cap:
+                continue
+            counts[bkey] = c + 1
+            kept.append(row)
+            if len(kept) >= limit:
+                break
+        return kept
+
+    stride = 14 if div == "high" else (3 if div == "low" else 7)
+    occ_counts: dict[str, int] = {}
+    scored: list[tuple[float, int, Any]] = []
+    for orig_idx, row in enumerate(rows):
+        bkey = _package_bucket_key(
+            str(row["package"] or ""), str(row["rel_path"] or ""), int(row["root_id"])
+        )
+        occ = occ_counts.get(bkey, 0)
+        if eff_cap is not None and eff_cap > 0 and occ >= eff_cap:
+            continue
+        occ_counts[bkey] = occ + 1
+        eff_rank = float(orig_idx + occ * stride)
+        scored.append((eff_rank, orig_idx, row))
+
+    scored.sort(key=lambda it: (it[0], it[1]))
+    return [it[2] for it in scored[:limit]]
+
+
+def query_keyword_rows_ro(
     db_path: Path,
     query: str,
     *,
@@ -321,11 +519,24 @@ def search_keyword_ro(
     online_only: bool = True,
     collection: int | str | None = None,
     root_id: int | None = None,
+    exclude_roots: list[int] | set[int] | None = None,
+    exclude_file_ids: list[int] | set[int] | None = None,
+    max_per_package: int | None = None,
+    diversity: str | None = None,
+    sort: str = "diversified",
     folder_rel_path: str = "",
     limit: int = 15,
-) -> dict[str, Any]:
-    """Execute read-only FTS5 trigram keyword search directly via stdlib sqlite3."""
-    t0 = time.perf_counter()
+    max_limit: int = 200,
+    apply_diversify: bool = True,
+) -> tuple[list[dict[str, Any]], int, dict[int, str], str, str]:
+    """Shared stdlib read-only SQLite keyword query engine for both fast-path and IPC worker.
+
+    Returns ``(rows, total_candidates, root_paths, sort_mode, note)``.
+    """
+    sort_mode = (sort or "diversified").strip().lower()
+    if sort_mode not in ("diversified", "filename"):
+        raise ValueError(f"Unsupported keyword sort={sort!r}; expected 'diversified' or 'filename'")
+
     conn = _open_ro(db_path)
     try:
         online_roots: set[int] = set()
@@ -337,7 +548,11 @@ def search_keyword_ro(
             if bool(r["is_online"]) and _safe_exists(rp):
                 online_roots.add(rid)
 
-        join_fts, where_parts, params = _build_me_where(query, alias="f")
+        abs_plan = _resolve_abs_path_where(conn, root_paths, query)
+        if abs_plan is not None:
+            join_fts, where_parts, params = abs_plan[0], list(abs_plan[1]), list(abs_plan[2])
+        else:
+            join_fts, where_parts, params = _build_me_where(query, alias="f")
         from_sql = "FROM files f JOIN roots r ON r.id = f.root_id"
 
         has_hidden_tbl = (
@@ -361,22 +576,41 @@ def search_keyword_ro(
 
         if online_only:
             if not online_roots:
-                return {
-                    "mode": "keyword",
-                    "query": query,
-                    "count": 0,
-                    "total_candidates": 0,
-                    "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
-                    "note": "所有挂载根目录当前均处于离线状态",
-                    "hits": [],
-                }
+                return [], 0, root_paths, sort_mode, "所有挂载根目录当前均处于离线状态"
             ph = ",".join("?" for _ in online_roots)
             where_parts.append(f"f.is_available = 1 AND f.root_id IN ({ph})")
             params.extend(sorted(online_roots))
 
+        if exclude_roots:
+            ex_r = sorted({int(x) for x in exclude_roots})
+            if ex_r:
+                ph = ",".join("?" for _ in ex_r)
+                where_parts.append(f"f.root_id NOT IN ({ph})")
+                params.extend(ex_r)
+
+        if exclude_file_ids:
+            ex_f = sorted({int(x) for x in exclude_file_ids})
+            if ex_f:
+                if len(ex_f) <= 900:
+                    ph = ",".join("?" for _ in ex_f)
+                    where_parts.append(f"f.id NOT IN ({ph})")
+                    params.extend(ex_f)
+                else:
+                    # Validated Python integers: exact B-tree filtering without bind-param cap.
+                    int_csv = ",".join(str(i) for i in ex_f)
+                    where_parts.append(f"f.id NOT IN ({int_csv})")
+
         if ext:
             ext_norm = ext.strip().lower().lstrip(".")
-            if ext_norm == "aif":
+            if ext_norm == "__audio__":
+                where_parts.append(
+                    "f.ext COLLATE NOCASE NOT IN ('mp4', 'mov', 'mkv', 'webm', 'avi', 'm4v')"
+                )
+            elif ext_norm == "__video__":
+                where_parts.append(
+                    "f.ext COLLATE NOCASE IN ('mp4', 'mov', 'mkv', 'webm', 'avi', 'm4v')"
+                )
+            elif ext_norm == "aif":
                 where_parts.append("f.ext COLLATE NOCASE IN ('aif', 'aiff')")
             elif ext_norm:
                 where_parts.append("f.ext COLLATE NOCASE = ?")
@@ -424,65 +658,140 @@ def search_keyword_ro(
         if root_id is not None:
             where_parts.append("f.root_id = ?")
             params.append(int(root_id))
-        clean_folder = folder_rel_path.strip("/")
-        if clean_folder:
+        clean_folder = (folder_rel_path or "").strip("/")
+        if clean_folder and abs_plan is None:
             where_parts.append("f.rel_path >= ? AND f.rel_path < ?")
             params.extend([f"{clean_folder}/", f"{clean_folder}0"])
 
         where_sql = f" WHERE {' AND '.join(where_parts)}" if where_parts else ""
-        eff_limit = max(1, min(int(limit), 200))
+        eff_limit = max(1, min(int(limit), int(max_limit)))
 
         count_row = conn.execute(f"SELECT COUNT(*) AS c {from_sql}{where_sql}", params).fetchone()
         total = int(count_row["c"]) if count_row else 0
 
-        rows = conn.execute(
-            f"SELECT f.id, f.root_id, f.rel_path, f.filename, f.package, f.description, "
-            f"f.embedded_text, f.duration_sec, f.sample_rate, f.channels, f.bit_depth "
-            f"{from_sql}{where_sql} "
-            f"ORDER BY f.filename COLLATE NOCASE ASC, f.id ASC LIMIT ?",
-            [*params, eff_limit],
-        ).fetchall()
-
-        hits: list[dict[str, Any]] = []
-        for rank, row in enumerate(rows, start=1):
-            rid = int(row["root_id"])
-            full_p = Path(root_paths[rid]) / Path(str(row["rel_path"]))
-            dur = round(float(row["duration_sec"]), 4)
-            fid = int(row["id"])
-            hints: list[str] = []
-            if dur > 2.2:
-                hints.append(
-                    f"duration {dur:.2f}s: run `whistle-cli inspect --ids {fid}` "
-                    "to split multi-take bounds & get exact peak_src_sec"
-                )
-            hits.append(
-                {
-                    "rank": rank,
-                    "file_id": fid,
-                    "path": os.fspath(full_p),
-                    "filename": str(row["filename"]),
-                    "package": str(row["package"] or ""),
-                    "description": _truncate(str(row["description"] or row["embedded_text"] or "")),
-                    "duration_sec": dur,
-                    "sample_rate": int(row["sample_rate"]),
-                    "channels": int(row["channels"]),
-                    "bit_depth": int(row["bit_depth"]),
-                    "score": None,
-                    "relevance_pct": None,
-                    "hit_reason": "关键词匹配",
-                    "hit_window": None,
-                    "hints": hints,
-                }
+        if apply_diversify:
+            need_pool = (
+                sort_mode == "diversified"
+                or (max_per_package is not None and max_per_package > 0)
+                or (diversity or "").strip().lower() == "high"
             )
+            fetch_limit = min(max(eff_limit * 20, 400), 1200) if need_pool else eff_limit
+        else:
+            fetch_limit = eff_limit
 
-        return {
-            "mode": "keyword",
-            "query": query,
-            "count": len(hits),
-            "total_candidates": total,
-            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
-            "note": "",
-            "hits": hits,
-        }
+        if sort_mode == "diversified" and join_fts:
+            order_sql = "ORDER BY bm25(files_fts, 5.0, 1.0, 1.5, 2.0, 0.5), f.id ASC"
+        else:
+            order_sql = "ORDER BY f.filename COLLATE NOCASE ASC, f.id ASC"
+
+        raw_rows = [
+            dict(r)
+            for r in conn.execute(
+                f"SELECT f.id, f.root_id, f.rel_path, f.filename, f.package, f.description, "
+                f"f.embedded_text, f.duration_sec, f.sample_rate, f.channels, f.bit_depth "
+                f"{from_sql}{where_sql} "
+                f"{order_sql} LIMIT ?",
+                [*params, fetch_limit],
+            ).fetchall()
+        ]
+
+        if apply_diversify:
+            out_rows = _diversify_rows(
+                raw_rows,
+                limit=eff_limit,
+                sort_mode=sort_mode,
+                max_per_package=max_per_package,
+                diversity=diversity,
+            )
+        else:
+            out_rows = raw_rows[:eff_limit]
+        return out_rows, total, root_paths, sort_mode, ""
     finally:
         conn.close()
+
+
+def search_keyword_ro(
+    db_path: Path,
+    query: str,
+    *,
+    min_dur: float | None = None,
+    max_dur: float | None = None,
+    ext: str | None = None,
+    favorites_only: bool = False,
+    online_only: bool = True,
+    collection: int | str | None = None,
+    root_id: int | None = None,
+    exclude_roots: list[int] | set[int] | None = None,
+    exclude_file_ids: list[int] | set[int] | None = None,
+    max_per_package: int | None = None,
+    diversity: str | None = None,
+    sort: str = "diversified",
+    folder_rel_path: str = "",
+    limit: int = 15,
+) -> dict[str, Any]:
+    """Execute read-only FTS5 trigram keyword search directly via stdlib sqlite3."""
+    t0 = time.perf_counter()
+    rows, total, root_paths, sort_mode, note = query_keyword_rows_ro(
+        db_path,
+        query,
+        min_dur=min_dur,
+        max_dur=max_dur,
+        ext=ext,
+        favorites_only=favorites_only,
+        online_only=online_only,
+        collection=collection,
+        root_id=root_id,
+        exclude_roots=exclude_roots,
+        exclude_file_ids=exclude_file_ids,
+        max_per_package=max_per_package,
+        diversity=diversity,
+        sort=sort,
+        folder_rel_path=folder_rel_path,
+        limit=limit,
+        max_limit=200,
+        apply_diversify=True,
+    )
+
+    hits: list[dict[str, Any]] = []
+    for rank, row in enumerate(rows, start=1):
+        rid = int(row["root_id"])
+        full_p = Path(root_paths[rid]) / Path(str(row["rel_path"]))
+        dur = round(float(row["duration_sec"]), 4)
+        fid = int(row["id"])
+        hints: list[str] = []
+        if dur > 2.2:
+            hints.append(
+                f"duration {dur:.2f}s: run `whistle-cli inspect --ids {fid}` "
+                "to split multi-take bounds & get exact peak_src_sec"
+            )
+        hits.append(
+            {
+                "rank": rank,
+                "file_id": fid,
+                "path": os.fspath(full_p),
+                "filename": str(row["filename"]),
+                "package": str(row["package"] or ""),
+                "description": _truncate(str(row["description"] or row["embedded_text"] or "")),
+                "duration_sec": dur,
+                "sample_rate": int(row["sample_rate"]),
+                "channels": int(row["channels"]),
+                "bit_depth": int(row["bit_depth"]),
+                "score": None,
+                "relevance_pct": None,
+                "hit_reason": "关键词匹配",
+                "hit_window": None,
+                "hints": hints,
+            }
+        )
+
+    return {
+        "mode": "keyword",
+        "query": query,
+        "sort": sort_mode,
+        "count": len(hits),
+        "total_candidates": total,
+        "acoustic_budget_exhausted": False,
+        "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+        "note": note,
+        "hits": hits,
+    }

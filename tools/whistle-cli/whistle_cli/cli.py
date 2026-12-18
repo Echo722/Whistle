@@ -3,12 +3,14 @@
 Subcommands:
     doctor          Diagnose Whistle library DB, roots online status, vector coverage & worker.
     configure       Bind %APPDATA%/whistle-cli/config.json to a Whistle repo or portable folder.
+    setup           One-step onboarding: bind config, add to User PATH, and install all Skills.
     install-skill   Install bundled SKILL.md for AI coding agents (reaper-cli compatible targets).
     status          Inspect library counts, roots, collections, vector coverage, and worker state.
-    search          Single or multi-layer batch SFX search (hybrid / semantic / keyword).
+    search          Single or multi-layer batch SFX search (hybrid/semantic/keyword + acoustics).
     similar         Audio-to-audio similarity (by library file_id or external audio file + range).
-    inspect         Acoustic anatomy (multi-take split, peak_src_sec, YIN pitch, spectral bands).
-    preview         Render lightweight 24 kHz audition WAV slices with anti-insert safety guards.
+    inspect         Acoustic anatomy (multi-take split, peak_src_sec, YIN pitch, tonality).
+    preview         Render lightweight 24 kHz audition WAV slices with un-truncated reaper_item.
+    audition        Build loudness-matched concatenated audition WAV strips grouped by layer.
     worker          Manage background runtime worker (status / start / stop / unload).
 """
 
@@ -17,6 +19,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -37,6 +40,20 @@ from whistle_cli.ipc_client import (
     spawn_headless_worker,
 )
 from whistle_cli.sqlite_fast import query_status_ro, search_keyword_ro
+
+_ACOUSTIC_PAYLOAD_KEYS = (
+    "tonality",
+    "attack",
+    "envelope",
+    "decay",
+    "low_energy",
+    "texture",
+    "match_subtake",
+    "subtake_min_dur",
+    "subtake_max_dur",
+    "with_reaper_item",
+    "exclude_slices",
+)
 
 
 def _ensure_utf8_stdio() -> None:
@@ -103,6 +120,239 @@ def _parse_preview_items_spec(raw: str) -> list[dict[str, Any]]:
         else:
             items.append({"file_id": int(token)})
     return items
+
+
+def _spec_needs_worker_for_keyword(spec: dict[str, Any]) -> bool:
+    """Return True if a keyword search requests audio decoding or sub-take slice exclusions."""
+    for k in _ACOUSTIC_PAYLOAD_KEYS:
+        val = spec.get(k)
+        if val is None or val is False:
+            continue
+        if isinstance(val, list | tuple | set | dict) and not val:
+            continue
+        if str(val).strip().lower() in ("", "any"):
+            continue
+        return True
+    for ex_key in ("exclude_ids", "exclude_file_ids"):
+        raw = spec.get(ex_key)
+        if raw is None:
+            continue
+        if isinstance(raw, list | tuple | set):
+            if any(isinstance(x, dict) or ":" in str(x) for x in raw):
+                return True
+        elif ":" in str(raw):
+            return True
+    return False
+
+
+def _collect_list_tokens(val: Any) -> list[Any]:
+    if val is None:
+        return []
+    if isinstance(val, list | tuple | set):
+        return list(val)
+    if str(val).strip():
+        return [val]
+    return []
+
+
+def merge_batch_layer_spec(top_payload: dict[str, Any], layer: dict[str, Any]) -> dict[str, Any]:
+    """Merge batch defaults with a layer spec without leaking ``query`` or dropping exclusions."""
+    top_base = {k: v for k, v in top_payload.items() if k not in ("layers", "items", "query")}
+    merged = {**top_base, **layer}
+
+    # Union-merge exclusion fields from top-level and layer-level specs.
+    combined_ex_ids = [
+        *_collect_list_tokens(top_payload.get("exclude_ids")),
+        *_collect_list_tokens(top_payload.get("exclude_file_ids")),
+        *_collect_list_tokens(layer.get("exclude_ids")),
+        *_collect_list_tokens(layer.get("exclude_file_ids")),
+    ]
+    merged.pop("exclude_file_ids", None)
+    if combined_ex_ids:
+        merged["exclude_ids"] = combined_ex_ids
+    else:
+        merged.pop("exclude_ids", None)
+
+    combined_slices = [
+        *_collect_list_tokens(top_payload.get("exclude_slices")),
+        *_collect_list_tokens(layer.get("exclude_slices")),
+    ]
+    if combined_slices:
+        merged["exclude_slices"] = combined_slices
+    else:
+        merged.pop("exclude_slices", None)
+
+    combined_roots = [
+        *_collect_list_tokens(top_payload.get("exclude_roots")),
+        *_collect_list_tokens(layer.get("exclude_roots")),
+    ]
+    if combined_roots:
+        merged["exclude_roots"] = combined_roots
+    else:
+        merged.pop("exclude_roots", None)
+
+    return merged
+
+
+def _parse_whole_int_list(*raw_values: Any) -> list[int] | None:
+    out: list[int] = []
+    for raw in raw_values:
+        if raw is None:
+            continue
+        if isinstance(raw, list | tuple | set):
+            for item in raw:
+                for tok in str(item).split(","):
+                    if tok.strip():
+                        out.append(int(tok.strip()))
+        else:
+            for tok in str(raw).split(","):
+                if tok.strip():
+                    out.append(int(tok.strip()))
+    return sorted(set(out)) if out else None
+
+
+def _apply_common_filter_args(args: argparse.Namespace, payload: dict[str, Any]) -> None:
+    if getattr(args, "min_dur", None) is not None:
+        payload["min_dur"] = args.min_dur
+    if getattr(args, "max_dur", None) is not None:
+        payload["max_dur"] = args.max_dur
+    if getattr(args, "ext", None) is not None:
+        payload["ext"] = args.ext
+    if getattr(args, "collection", None) is not None:
+        payload["collection"] = args.collection
+    if getattr(args, "root", None) is not None:
+        payload["root_id"] = args.root
+    if getattr(args, "folder", None) is not None:
+        payload["folder"] = args.folder
+    if getattr(args, "favorites_only", False):
+        payload["favorites_only"] = True
+    if getattr(args, "include_offline", False):
+        payload["online_only"] = False
+    elif "online_only" not in payload:
+        payload["online_only"] = True
+    if getattr(args, "limit", None) is not None:
+        payload["limit"] = args.limit
+
+    # Diversity & cross-round exclusion options
+    if getattr(args, "max_per_package", None) is not None:
+        payload["max_per_package"] = args.max_per_package
+    if getattr(args, "diversity", None) is not None:
+        payload["diversity"] = args.diversity
+    if getattr(args, "exclude_ids", None) is not None:
+        existing = payload.get("exclude_ids")
+        if isinstance(existing, list):
+            payload["exclude_ids"] = [*existing, args.exclude_ids]
+        elif existing:
+            payload["exclude_ids"] = f"{existing},{args.exclude_ids}"
+        else:
+            payload["exclude_ids"] = args.exclude_ids
+    if getattr(args, "exclude_roots", None) is not None:
+        payload["exclude_roots"] = args.exclude_roots
+
+    # Acoustic & sub-take criteria
+    for attr in (
+        "tonality",
+        "attack",
+        "envelope",
+        "decay",
+        "low_energy",
+        "texture",
+        "subtake_min_dur",
+        "subtake_max_dur",
+        "cue_id",
+        "layer_id",
+    ):
+        val = getattr(args, attr, None)
+        if val is not None:
+            payload[attr] = val
+    if getattr(args, "match_subtake", False):
+        payload["match_subtake"] = True
+    if getattr(args, "with_reaper_item", False):
+        payload["with_reaper_item"] = True
+
+
+def _add_diversity_and_acoustic_flags(p: argparse.ArgumentParser) -> None:
+    p.add_argument(
+        "--max-per-package",
+        type=int,
+        default=None,
+        help="max hits returned per library package/folder",
+    )
+    p.add_argument(
+        "--diversity",
+        choices=["low", "medium", "high"],
+        default=None,
+        help="package spreading & CLAP2 acoustic MMR diversity level",
+    )
+    p.add_argument(
+        "--exclude-ids",
+        default=None,
+        help="comma-separated excluded file_ids or 'file_id:start-end' slices",
+    )
+    p.add_argument(
+        "--exclude-roots",
+        default=None,
+        help="comma-separated root_ids to exclude (e.g. export folders)",
+    )
+    p.add_argument(
+        "--tonality",
+        choices=["any", "low", "unpitched", "noise", "medium", "high", "tonal", "pitched"],
+        default=None,
+        help="filter by sustained tonal/harmonic prominence (e.g. 'low' rejects musical magic)",
+    )
+    p.add_argument(
+        "--attack",
+        choices=["any", "fast", "sharp", "medium", "slow", "swell"],
+        default=None,
+        help="filter by onset-to-peak attack speed",
+    )
+    p.add_argument(
+        "--envelope",
+        choices=["any", "transient", "one_shot", "whoosh_swell", "swell", "sustained"],
+        default=None,
+        help="filter by amplitude envelope shape",
+    )
+    p.add_argument(
+        "--decay",
+        choices=["any", "short", "tight", "medium", "long", "long_tail", "tail", "sustained"],
+        default=None,
+        help="filter by post-peak tail decay morphology",
+    )
+    p.add_argument(
+        "--low-energy",
+        choices=["any", "low", "thin", "medium", "high", "heavy"],
+        default=None,
+        help="filter by <200 Hz sub/low-frequency energy share",
+    )
+    p.add_argument(
+        "--texture",
+        choices=[
+            "any",
+            "noisy",
+            "crisp",
+            "bright",
+            "high",
+            "balanced",
+            "smooth",
+            "warm",
+            "dark",
+            "low",
+        ],
+        default=None,
+        help="filter by >4 kHz high-frequency crispness / broadband texture",
+    )
+    p.add_argument(
+        "--match-subtake",
+        action="store_true",
+        help="evaluate --min-dur/--max-dur against individual sub-takes inside multi-take WAVs",
+    )
+    p.add_argument("--subtake-min-dur", type=float, default=None, help="min sub-take duration (s)")
+    p.add_argument("--subtake-max-dur", type=float, default=None, help="max sub-take duration (s)")
+    p.add_argument(
+        "--with-reaper-item",
+        action="store_true",
+        help="inspect matched candidates and attach exact sub-take reaper_item coordinates",
+    )
 
 
 # -- command handlers ------------------------------------------------------
@@ -224,9 +474,16 @@ def _print_hits_human(res: dict[str, Any], header_prefix: str = "") -> None:
         print(f"  note: {res['note']}")
     for h in res.get("hits", []):
         pct = f"{h['relevance_pct']}%" if h.get("relevance_pct") is not None else "kw"
-        win = (
-            f" [{h['hit_window'][0]:.2f}-{h['hit_window'][1]:.2f}s]" if h.get("hit_window") else ""
-        )
+        st = h.get("matched_sub_take")
+        if st:
+            win = (
+                f" [take#{st['index']} {st['src_start_sec']:.2f}-{st['src_end_sec']:.2f}s "
+                f"peak={st['peak_src_sec']:.2f}s]"
+            )
+        elif h.get("hit_window"):
+            win = f" [{h['hit_window'][0]:.2f}-{h['hit_window'][1]:.2f}s]"
+        else:
+            win = ""
         print(
             f"  #{h['rank']:<2} id={h['file_id']:<8} {pct:<4} {h['duration_sec']:>6.2f}s "
             f"{h['sample_rate'] // 1000:>2}k/{h['channels']}ch  {h['path']}{win}"
@@ -235,59 +492,78 @@ def _print_hits_human(res: dict[str, Any], header_prefix: str = "") -> None:
             print(f"      desc: {h['description']}")
 
 
+def _run_keyword_fast_one(
+    db_path: Path, spec: dict[str, Any], default_limit: int
+) -> dict[str, Any]:
+    ex_fids = _parse_whole_int_list(spec.get("exclude_ids"), spec.get("exclude_file_ids"))
+    ex_roots = _parse_whole_int_list(spec.get("exclude_roots"))
+    res = search_keyword_ro(
+        db_path,
+        str(spec.get("query") or ""),
+        min_dur=float(spec["min_dur"]) if spec.get("min_dur") is not None else None,
+        max_dur=float(spec["max_dur"]) if spec.get("max_dur") is not None else None,
+        ext=spec.get("ext"),
+        favorites_only=bool(spec.get("favorites_only", False)),
+        online_only=bool(spec.get("online_only", True)),
+        collection=spec.get("collection"),
+        root_id=int(spec["root_id"]) if spec.get("root_id") is not None else None,
+        exclude_roots=ex_roots,
+        exclude_file_ids=ex_fids,
+        max_per_package=int(spec["max_per_package"])
+        if spec.get("max_per_package") is not None
+        else None,
+        diversity=str(spec["diversity"]) if spec.get("diversity") is not None else None,
+        sort=str(spec.get("sort") or "diversified"),
+        folder_rel_path=str(spec.get("folder") or ""),
+        limit=int(spec.get("limit") or default_limit),
+    )
+    for k in ("cue_id", "layer_id"):
+        if spec.get(k) is not None and str(spec.get(k)) != "":
+            res[k] = spec[k]
+    return res
+
+
 def _run_keyword_fast_if_possible(
     cfg: RuntimeConfig, payload: dict[str, Any]
 ) -> dict[str, Any] | None:
-    """Bypass IPC worker completely when search request is 100% keyword mode."""
+    """Bypass IPC worker completely when search request is 100% metadata-only keyword mode."""
     mode = str(payload.get("mode") or "hybrid").strip().lower()
     layers = payload.get("layers")
     if isinstance(layers, list):
         if not layers:
             raise ValueError("'layers' array must not be empty")
-        if not all(str(it.get("mode") or mode).strip().lower() == "keyword" for it in layers):
+        merged_layers: list[dict[str, Any]] = []
+        for idx, it in enumerate(layers):
+            l_id = str(it.get("layer_id") or it.get("id") or f"layer_{idx + 1}")
+            if not str(it.get("query") or "").strip():
+                raise ValueError(f"Batch search layer {l_id!r} requires a non-empty 'query'")
+            m = merge_batch_layer_spec(payload, it)
+            m["layer_id"] = l_id
+            merged_layers.append(m)
+        if not all(str(m.get("mode") or mode).strip().lower() == "keyword" for m in merged_layers):
             return None
-        t_start = __import__("time").perf_counter()
+        if any(_spec_needs_worker_for_keyword(m) for m in merged_layers):
+            return None
+        t_start = time.perf_counter()
         out_layers: list[dict[str, Any]] = []
-        for idx, layer in enumerate(layers):
-            merged = {**payload, **layer}
-            res = search_keyword_ro(
-                cfg.db_path,
-                str(merged.get("query") or ""),
-                min_dur=float(merged["min_dur"]) if merged.get("min_dur") is not None else None,
-                max_dur=float(merged["max_dur"]) if merged.get("max_dur") is not None else None,
-                ext=merged.get("ext"),
-                favorites_only=bool(merged.get("favorites_only", False)),
-                online_only=bool(merged.get("online_only", True)),
-                collection=merged.get("collection"),
-                root_id=int(merged["root_id"]) if merged.get("root_id") is not None else None,
-                folder_rel_path=str(merged.get("folder") or ""),
-                limit=int(merged.get("limit") or 10),
-            )
-            res["layer_id"] = str(layer.get("layer_id") or layer.get("id") or f"layer_{idx + 1}")
+        for merged in merged_layers:
+            res = _run_keyword_fast_one(cfg.db_path, merged, default_limit=10)
+            res["layer_id"] = merged["layer_id"]
             out_layers.append(res)
-        elapsed = round((__import__("time").perf_counter() - t_start) * 1000.0, 1)
-        return {
+        elapsed = round((time.perf_counter() - t_start) * 1000.0, 1)
+        out: dict[str, Any] = {
             "batch": True,
             "layer_count": len(out_layers),
             "elapsed_ms": elapsed,
             "layers": out_layers,
         }
+        if payload.get("cue_id"):
+            out["cue_id"] = payload["cue_id"]
+        return out
 
-    if mode != "keyword":
+    if mode != "keyword" or _spec_needs_worker_for_keyword(payload):
         return None
-    return search_keyword_ro(
-        cfg.db_path,
-        str(payload.get("query") or ""),
-        min_dur=float(payload["min_dur"]) if payload.get("min_dur") is not None else None,
-        max_dur=float(payload["max_dur"]) if payload.get("max_dur") is not None else None,
-        ext=payload.get("ext"),
-        favorites_only=bool(payload.get("favorites_only", False)),
-        online_only=bool(payload.get("online_only", True)),
-        collection=payload.get("collection"),
-        root_id=int(payload["root_id"]) if payload.get("root_id") is not None else None,
-        folder_rel_path=str(payload.get("folder") or ""),
-        limit=int(payload.get("limit") or 15),
-    )
+    return _run_keyword_fast_one(cfg.db_path, payload, default_limit=15)
 
 
 def _cmd_search(args: argparse.Namespace) -> int:
@@ -300,26 +576,9 @@ def _cmd_search(args: argparse.Namespace) -> int:
         payload["mode"] = args.mode
     elif "mode" not in payload:
         payload["mode"] = "hybrid"
-    if args.min_dur is not None:
-        payload["min_dur"] = args.min_dur
-    if args.max_dur is not None:
-        payload["max_dur"] = args.max_dur
-    if args.ext is not None:
-        payload["ext"] = args.ext
-    if args.collection is not None:
-        payload["collection"] = args.collection
-    if args.root is not None:
-        payload["root_id"] = args.root
-    if args.folder is not None:
-        payload["folder"] = args.folder
-    if args.favorites_only:
-        payload["favorites_only"] = True
-    if args.include_offline:
-        payload["online_only"] = False
-    elif "online_only" not in payload:
-        payload["online_only"] = True
-    if args.limit is not None:
-        payload["limit"] = args.limit
+    if args.sort is not None:
+        payload["sort"] = args.sort
+    _apply_common_filter_args(args, payload)
 
     if "layers" not in payload and not str(payload.get("query") or "").strip():
         raise ValueError("Pass a search QUERY or --args-file with 'query' / 'layers'")
@@ -357,32 +616,23 @@ def _cmd_similar(args: argparse.Namespace) -> int:
         payload["exclude_same_package"] = True
     if args.min_score is not None:
         payload["min_score"] = args.min_score
-    if args.min_dur is not None:
-        payload["min_dur"] = args.min_dur
-    if args.max_dur is not None:
-        payload["max_dur"] = args.max_dur
-    if args.ext is not None:
-        payload["ext"] = args.ext
-    if args.collection is not None:
-        payload["collection"] = args.collection
-    if args.root is not None:
-        payload["root_id"] = args.root
-    if args.folder is not None:
-        payload["folder"] = args.folder
-    if args.favorites_only:
-        payload["favorites_only"] = True
-    if args.include_offline:
-        payload["online_only"] = False
-    elif "online_only" not in payload:
-        payload["online_only"] = True
-    if args.limit is not None:
-        payload["limit"] = args.limit
+    _apply_common_filter_args(args, payload)
 
     res = call_worker("similar", payload, cfg=cfg)
     if args.json:
         _emit_json(res)
         return 0
     _print_hits_human(res, header_prefix=f"seed={res.get('seed_label')}")
+    return 0
+
+
+def _batch_exit_code(res: dict[str, Any], *, strict: bool, ok_key: str = "count") -> int:
+    errs = res.get("errors") or []
+    ok_n = int(res.get(ok_key) or 0)
+    if strict and errs:
+        return 1
+    if errs and ok_n == 0:
+        return 1
     return 0
 
 
@@ -402,17 +652,18 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
     if args.min_silence is not None:
         payload["min_silence_sec"] = args.min_silence
 
-    if not payload.get("file_ids") and not payload.get("paths"):
+    if not payload.get("file_ids") and not payload.get("paths") and not payload.get("items"):
         raise ValueError("Pass --ids <id1,id2,...>, --path <file>, or --args-file")
 
     res = call_worker("inspect", payload, cfg=cfg)
+    rc = _batch_exit_code(res, strict=bool(args.strict), ok_key="count")
     if args.json:
         _emit_json(res)
-        return 0
+        return rc
 
     for item in res.get("items", []):
         print(
-            f"id={item['file_id']} {item['filename']} "
+            f"[#{item.get('input_index', 0)}] id={item['file_id']} {item['filename']} "
             f"({item['duration_sec']:.3f}s, {item['sample_rate']}Hz, {item['channels']}ch) "
             f"sub_takes={item['sub_take_count']}"
         )
@@ -420,16 +671,44 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
             pitch_str = (
                 f"{t['pitch_note']} ({t['pitch_hz']}Hz, midi={t['midi_note']})"
                 if t["is_tonal"]
-                else "unpitched"
+                else f"unpitched(tonality={t.get('tonality_score', 0.0):.2f})"
             )
+            tail_flag = " [tonal_tail]" if t.get("has_tonal_tail") else ""
             print(
                 f"  take #{t['index']}: [{t['src_start_sec']:.3f}, {t['src_end_sec']:.3f}) "
-                f"peak_src={t['peak_src_sec']:.3f}s (rel={t['peak_rel_sec']:.3f}s) "
-                f"env={t['envelope_type']} peak={t['peak_dbfs']}dB pitch={pitch_str}"
+                f"peak_src={t['peak_src_sec']:.3f}s "
+                f"env={t['envelope_type']}/{t.get('decay_type', '-')} "
+                f"peak={t['peak_dbfs']}dB pitch={pitch_str}{tail_flag}"
             )
     for err in res.get("errors", []):
-        print(f"  error: {err}", file=sys.stderr)
-    return 0
+        print(f"  error [#{err.get('input_index', '?')}]: {err}", file=sys.stderr)
+    return rc
+
+
+def _print_audition_human(res: dict[str, Any]) -> None:
+    print(
+        f"Audition strips: {res.get('strip_count')} | total_slots={res.get('total_slots')} "
+        f"| errors={res.get('error_count')} ({res.get('elapsed_ms')} ms)"
+    )
+    for strip in res.get("strips", []):
+        cue_prefix = f"{strip['cue_id']} / " if strip.get("cue_id") else ""
+        print(
+            f"  [{cue_prefix}{strip['layer_id']}] {strip['audition_path']} "
+            f"({strip['total_duration_sec']}s, slots={strip['slot_count']}, "
+            f"match_loudness={strip['match_loudness']})"
+        )
+        for s in strip.get("slots", []):
+            ri = s["reaper_item"]
+            take_str = f"take#{s['sub_take_index']}" if s.get("sub_take_index") else "slice"
+            print(
+                f"    #{s['slot_number']:02d} "
+                f"[{s['strip_start_sec']:>5.2f}-{s['strip_end_sec']:>5.2f}s] "
+                f"id={str(s['file_id']):<8} {take_str:<7} gain={s['audition_gain_db']:+5.1f}dB "
+                f"src=[{ri['src_start_sec']:.2f},{ri['src_end_sec']:.2f}) "
+                f"peak={ri['peak_src_sec']:.2f}s {s['filename']}"
+            )
+        for err in strip.get("errors", []):
+            print(f"    error [#{err.get('input_index', '?')}]: {err}", file=sys.stderr)
 
 
 def _cmd_preview(args: argparse.Namespace) -> int:
@@ -451,32 +730,98 @@ def _cmd_preview(args: argparse.Namespace) -> int:
             single["src_end_sec"] = args.end
         items.append(single)
 
-    if not items:
+    if not items and not payload.get("layers"):
         raise ValueError("Pass --items 'id:start-end,...' or --id / --path (or --args-file)")
 
-    payload["items"] = items
+    if items:
+        payload["items"] = items
     if args.sr is not None:
         payload["sample_rate"] = args.sr
     if args.stereo:
         payload["mono"] = False
     if args.max_clip_sec is not None:
         payload["max_clip_sec"] = args.max_clip_sec
+    if args.concat:
+        payload["concat"] = True
 
     res = call_worker("preview", payload, cfg=cfg)
+    if res.get("strips") is not None:
+        errs = int(res.get("error_count") or 0)
+        slots_n = int(res.get("total_slots") or 0)
+        rc = 1 if (args.strict and errs > 0) or (errs > 0 and slots_n == 0) else 0
+        if args.json:
+            _emit_json(res)
+            return rc
+        _print_audition_human(res)
+        return rc
+
+    rc = _batch_exit_code(res, strict=bool(args.strict), ok_key="count")
     if args.json:
         _emit_json(res)
-        return 0
+        return rc
 
     for p in res.get("previews", []):
         ri = p["reaper_item"]
-        print(f"preview : {p['preview_path']} ({p['preview_duration_sec']}s, cached={p['cached']})")
+        trunc_note = (
+            " [preview truncated, reaper_item full]" if p.get("truncated_to_max_clip_sec") else ""
+        )
+        print(
+            f"[#{p.get('input_index', 0)}] preview: {p['preview_path']} "
+            f"({p['preview_duration_sec']}s, cached={p['cached']}){trunc_note}"
+        )
         print(
             f"  source: {ri['file_path']} [{ri['src_start_sec']}, {ri['src_end_sec']}) "
             f"peak_src_sec={ri['peak_src_sec']}"
         )
     for err in res.get("errors", []):
-        print(f"  error: {err}", file=sys.stderr)
-    return 0
+        print(f"  error [#{err.get('input_index', '?')}]: {err}", file=sys.stderr)
+    return rc
+
+
+def _cmd_audition(args: argparse.Namespace) -> int:
+    cfg = resolve_runtime_config(args.db)
+    payload = _read_json_args_file(args.args_file)
+
+    if args.query is not None:
+        payload["query"] = args.query
+    if args.mode is not None:
+        payload["mode"] = args.mode
+    if args.items:
+        existing_items = list(payload.get("items") or [])
+        existing_items.extend(_parse_preview_items_spec(args.items))
+        payload["items"] = existing_items
+
+    _apply_common_filter_args(args, payload)
+
+    if args.sr is not None:
+        payload["sample_rate"] = args.sr
+    if args.clip_max_sec is not None:
+        payload["clip_max_sec"] = args.clip_max_sec
+    if args.gap_sec is not None:
+        payload["gap_sec"] = args.gap_sec
+    if args.no_loudness_match:
+        payload["match_loudness"] = False
+    if args.target_rms is not None:
+        payload["target_rms_dbfs"] = args.target_rms
+
+    has_layers = isinstance(payload.get("layers"), list) and bool(payload["layers"])
+    has_items = isinstance(payload.get("items"), list) and bool(payload["items"])
+    has_query = bool(str(payload.get("query") or "").strip())
+    if not (has_layers or has_items or has_query):
+        raise ValueError(
+            "Pass --items 'id1,id2,...', an inline search QUERY, "
+            "or --args-file with 'items'/'layers'"
+        )
+
+    res = call_worker("audition", payload, cfg=cfg)
+    errs = int(res.get("error_count") or 0)
+    slots_n = int(res.get("total_slots") or 0)
+    rc = 1 if (args.strict and errs > 0) or (errs > 0 and slots_n == 0) else 0
+    if args.json:
+        _emit_json(res)
+        return rc
+    _print_audition_human(res)
+    return rc
 
 
 def _cmd_worker(args: argparse.Namespace) -> int:
@@ -526,7 +871,7 @@ def build_parser() -> argparse.ArgumentParser:
         prog="whistle-cli",
         description=(
             "Zero-dependency CLI for Whistle 1M+ SFX search, "
-            "acoustic inspection, and AI audition previews."
+            "acoustic screening, and loudness-matched audition strips."
         ),
     )
     parser.add_argument("-V", "--version", action="version", version=f"%(prog)s {__version__}")
@@ -574,6 +919,12 @@ def build_parser() -> argparse.ArgumentParser:
         "query", nargs="?", default=None, help="search query (omit when using --args-file)"
     )
     p_search.add_argument("--mode", choices=["hybrid", "semantic", "keyword"], default=None)
+    p_search.add_argument(
+        "--sort",
+        choices=["diversified", "filename"],
+        default=None,
+        help="keyword sort order: 'diversified' (BM25 + cross-pack, default) or 'filename'",
+    )
     p_search.add_argument("--min-dur", type=float, default=None, help="minimum duration in seconds")
     p_search.add_argument("--max-dur", type=float, default=None, help="maximum duration in seconds")
     p_search.add_argument("--ext", default=None, help="file extension filter (e.g. wav, flac)")
@@ -587,6 +938,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_search.add_argument(
         "--limit", type=int, default=None, help="max hits per query (default: 15)"
     )
+    p_search.add_argument("--cue-id", default=None, help="optional cue identifier passthrough")
+    p_search.add_argument("--layer-id", default=None, help="optional layer identifier passthrough")
+    _add_diversity_and_acoustic_flags(p_search)
     p_search.add_argument(
         "--args-file", default=None, help="JSON file or '-' for stdin (supports batch 'layers')"
     )
@@ -617,13 +971,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_sim.add_argument("--favorites-only", action="store_true")
     p_sim.add_argument("--include-offline", action="store_true")
     p_sim.add_argument("--limit", type=int, default=None)
+    _add_diversity_and_acoustic_flags(p_sim)
     p_sim.add_argument("--args-file", default=None)
     p_sim.add_argument("--db", default=None)
     p_sim.add_argument("--json", action="store_true")
 
     # inspect
     p_insp = sub.add_parser(
-        "inspect", help="extract sub-takes, peak_src_sec, YIN pitch & spectral bands"
+        "inspect", help="extract sub-takes, peak_src_sec, YIN pitch & sustained tonality"
     )
     p_insp.add_argument(
         "--ids", default=None, help="comma-separated library file IDs (e.g. 482910,192034)"
@@ -642,6 +997,9 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=None,
         help="silence gap threshold in seconds (default 0.12)",
+    )
+    p_insp.add_argument(
+        "--strict", action="store_true", help="exit non-zero if any requested item fails"
     )
     p_insp.add_argument("--args-file", default=None)
     p_insp.add_argument("--db", default=None)
@@ -664,11 +1022,78 @@ def build_parser() -> argparse.ArgumentParser:
         "--max-clip-sec",
         type=float,
         default=None,
-        help="max seconds per preview clip (default 8.0)",
+        help="max seconds per preview clip (default 8.0; reaper_item keeps full range)",
+    )
+    p_prev.add_argument(
+        "--concat",
+        action="store_true",
+        help="concatenate candidates into a single loudness-matched audition strip",
+    )
+    p_prev.add_argument(
+        "--strict", action="store_true", help="exit non-zero if any requested item fails"
     )
     p_prev.add_argument("--args-file", default=None)
     p_prev.add_argument("--db", default=None)
     p_prev.add_argument("--json", action="store_true")
+
+    # audition (first-class loudness-matched multi-candidate audition strip builder)
+    p_aud = sub.add_parser(
+        "audition",
+        help="build loudness-matched concatenated audition WAV strip(s) grouped by layer",
+    )
+    p_aud.add_argument(
+        "query",
+        nargs="?",
+        default=None,
+        help="optional inline search query to retrieve & assemble audition candidates",
+    )
+    p_aud.add_argument(
+        "--items", default=None, help="comma-separated candidate 'id' or 'id:start-end' specs"
+    )
+    p_aud.add_argument("--cue-id", default=None, help="optional cue identifier (e.g. arcane_impact)")
+    p_aud.add_argument("--layer-id", default=None, help="layer identifier (default: 'candidates')")
+    p_aud.add_argument("--mode", choices=["hybrid", "semantic", "keyword"], default=None)
+    p_aud.add_argument("--min-dur", type=float, default=None)
+    p_aud.add_argument("--max-dur", type=float, default=None)
+    p_aud.add_argument("--ext", default=None)
+    p_aud.add_argument("--collection", default=None)
+    p_aud.add_argument("--root", type=int, default=None)
+    p_aud.add_argument("--folder", default=None)
+    p_aud.add_argument("--favorites-only", action="store_true")
+    p_aud.add_argument("--include-offline", action="store_true")
+    p_aud.add_argument("--limit", type=int, default=None, help="candidates per query (default 10)")
+    _add_diversity_and_acoustic_flags(p_aud)
+    p_aud.add_argument("--sr", type=int, default=None, help="audition sample rate (default 24000)")
+    p_aud.add_argument(
+        "--clip-max-sec",
+        type=float,
+        default=None,
+        help="max audition seconds per candidate slot (default 3.5; reaper_item keeps full take)",
+    )
+    p_aud.add_argument(
+        "--gap-sec", type=float, default=None, help="silence gap between slots (default 0.35s)"
+    )
+    p_aud.add_argument(
+        "--no-loudness-match",
+        action="store_true",
+        help="disable loudness normalization on the audition strip",
+    )
+    p_aud.add_argument(
+        "--target-rms",
+        type=float,
+        default=None,
+        help="target gated RMS in dBFS for audition matching (default -18.0)",
+    )
+    p_aud.add_argument(
+        "--strict", action="store_true", help="exit non-zero if any candidate fails to decode"
+    )
+    p_aud.add_argument(
+        "--args-file",
+        default=None,
+        help="JSON file or '-' for stdin (supports multi-layer 'layers' with 'items' or 'query')",
+    )
+    p_aud.add_argument("--db", default=None)
+    p_aud.add_argument("--json", action="store_true")
 
     # worker
     p_wrk = sub.add_parser(
@@ -704,6 +1129,7 @@ def main(argv: list[str] | None = None) -> int:
         "similar": _cmd_similar,
         "inspect": _cmd_inspect,
         "preview": _cmd_preview,
+        "audition": _cmd_audition,
         "worker": _cmd_worker,
         "worker-daemon": _cmd_worker_daemon,
     }
