@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import sqlite3
 import threading
@@ -297,6 +298,74 @@ class LibraryVectorIndex:
             self._audio_meta_rev = None
 
     # -- status & incremental maps ----------------------------------------
+    @staticmethod
+    def _clear_persisted_coverage(conn: sqlite3.Connection) -> None:
+        conn.execute("DELETE FROM index_meta WHERE key = 'coverage_cache'")
+
+    @staticmethod
+    def _max_row_sig(conn: sqlite3.Connection) -> tuple[int, int]:
+        t_row = conn.execute("SELECT COALESCE(MAX(row_idx), -1) FROM text_rows").fetchone()
+        a_row = conn.execute("SELECT COALESCE(MAX(row_idx), -1) FROM audio_rows").fetchone()
+        return (
+            -1 if t_row is None else int(t_row[0]),
+            -1 if a_row is None else int(a_row[0]),
+        )
+
+    def _read_persisted_coverage(
+        self, conn: sqlite3.Connection
+    ) -> tuple[int, int, int] | None:
+        row = conn.execute(
+            "SELECT value FROM index_meta WHERE key = 'coverage_cache'"
+        ).fetchone()
+        if row is None:
+            return None
+        try:
+            payload = json.loads(str(row[0]))
+            if not isinstance(payload, dict):
+                return None
+            t_max, a_max = self._max_row_sig(conn)
+            if (
+                int(payload.get("text_max_row", -2)) != t_max
+                or int(payload.get("audio_max_row", -2)) != a_max
+            ):
+                return None
+            return (
+                int(payload["text_files"]),
+                int(payload["audio_files"]),
+                int(payload["audio_windows"]),
+            )
+        except (ValueError, TypeError, KeyError, json.JSONDecodeError):
+            return None
+
+    def _write_persisted_coverage(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        text_files: int,
+        audio_files: int,
+        audio_windows: int,
+        row_sig: tuple[int, int],
+    ) -> None:
+        payload = json.dumps(
+            {
+                "text_files": int(text_files),
+                "audio_files": int(audio_files),
+                "audio_windows": int(audio_windows),
+                "text_max_row": int(row_sig[0]),
+                "audio_max_row": int(row_sig[1]),
+            },
+            separators=(",", ":"),
+        )
+        try:
+            with conn:
+                conn.execute(
+                    "INSERT INTO index_meta(key, value) VALUES ('coverage_cache', ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    (payload,),
+                )
+        except sqlite3.Error:
+            pass
+
     def coverage(self, total_files: int) -> IndexCoverage:
         conn = self._conn()
         with self._cov_lock:
@@ -307,19 +376,37 @@ class LibraryVectorIndex:
         if cached is not None and cached[0] == rev:
             _, text_files, audio_files, audio_windows = cached
         else:
-            text_files = int(
-                conn.execute(
-                    "SELECT COUNT(DISTINCT file_id) FROM text_rows WHERE active = 1"
-                ).fetchone()[0]
-            )
-            audio_row = conn.execute(
-                "SELECT COUNT(DISTINCT file_id), COUNT(*) FROM audio_rows WHERE active = 1"
-            ).fetchone()
-            audio_files = int(audio_row[0])
-            audio_windows = int(audio_row[1])
+            persisted = self._read_persisted_coverage(conn)
+            if persisted is not None:
+                text_files, audio_files, audio_windows = persisted
+            else:
+                row_sig_before = self._max_row_sig(conn)
+                text_files = int(
+                    conn.execute(
+                        "SELECT COUNT(DISTINCT file_id) FROM text_rows WHERE active = 1"
+                    ).fetchone()[0]
+                )
+                audio_row = conn.execute(
+                    "SELECT COUNT(DISTINCT file_id), COUNT(*) FROM audio_rows WHERE active = 1"
+                ).fetchone()
+                audio_files = int(audio_row[0])
+                audio_windows = int(audio_row[1])
+                row_sig_after = self._max_row_sig(conn)
+                with self._cov_lock:
+                    same_epoch = self._write_epoch == epoch
+                if same_epoch and row_sig_before == row_sig_after:
+                    self._write_persisted_coverage(
+                        conn,
+                        text_files=text_files,
+                        audio_files=audio_files,
+                        audio_windows=audio_windows,
+                        row_sig=row_sig_after,
+                    )
+            data_row_after = conn.execute("PRAGMA data_version").fetchone()
+            rev_after = (epoch, int(data_row_after[0]) if data_row_after is not None else 0)
             with self._cov_lock:
                 if self._write_epoch == epoch:
-                    self._coverage_cache = (rev, text_files, audio_files, audio_windows)
+                    self._coverage_cache = (rev_after, text_files, audio_files, audio_windows)
         return IndexCoverage(
             profile=self.profile.name,
             total_files=max(0, int(total_files)),
@@ -370,6 +457,8 @@ class LibraryVectorIndex:
                         chunk,
                     )
                     audio_deactivated += max(0, int(cur_a.rowcount or 0))
+                if text_deactivated > 0 or audio_deactivated > 0:
+                    self._clear_persisted_coverage(conn)
             if text_deactivated > 0 or audio_deactivated > 0:
                 self._invalidate_mem_caches(
                     text=text_deactivated > 0,
@@ -417,6 +506,8 @@ class LibraryVectorIndex:
                         chunk,
                     )
                     audio_deactivated += max(0, int(cur_a.rowcount or 0))
+                if text_deactivated > 0 or audio_deactivated > 0:
+                    self._clear_persisted_coverage(conn)
             if text_deactivated > 0 or audio_deactivated > 0:
                 self._invalidate_mem_caches(
                     text=text_deactivated > 0,
@@ -481,6 +572,7 @@ class LibraryVectorIndex:
                         for offset, (fid, mtime, h) in enumerate(items)
                     ],
                 )
+                self._clear_persisted_coverage(conn)
             self._invalidate_mem_caches(text=True)
             return len(items)
 
@@ -527,6 +619,7 @@ class LibraryVectorIndex:
                         for offset, (fid, mtime, s0, s1) in enumerate(row_spans)
                     ],
                 )
+                self._clear_persisted_coverage(conn)
             self._invalidate_mem_caches(audio=True)
             return len(row_spans)
 

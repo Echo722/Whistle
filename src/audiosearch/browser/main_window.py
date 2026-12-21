@@ -9,6 +9,7 @@ import threading
 import time
 from collections import deque
 from dataclasses import dataclass, replace
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -110,6 +111,7 @@ from audiosearch.browser.settings import (
     settings_path_for_db,
 )
 from audiosearch.browser.settings_dialog import SettingsDialog
+from audiosearch.browser.startup_perf import STARTUP_LOG_FILENAME, StartupProfiler
 from audiosearch.browser.theme import (
     apply_theme,
     mono_font,
@@ -543,23 +545,32 @@ class _DupSignals(QObject):
 
 
 class _OnlineSignals(QObject):
-    finished = Signal(bool)  # changed
+    finished = Signal(bool)  # periodic / startup root check changed
+    manualFinished = Signal(bool, bool, str)  # (changed, cancelled, scope_label)
 
 
 class _OnlineCheckWorker:
-    """Persistent single-thread root availability checker (avoids per-tick connection churn)."""
+    """Persistent single-thread availability checker for periodic probes & manual refreshes."""
 
     def __init__(
         self,
         store: LibraryStore,
         signals: _OnlineSignals,
         closing_event: threading.Event,
+        *,
+        base_backoff_sec: float = 30.0,
+        max_backoff_sec: float = 600.0,
     ) -> None:
         self._store = store
         self._signals = signals
         self._closing_event = closing_event
+        self._base_backoff_sec = max(0.05, float(base_backoff_sec))
+        self._max_backoff_sec = max(self._base_backoff_sec, float(max_backoff_sec))
         self._cond = threading.Condition()
-        self._pending = False
+        self._periodic_pending = False
+        self._manual_queue: deque[tuple[int | None, str, str]] = deque()
+        self._active_manual_key: tuple[int | None, str] | None = None
+        self._sync_backoff: dict[int, tuple[int, float]] = {}
         self._running = False
         self._stop = False
         self._thread: threading.Thread | None = None
@@ -571,53 +582,227 @@ class _OnlineCheckWorker:
             )
             self._thread.start()
 
+    @staticmethod
+    def _is_covered_by(
+        req_key: tuple[int | None, str], active_key: tuple[int | None, str]
+    ) -> bool:
+        req_rid, req_rp = req_key
+        act_rid, act_rp = active_key
+        if act_rid is None:
+            return True
+        if req_rid != act_rid:
+            return False
+        if not act_rp:
+            return True
+        return req_rp == act_rp or req_rp.startswith(act_rp + "/")
+
+    def _clear_backoff_locked(self, root_id: int | None) -> None:
+        if root_id is None:
+            self._sync_backoff.clear()
+        else:
+            self._sync_backoff.pop(int(root_id), None)
+
+    def _record_sync_failure(self, root: Any, reason: str) -> float:
+        rid = int(root.id)
+        with self._cond:
+            prev_fails, _ = self._sync_backoff.get(rid, (0, 0.0))
+            fails = prev_fails + 1
+            delay = min(self._max_backoff_sec, self._base_backoff_sec * (2 ** (fails - 1)))
+            self._sync_backoff[rid] = (fails, time.monotonic() + delay)
+        self._log_sync_failure(root, reason, delay, fails)
+        return delay
+
+    def _log_sync_failure(self, root: Any, reason: str, delay_sec: float, fails: int) -> None:
+        log_path = self._store.db_path.parent / "logs" / "online-sync.log"
+        ts = datetime.now().isoformat(timespec="seconds")
+        line = (
+            f"[{ts}] root_id={root.id} path={root.path!r} "
+            f"attempt={fails} retry_in={delay_sec:.1f}s reason={reason}\n"
+        )
+        try:
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            if log_path.exists() and log_path.stat().st_size > 256 * 1024:
+                raw = log_path.read_bytes()[-128 * 1024 :]
+                nl = raw.find(b"\n")
+                if nl >= 0:
+                    raw = raw[nl + 1 :]
+                log_path.write_bytes(raw)
+            with log_path.open("a", encoding="utf-8") as fh:
+                fh.write(line)
+        except OSError:
+            pass
+
     def trigger(self) -> None:
         with self._cond:
-            if self._stop or self._running:
+            if self._stop or self._running or self._manual_queue:
                 return
-            self._pending = True
+            self._periodic_pending = True
             self._ensure_thread_locked()
             self._cond.notify()
+
+    def submit_manual(
+        self,
+        root_id: int | None,
+        rel_path: str = "",
+        scope_label: str = "",
+    ) -> bool:
+        rid = None if root_id is None else int(root_id)
+        rp = str(rel_path or "").strip("/")
+        req_key = (rid, rp)
+        with self._cond:
+            if self._stop:
+                return False
+            if self._active_manual_key is not None and self._is_covered_by(
+                req_key, self._active_manual_key
+            ):
+                return False
+            for q_rid, q_rp, _ in self._manual_queue:
+                if self._is_covered_by(req_key, (q_rid, q_rp)):
+                    return False
+            if not rp:
+                self._clear_backoff_locked(rid)
+            self._manual_queue.append((rid, rp, str(scope_label or "")))
+            self._ensure_thread_locked()
+            self._cond.notify()
+            return True
 
     def begin_shutdown(self) -> threading.Thread | None:
         with self._cond:
             self._stop = True
-            self._pending = False
+            self._periodic_pending = False
+            self._manual_queue.clear()
             th = self._thread
             self._cond.notify_all()
         return th
 
+    def _emit_finished(self, changed: bool) -> bool:
+        if self._closing_event.is_set() or self._stop:
+            return False
+        try:
+            self._signals.finished.emit(changed)
+            return True
+        except RuntimeError:
+            return False
+
     def _run(self) -> None:
         try:
             while True:
+                manual_task: tuple[int | None, str, str] | None = None
+                do_periodic = False
                 with self._cond:
-                    while not self._pending and not self._stop:
+                    while (
+                        not self._manual_queue
+                        and not self._periodic_pending
+                        and not self._stop
+                    ):
                         self._cond.wait()
                     if self._stop:
                         return
-                    self._pending = False
+                    if self._manual_queue:
+                        manual_task = self._manual_queue.popleft()
+                        self._active_manual_key = (manual_task[0], manual_task[1])
+                    else:
+                        self._periodic_pending = False
+                        do_periodic = True
                     self._running = True
-                changed = False
-                try:
-                    if not self._closing_event.is_set():
-                        before = {r.id: r.is_online for r in self._store.list_roots()}
-                        after_roots = self._store.refresh_roots_online(
-                            cancel_event=self._closing_event
-                        )
-                        if not self._closing_event.is_set():
-                            after = {r.id: r.is_online for r in after_roots}
-                            changed = before != after
-                except Exception:
+
+                if manual_task is not None:
+                    rid, rp, label = manual_task
                     changed = False
-                finally:
+                    try:
+                        if not self._closing_event.is_set():
+                            if rid is not None and rp:
+                                changed = self._store.refresh_folder_online(
+                                    rid, rp, cancel_event=self._closing_event
+                                )
+                            else:
+                                changed = self._store.refresh_root_folders_online(
+                                    rid, cancel_event=self._closing_event
+                                )
+                    except Exception:
+                        changed = False
+                    finally:
+                        with self._cond:
+                            self._active_manual_key = None
+                            self._running = False
+                    cancelled = self._closing_event.is_set() or self._stop
+                    if cancelled:
+                        return
+                    try:
+                        self._signals.manualFinished.emit(changed, False, label)
+                    except RuntimeError:
+                        return
+                    continue
+
+                if do_periodic:
+                    changed = False
+                    pending_sync: list[Any] = []
+                    try:
+                        if not self._closing_event.is_set():
+                            before = {r.id: r.is_online for r in self._store.list_roots()}
+                            after_roots = self._store.refresh_roots_online(
+                                cancel_event=self._closing_event
+                            )
+                            if not self._closing_event.is_set():
+                                after = {r.id: r.is_online for r in after_roots}
+                                changed = before != after
+                                pending_sync = [
+                                    r
+                                    for r in after_roots
+                                    if r.is_online
+                                    and (r.needs_availability_sync or before.get(r.id) is False)
+                                ]
+                    except Exception:
+                        changed = False
+                        pending_sync = []
+                    if not self._emit_finished(changed):
+                        with self._cond:
+                            self._running = False
+                        return
+
+                    # Persisted availability sync with per-root exponential backoff on failure/abort
+                    # so transient DB locks or flaky USB drives never spin into an 8s full-root loop.
+                    repaired_any = False
+                    if pending_sync and not self._closing_event.is_set() and not self._stop:
+                        conn = self._store._conn()
+                        for root in pending_sync:
+                            if self._closing_event.is_set() or self._stop:
+                                break
+                            now_mono = time.monotonic()
+                            with self._cond:
+                                backoff_entry = self._sync_backoff.get(int(root.id))
+                            if backoff_entry is not None and now_mono < backoff_entry[1]:
+                                continue
+                            try:
+                                synced = self._store._sync_root_files_availability(
+                                    conn,
+                                    root,
+                                    folder_prefix="",
+                                    cancel_event=self._closing_event,
+                                )
+                                if synced:
+                                    repaired_any = True
+                            except Exception as exc:
+                                if not self._closing_event.is_set() and not self._stop:
+                                    self._record_sync_failure(
+                                        root, f"{type(exc).__name__}: {exc}"
+                                    )
+                                continue
+                            if self._closing_event.is_set() or self._stop:
+                                break
+                            fresh = self._store.get_root(root.id)
+                            if fresh is not None and fresh.needs_availability_sync:
+                                self._record_sync_failure(
+                                    root, "root unavailable or sync incomplete"
+                                )
+                            else:
+                                with self._cond:
+                                    self._clear_backoff_locked(root.id)
                     with self._cond:
                         self._running = False
-                if self._closing_event.is_set() or self._stop:
-                    return
-                try:
-                    self._signals.finished.emit(changed)
-                except RuntimeError:
-                    return
+                    if repaired_any:
+                        if not self._emit_finished(True):
+                            return
         finally:
             self._store.close_current_thread()
 
@@ -626,10 +811,11 @@ class _DbMaintenanceSignals(QObject):
     quickCountsReady = Signal(int, int, int, int)  # (total, fav, recent, dup_groups)
     offlineRefreshDone = Signal(bool)  # changed
     naturalSortIndexReady = Signal()
+    aiCoverageReady = Signal(object, int)  # (IndexCoverage | None, total_files)
 
 
 class _DbMaintenanceWorker:
-    """Single background worker for async recent plays, history, quick counts, offline scan & ANALYZE."""
+    """Single background worker for async recent plays, history, quick counts, offline scan, coverage & ANALYZE."""
 
     def __init__(
         self,
@@ -645,6 +831,8 @@ class _DbMaintenanceWorker:
         self._search_histories: deque[tuple[str, str, int]] = deque()
         self._offline_targets: deque[tuple[int | None, str | None]] = deque()
         self._need_quick_counts = False
+        self._ai_cov_req: tuple[Any, int] | None = None
+        self._last_ai_index: Any | None = None
         self._nat_backfill_pending = False
         self._analyze_pending = False
         self._analyze_force = False
@@ -690,6 +878,14 @@ class _DbMaintenanceWorker:
             self._ensure_thread_locked()
             self._cond.notify()
 
+    def request_ai_coverage(self, index_getter: Any, total_files: int) -> None:
+        with self._cond:
+            if self._stop:
+                return
+            self._ai_cov_req = (index_getter, int(total_files))
+            self._ensure_thread_locked()
+            self._cond.notify()
+
     def enqueue_offline_refresh(self, root_id: int | None, rel_dir: str | None) -> None:
         item = (None if root_id is None else int(root_id), rel_dir or None)
         with self._cond:
@@ -722,6 +918,7 @@ class _DbMaintenanceWorker:
         with self._cond:
             self._stop = True
             self._need_quick_counts = False
+            self._ai_cov_req = None
             self._offline_targets.clear()
             self._nat_backfill_pending = False
             self._analyze_pending = False
@@ -758,6 +955,7 @@ class _DbMaintenanceWorker:
                 recent_id: int | None = None
                 hist_item: tuple[str, str, int] | None = None
                 offline_item: tuple[int | None, str | None] | None = None
+                ai_cov_req: tuple[Any, int] | None = None
                 do_counts = False
                 do_nat_backfill = False
                 do_analyze = False
@@ -770,6 +968,7 @@ class _DbMaintenanceWorker:
                         and not self._search_histories
                         and not self._offline_targets
                         and not self._need_quick_counts
+                        and self._ai_cov_req is None
                         and not self._nat_backfill_pending
                         and not self._analyze_pending
                     ):
@@ -781,6 +980,9 @@ class _DbMaintenanceWorker:
                         self._need_quick_counts = True
                     elif self._search_histories:
                         hist_item = self._search_histories.popleft()
+                    elif self._ai_cov_req is not None:
+                        ai_cov_req = self._ai_cov_req
+                        self._ai_cov_req = None
                     elif self._offline_targets:
                         offline_item = self._offline_targets.popleft()
                     elif self._need_quick_counts:
@@ -808,6 +1010,24 @@ class _DbMaintenanceWorker:
                         self._store.record_search_history(q, mode=mode, result_count=cnt)
                     except Exception:
                         pass
+                    continue
+
+                if ai_cov_req is not None:
+                    getter, total = ai_cov_req
+                    cov = None
+                    try:
+                        if not self._closing_event.is_set():
+                            idx = getter()
+                            if idx is not None:
+                                self._last_ai_index = idx
+                                cov = idx.coverage(total)
+                    except Exception:
+                        cov = None
+                    if not self._stop and not self._closing_event.is_set():
+                        try:
+                            self._signals.aiCoverageReady.emit(cov, total)
+                        except RuntimeError:
+                            return
                     continue
 
                 if offline_item is not None:
@@ -873,6 +1093,13 @@ class _DbMaintenanceWorker:
                         pass
             self._flush_light_writes()
         finally:
+            if self._last_ai_index is not None and hasattr(
+                self._last_ai_index, "close_current_thread"
+            ):
+                try:
+                    self._last_ai_index.close_current_thread()
+                except Exception:
+                    pass
             self._store.close_current_thread()
 
 
@@ -1270,9 +1497,15 @@ class BrowserWindow(QMainWindow):
         ai_engine: Any | None = None,
         ai_index: Any | None = None,
         enable_agent_ipc: bool | None = None,
+        startup_profiler: StartupProfiler | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
+        self._startup_profiler = startup_profiler or StartupProfiler(
+            log_path=Path(db_path).parent / "logs" / STARTUP_LOG_FILENAME,
+            enabled=not bool(sys.modules.get("pytest")),
+        )
+        self._startup_profiler.mark("window_init_start")
         self.setWindowTitle("Whistle")
         app_inst = QApplication.instance()
         self._use_native_frameless = (
@@ -1290,7 +1523,10 @@ class BrowserWindow(QMainWindow):
             )
 
         self.store = LibraryStore(db_path)
-        self.store.refresh_roots_online()
+        self._startup_profiler.set_log_path(
+            self.store.db_path.parent / "logs" / STARTUP_LOG_FILENAME
+        )
+        self._startup_profiler.mark("store_open")
         self._settings_path = settings_path_for_db(self.store.db_path)
         self._settings = load_settings(self._settings_path)
         self._ui_scale = normalize_ui_scale(self._settings.ui_scale)
@@ -1317,6 +1553,7 @@ class BrowserWindow(QMainWindow):
             device_name=self._output_device_name,
             parent=self,
         )
+        self._startup_profiler.mark("audition_init")
         self._closing = False
         self._closing_event = threading.Event()
         self._has_lingering_workers = False
@@ -1329,6 +1566,7 @@ class BrowserWindow(QMainWindow):
         self._spot_client = spot_client or ReaperSpotClient()
         self._ai_index = ai_index
         self._ai_engine = ai_engine
+        self._ai_init_lock = threading.Lock()
         self._ai_owns_index = ai_index is None
         self._ai_owns_engine = ai_engine is None
         self._ai_mode = False
@@ -1352,6 +1590,8 @@ class BrowserWindow(QMainWindow):
         self._ai_auto_pruned = False
         self._ai_warmup_cancel = threading.Event()
         self._ai_warmup_started = False
+        self._ai_warmup_pending = False
+        self._last_ai_coverage: Any | None = None
         self._ai_index_signals = _AiIndexSignals(self)
         self._ai_index_signals.progress.connect(self._on_ai_index_progress)
         self._ai_index_signals.done.connect(self._on_ai_index_done)
@@ -1384,6 +1624,7 @@ class BrowserWindow(QMainWindow):
         self._db_signals.quickCountsReady.connect(self._on_quick_counts_ready)
         self._db_signals.offlineRefreshDone.connect(self._on_offline_refresh_done)
         self._db_signals.naturalSortIndexReady.connect(self._on_natural_sort_index_ready)
+        self._db_signals.aiCoverageReady.connect(self._on_ai_coverage_ready)
         self._db_worker = _DbMaintenanceWorker(
             self.store, self._db_signals, self._closing_event
         )
@@ -1408,6 +1649,7 @@ class BrowserWindow(QMainWindow):
         self._dup_signals.failed.connect(self._on_dup_scan_failed)
         self._online_signals = _OnlineSignals(self)
         self._online_signals.finished.connect(self._on_online_check_finished)
+        self._online_signals.manualFinished.connect(self._on_manual_online_refresh_finished)
         self._online_worker = _OnlineCheckWorker(
             self.store, self._online_signals, self._closing_event
         )
@@ -1452,7 +1694,7 @@ class BrowserWindow(QMainWindow):
         self._ai_warmup_timer = QTimer(self)
         self._ai_warmup_timer.setSingleShot(True)
         self._ai_warmup_timer.setInterval(1500)
-        self._ai_warmup_timer.timeout.connect(self._schedule_ai_warmup)
+        self._ai_warmup_timer.timeout.connect(self._on_ai_warmup_timer)
 
         self._silent_update_timer = QTimer(self)
         self._silent_update_timer.setSingleShot(True)
@@ -1470,6 +1712,7 @@ class BrowserWindow(QMainWindow):
         self._silent_video_timer.timeout.connect(self._tick_silent_video)
 
         self._build_ui()
+        self._startup_profiler.mark("build_ui")
         self._apply_saved_settings(self._settings)
         self._wire_signals()
 
@@ -1478,10 +1721,16 @@ class BrowserWindow(QMainWindow):
             app.installEventFilter(self)
 
         self.folder_tree.reload(keep_location=self._location)
+        self._startup_profiler.mark("folder_tree_reload")
         self._update_nav_buttons()
         self._update_device_status()
         self._refresh_reaper_status()
-        self._refresh_ai_coverage()
+        self._ai_coverage_initialized = False
+        if self._ai_index is not None:
+            self._refresh_ai_coverage()
+            self._ai_coverage_initialized = True
+        else:
+            self.status_ai.setText("AI 索引: 检测中…")
         self._refresh_dirty_status()
         self._reaper_timer.start()
         self._online_timer.start()
@@ -1496,12 +1745,28 @@ class BrowserWindow(QMainWindow):
             self._db_worker.enqueue_natural_sort_backfill()
         if self._ai_warmup_on_startup:
             self._ai_warmup_timer.start()
-        should_enable_ipc = (
+        self._should_enable_ipc = (
             (not bool(sys.modules.get("pytest")))
             if enable_agent_ipc is None
             else bool(enable_agent_ipc)
         )
-        if should_enable_ipc:
+        self._post_show_started = False
+        self._startup_first_query_logged = False
+        self._startup_online_logged = False
+        self._startup_ai_cov_logged = False
+        self._startup_profiler.mark("window_init_done")
+        QTimer.singleShot(0, self._run_post_show_init)
+
+    @Slot()
+    def _run_post_show_init(self) -> None:
+        if self._closing or self._post_show_started:
+            return
+        self._post_show_started = True
+        self._startup_profiler.mark("post_show_start")
+        self._online_worker.trigger()
+        if not self._ai_coverage_initialized:
+            self._schedule_ai_coverage_refresh()
+        if self._should_enable_ipc:
             self._start_agent_ipc_server()
 
     def _start_agent_ipc_server(self) -> None:
@@ -1509,9 +1774,9 @@ class BrowserWindow(QMainWindow):
             from audiosearch.agent.ipc_worker import WhistleIpcServer, write_global_cli_config
             from audiosearch.agent.search_service import WhistleAgentService
 
-            write_global_cli_config(db_path=self.store.db_path)
+            db_path = self.store.db_path
             svc = WhistleAgentService(
-                self.store.db_path,
+                db_path,
                 profile=self._settings.ai_profile,
                 store=self.store,
                 engine_getter=self._ensure_ai_engine,
@@ -1519,9 +1784,46 @@ class BrowserWindow(QMainWindow):
                 owner="desktop",
             )
             self._agent_ipc_server = WhistleIpcServer(svc)
-            self._agent_ipc_server.start_background()
+            self._agent_ipc_server.start_background(
+                wait_ready=False,
+                pre_start=lambda: write_global_cli_config(db_path=db_path),
+            )
+            self._startup_profiler.mark("ipc_spawned")
         except Exception:
             self._agent_ipc_server = None
+
+    def _maybe_flush_startup_profile(self) -> None:
+        if self._startup_first_query_logged and self._startup_online_logged and (
+            self._ai_coverage_initialized or self._startup_ai_cov_logged
+        ):
+            self._startup_profiler.flush(extra={"frozen": int(is_frozen())})
+
+    def bring_to_front(self) -> None:
+        """Restore and raise an existing Whistle window (used by single-instance handoff)."""
+        if self._closing:
+            return
+        if self.isMinimized():
+            self.setWindowState(
+                (self.windowState() & ~Qt.WindowState.WindowMinimized)
+                | Qt.WindowState.WindowActive
+            )
+            self.showNormal()
+        elif not self.isVisible():
+            self.show()
+        self.raise_()
+        self.activateWindow()
+        if sys.platform == "win32":
+            try:
+                import ctypes
+
+                hwnd = int(self.winId())
+                if hwnd:
+                    SW_RESTORE = 9
+                    if ctypes.windll.user32.IsIconic(hwnd):
+                        ctypes.windll.user32.ShowWindow(hwnd, SW_RESTORE)
+                    ctypes.windll.user32.SetForegroundWindow(hwnd)
+            except Exception:
+                pass
 
     @property
     def has_lingering_workers(self) -> bool:
@@ -3312,6 +3614,10 @@ class BrowserWindow(QMainWindow):
                 revealed = True
         if should_scroll_top and not revealed:
             self.table_view.scrollToTop()
+        if not self._startup_first_query_logged:
+            self._startup_first_query_logged = True
+            self._startup_profiler.mark("first_query_ready")
+            self._maybe_flush_startup_profile()
         total_lib = self.store.total_file_count()
         if folders:
             parts = [f"{len(folders):,} 个文件夹"]
@@ -4558,14 +4864,17 @@ class BrowserWindow(QMainWindow):
     def _ensure_ai_index(self) -> Any | None:
         if self._ai_index is not None:
             return self._ai_index
-        try:
-            from audiosearch.ai.vector_store import LibraryVectorIndex, vector_dir_for_db
+        with self._ai_init_lock:
+            if self._ai_index is not None:
+                return self._ai_index
+            try:
+                from audiosearch.ai.vector_store import LibraryVectorIndex, vector_dir_for_db
 
-            vec_dir = vector_dir_for_db(self.store.db_path, self._settings.ai_profile)
-            self._ai_index = LibraryVectorIndex(vec_dir, profile=self._settings.ai_profile)
-            return self._ai_index
-        except Exception:
-            return None
+                vec_dir = vector_dir_for_db(self.store.db_path, self._settings.ai_profile)
+                self._ai_index = LibraryVectorIndex(vec_dir, profile=self._settings.ai_profile)
+                return self._ai_index
+            except Exception:
+                return None
 
     def _ensure_ai_engine(self) -> Any | None:
         if self._ai_engine is not None:
@@ -4573,10 +4882,22 @@ class BrowserWindow(QMainWindow):
         idx = self._ensure_ai_index()
         if idx is None:
             return None
-        from audiosearch.ai.search_engine import AiSearchEngine
+        with self._ai_init_lock:
+            if self._ai_engine is not None:
+                return self._ai_engine
+            from audiosearch.ai.search_engine import AiSearchEngine
 
-        self._ai_engine = AiSearchEngine(self.store, idx)
-        return self._ai_engine
+            self._ai_engine = AiSearchEngine(self.store, idx)
+            return self._ai_engine
+
+    @Slot()
+    def _on_ai_warmup_timer(self) -> None:
+        if self._closing or not self._ai_warmup_on_startup or self._ai_warmup_started:
+            return
+        if not self._ai_coverage_initialized:
+            self._ai_warmup_pending = True
+            return
+        self._schedule_ai_warmup()
 
     @Slot()
     def _schedule_ai_warmup(self) -> bool:
@@ -4584,10 +4905,13 @@ class BrowserWindow(QMainWindow):
             return False
         if self._ai_index_thread is not None and self._ai_index_thread.is_alive():
             return False
-        idx = self._ensure_ai_index()
-        if idx is None:
-            return False
-        cov = idx.coverage(self.store.total_file_count())
+        cov = self._last_ai_coverage if self._ai_coverage_initialized else None
+        if cov is None:
+            idx = self._ensure_ai_index()
+            if idx is None:
+                return False
+            cov = idx.coverage(self.store.total_file_count())
+            self._last_ai_coverage = cov
         if cov.text_files <= 0 and cov.audio_files <= 0:
             return False
         engine = self._ensure_ai_engine()
@@ -4595,6 +4919,7 @@ class BrowserWindow(QMainWindow):
             return False
         self._ai_warmup_cancel.clear()
         self._ai_warmup_started = True
+        self._ai_warmup_pending = False
         self._ai_worker.submit_warmup(
             engine,
             include_text=cov.text_files > 0,
@@ -4603,16 +4928,14 @@ class BrowserWindow(QMainWindow):
         )
         return True
 
-    def _refresh_ai_coverage(self) -> None:
-        idx = self._ensure_ai_index()
-        if idx is None:
+    def _apply_ai_coverage(self, cov: Any | None, total: int) -> None:
+        self._last_ai_coverage = cov
+        if cov is None:
             self.status_ai.setText("AI 索引: 依赖未安装")
             self.status_ai.setToolTip("")
             self.ai_index_btn.setEnabled(False)
             return
         self.ai_index_btn.setEnabled(True)
-        total = self.store.total_file_count()
-        cov = idx.coverage(total)
         audio_windows = int(getattr(cov, "audio_windows", 0))
         if cov.text_files == 0 and cov.audio_files == 0:
             self.status_ai.setText("AI 索引: 未建库")
@@ -4635,6 +4958,35 @@ class BrowserWindow(QMainWindow):
             if (cov.text_files > total or cov.audio_files > total) and not self._ai_auto_pruned:
                 self._ai_auto_pruned = True
                 self._schedule_ai_orphan_prune()
+
+    def _schedule_ai_coverage_refresh(self) -> None:
+        if self._closing:
+            return
+        total = self.store.total_file_count()
+        self._db_worker.request_ai_coverage(self._ensure_ai_index, total)
+
+    @Slot(object, int)
+    def _on_ai_coverage_ready(self, cov: Any | None, total: int) -> None:
+        if self._closing:
+            return
+        self._ai_coverage_initialized = True
+        self._apply_ai_coverage(cov, int(total))
+        if not self._startup_ai_cov_logged:
+            self._startup_ai_cov_logged = True
+            self._startup_profiler.mark("post_show_ai_cov_done")
+            self._maybe_flush_startup_profile()
+        if self._ai_warmup_pending and not self._ai_warmup_started:
+            self._ai_warmup_pending = False
+            self._schedule_ai_warmup()
+
+    def _refresh_ai_coverage(self) -> None:
+        idx = self._ensure_ai_index()
+        if idx is None:
+            self._apply_ai_coverage(None, 0)
+            return
+        total = self.store.total_file_count()
+        cov = idx.coverage(total)
+        self._apply_ai_coverage(cov, total)
 
     @Slot()
     def _on_ai_coverage_reconciled(self) -> None:
@@ -5838,13 +6190,39 @@ class BrowserWindow(QMainWindow):
     # -- Offline Drives & Root Relocation ----------------------------------
     @Slot()
     @Slot(object)
-    def _refresh_online_now(self, root_id: object = None) -> None:
+    @Slot(object, str)
+    def _refresh_online_now(self, root_id: object = None, rel_path: str = "") -> None:
+        if self._closing:
+            return
         rid = None if root_id is None else int(root_id)
-        self.store.refresh_root_folders_online(rid)
+        rp = str(rel_path or "").strip("/")
+        if rp:
+            scope_label = Path(rp).name or rp
+        elif rid is not None:
+            root = self.store.get_root(rid)
+            scope_label = root.label if root is not None else f"根目录 #{rid}"
+        else:
+            scope_label = "全部目录"
+
+        accepted = self._online_worker.submit_manual(rid, rp, scope_label)
+        if not accepted:
+            self.statusBar().showMessage(f"正在后台刷新在线状态（{scope_label}），请稍候…", 2500)
+            return
+        self.statusBar().showMessage(f"正在后台刷新在线状态：{scope_label}…", 0)
+
+    @Slot(bool, bool, str)
+    def _on_manual_online_refresh_finished(
+        self, changed: bool, cancelled: bool, scope_label: str
+    ) -> None:
+        if self._closing or cancelled:
+            return
         self.folder_tree.reload(keep_location=self._location, keep_target=self._active_sidebar)
         self._refresh_dirty_status()
-        self._refresh_active_view()
-        self.statusBar().showMessage("已刷新目录与盘符在线状态", 2500)
+        if changed:
+            self._refresh_active_view()
+        label_part = f"（{scope_label}）" if scope_label else ""
+        suffix = "，发现状态变化" if changed else "，状态无变化"
+        self.statusBar().showMessage(f"已刷新在线状态{label_part}{suffix}", 3000)
 
     @Slot(int, int, int, int)
     def _on_quick_counts_ready(
@@ -5889,6 +6267,10 @@ class BrowserWindow(QMainWindow):
     def _on_online_check_finished(self, changed: bool) -> None:
         if self._closing:
             return
+        if not self._startup_online_logged:
+            self._startup_online_logged = True
+            self._startup_profiler.mark("post_show_online_done")
+            self._maybe_flush_startup_profile()
         if changed:
             self.folder_tree.reload(
                 keep_location=self._location, keep_target=self._active_sidebar
@@ -6051,6 +6433,7 @@ class BrowserWindow(QMainWindow):
 
     def showEvent(self, event: QShowEvent) -> None:  # noqa: N802
         super().showEvent(event)
+        self._startup_profiler.mark("window_show")
         if self._use_native_frameless and not self._win32_frame_applied:
             self._win32_frame_applied = True
             apply_win32_frameless_style(self)

@@ -19,7 +19,7 @@ from typing import Any
 from audiosearch.browser.runtime_paths import executable_dir, is_frozen
 
 APP_NAME = "Whistle"
-APP_VERSION = "0.4.0"
+APP_VERSION = "0.4.1"
 RUNTIME_ABI = 2
 DEFAULT_GITHUB_REPO = "Echo722/Whistle"
 
@@ -401,12 +401,30 @@ def download_and_stage_patch(
 
 def mark_patch_boot_healthy(app_root: Path | None = None) -> None:
     """Clear pending-boot sentinel once MainWindow starts cleanly."""
+    os.environ["WHISTLE_BOOT_HEALTHY"] = "1"
     patch_dir = _active_patch_dir(app_root)
     sentinel = patch_dir / BOOT_SENTINEL_FILENAME
     try:
         sentinel.unlink(missing_ok=True)
     except OSError:
         pass
+
+
+def restore_patch_boot_sentinel_if_pending(app_root: Path | None = None) -> bool:
+    """Undo a ``0 -> 1`` sentinel flip made by an older launcher during a non-GUI CLI invocation."""
+    if os.environ.get("WHISTLE_LAUNCHER_TOUCHED_SENTINEL") == "0":
+        return False
+    patch_dir = _active_patch_dir(app_root)
+    sentinel = patch_dir / BOOT_SENTINEL_FILENAME
+    if not sentinel.is_file():
+        return False
+    try:
+        if sentinel.read_text(encoding="utf-8", errors="replace").strip() == "1":
+            sentinel.write_text("0", encoding="utf-8")
+            return True
+    except OSError:
+        return False
+    return False
 
 
 def rollback_patch(app_root: Path | None = None) -> bool:
@@ -461,5 +479,6 @@ __all__ = [
     "mark_patch_boot_healthy",
     "parse_version",
     "resolve_app_root",
+    "restore_patch_boot_sentinel_if_pending",
     "rollback_patch",
 ]

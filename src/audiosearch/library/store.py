@@ -170,6 +170,7 @@ class RootRecord:
     file_count: int
     last_scan_at: float | None
     status: str
+    needs_availability_sync: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -463,20 +464,31 @@ class LibraryStore:
             online_now = safe_path_exists(root.path)
             if online_now != root.is_online:
                 changed = True
-                status = "idle" if online_now else "offline"
-                conn.execute(
-                    "UPDATE roots SET is_online = ?, status = ? WHERE id = ?",
-                    (1 if online_now else 0, status, root.id),
-                )
-                conn.execute(
-                    "UPDATE files SET is_available = ? WHERE root_id = ?",
-                    (1 if online_now else 0, root.id),
-                )
+                if online_now:
+                    conn.execute(
+                        "UPDATE roots SET is_online = 1, status = 'idle', "
+                        "needs_availability_sync = 1 WHERE id = ?",
+                        (root.id,),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE roots SET is_online = 0, status = 'offline' WHERE id = ?",
+                        (root.id,),
+                    )
         if cancel_event is not None and cancel_event.is_set():
             return roots
         if changed:
             conn.commit()
+            self.bump_index_version()
         return self.list_roots() if changed else roots
+
+    def mark_root_availability_sync(self, root_id: int, pending: bool) -> None:
+        conn = self._conn()
+        with conn:
+            conn.execute(
+                "UPDATE roots SET needs_availability_sync = ? WHERE id = ?",
+                (1 if pending else 0, int(root_id)),
+            )
 
     def relocate_root(
         self, root_id: int, new_path: str | Path, *, label: str | None = None
@@ -496,11 +508,12 @@ class LibraryStore:
         new_label = label if label is not None else current.label
         with conn:
             conn.execute(
-                "UPDATE roots SET path = ?, label = ?, is_online = 1, status = 'idle' WHERE id = ?",
+                "UPDATE roots SET path = ?, label = ?, is_online = 1, status = 'idle', "
+                "needs_availability_sync = 0 WHERE id = ?",
                 (resolved, new_label, root_id),
             )
             conn.execute(
-                "UPDATE files SET is_available = 1 WHERE root_id = ?",
+                "UPDATE files SET is_available = 1 WHERE root_id = ? AND is_available != 1",
                 (root_id,),
             )
         self.bump_index_version()
@@ -555,18 +568,31 @@ class LibraryStore:
             conn, root, folder_prefix=rp, cancel_event=cancel_event
         )
 
-    def refresh_root_folders_online(self, root_id: int | None = None) -> bool:
+    def refresh_root_folders_online(
+        self,
+        root_id: int | None = None,
+        *,
+        cancel_event: threading.Event | None = None,
+    ) -> bool:
+        if cancel_event is not None and cancel_event.is_set():
+            return False
         before_roots = {r.id: r.is_online for r in self.list_roots()}
-        after_list = self.refresh_roots_online()
+        after_list = self.refresh_roots_online(cancel_event=cancel_event)
+        if cancel_event is not None and cancel_event.is_set():
+            return False
         after_roots = {r.id: r.is_online for r in after_list}
         changed = before_roots != after_roots
 
         targets = [self.get_root(root_id)] if root_id is not None else after_list
         conn = self._conn()
         for root in targets:
+            if cancel_event is not None and cancel_event.is_set():
+                return changed
             if root is None or not root.is_online:
                 continue
-            if self._sync_root_files_availability(conn, root, folder_prefix=""):
+            if self._sync_root_files_availability(
+                conn, root, folder_prefix="", cancel_event=cancel_event
+            ):
                 changed = True
         return changed
 
@@ -585,6 +611,7 @@ class LibraryStore:
         *,
         folder_prefix: str = "",
         cancel_event: threading.Event | None = None,
+        write_batch_size: int = 500,
     ) -> bool:
         if cancel_event is not None and cancel_event.is_set():
             return False
@@ -598,18 +625,9 @@ class LibraryStore:
                 "ORDER BY LENGTH(rel_path) ASC",
                 (root.id, folder_prefix, prefix, upper),
             ).fetchall()
-            file_rows = conn.execute(
-                "SELECT id, folder_id, filename, is_available FROM files "
-                "WHERE root_id = ? AND rel_path >= ? AND rel_path < ?",
-                (root.id, prefix, upper),
-            ).fetchall()
         else:
             folder_rows = conn.execute(
                 "SELECT id, rel_path FROM folders WHERE root_id = ? ORDER BY LENGTH(rel_path) ASC",
-                (root.id,),
-            ).fetchall()
-            file_rows = conn.execute(
-                "SELECT id, folder_id, filename, is_available FROM files WHERE root_id = ?",
                 (root.id,),
             ).fetchall()
 
@@ -617,10 +635,19 @@ class LibraryStore:
         if not folder_prefix:
             if cancel_event is not None and cancel_event.is_set():
                 return False
-            dir_entries[None] = self._listdir_names(root_p)
+            root_entries = self._listdir_names(root_p)
+            if root_entries is None or not safe_path_exists(root_p):
+                # Root became unreadable/unplugged mid-sync -> abort without mass-marking files offline.
+                with conn:
+                    conn.execute(
+                        "UPDATE roots SET needs_availability_sync = 1 WHERE id = ?",
+                        (root.id,),
+                    )
+                return False
+            dir_entries[None] = root_entries
 
         missing_prefixes: list[str] = []
-        for row in folder_rows:
+        for idx_f, row in enumerate(folder_rows):
             if cancel_event is not None and cancel_event.is_set():
                 return False
             fid = int(row["id"])
@@ -630,38 +657,105 @@ class LibraryStore:
             else:
                 names = self._listdir_names(root_p / Path(rp))
                 if names is None:
+                    if (idx_f % 64 == 0 or not missing_prefixes) and not safe_path_exists(root_p):
+                        with conn:
+                            conn.execute(
+                                "UPDATE roots SET needs_availability_sync = 1 WHERE id = ?",
+                                (root.id,),
+                            )
+                        return False
                     missing_prefixes.append(rp)
                 dir_entries[fid] = names
 
-        to_off: list[int] = []
-        to_on: list[int] = []
-        for fr in file_rows:
-            if cancel_event is not None and cancel_event.is_set():
-                return False
-            fid = None if fr["folder_id"] is None else int(fr["folder_id"])
-            entries = dir_entries.get(fid)
-            exists_now = entries is not None and str(fr["filename"]).casefold() in entries
-            cur_av = bool(fr["is_available"])
-            if exists_now and not cur_av:
-                to_on.append(int(fr["id"]))
-            elif not exists_now and cur_av:
-                to_off.append(int(fr["id"]))
-
-        if not to_off and not to_on:
-            return False
         if cancel_event is not None and cancel_event.is_set():
             return False
+        if not safe_path_exists(root_p):
+            with conn:
+                conn.execute(
+                    "UPDATE roots SET needs_availability_sync = 1 WHERE id = ?",
+                    (root.id,),
+                )
+            return False
+        if folder_prefix:
+            prefix = f"{folder_prefix}/"
+            upper = f"{folder_prefix}0"
+            file_cursor = conn.execute(
+                "SELECT id, folder_id, filename, is_available FROM files "
+                "WHERE root_id = ? AND rel_path >= ? AND rel_path < ?",
+                (root.id, prefix, upper),
+            )
+        else:
+            file_cursor = conn.execute(
+                "SELECT id, folder_id, filename, is_available FROM files WHERE root_id = ?",
+                (root.id,),
+            )
 
-        with conn:
-            for val, file_ids in ((0, to_off), (1, to_on)):
-                for i in range(0, len(file_ids), 500):
-                    chunk = file_ids[i : i + 500]
-                    ph = ",".join("?" for _ in chunk)
+        to_off: list[int] = []
+        to_on: list[int] = []
+        try:
+            while True:
+                if cancel_event is not None and cancel_event.is_set():
+                    return False
+                batch = file_cursor.fetchmany(10_000)
+                if not batch:
+                    break
+                for fr in batch:
+                    fid = None if fr["folder_id"] is None else int(fr["folder_id"])
+                    entries = dir_entries.get(fid)
+                    exists_now = entries is not None and str(fr["filename"]).casefold() in entries
+                    cur_av = bool(fr["is_available"])
+                    if exists_now and not cur_av:
+                        to_on.append(int(fr["id"]))
+                    elif not exists_now and cur_av:
+                        to_off.append(int(fr["id"]))
+        finally:
+            file_cursor.close()
+
+        if to_off and not safe_path_exists(root_p):
+            with conn:
+                conn.execute(
+                    "UPDATE roots SET needs_availability_sync = 1 WHERE id = ?",
+                    (root.id,),
+                )
+            return False
+
+        step = max(1, int(write_batch_size))
+        wrote_any = False
+        for val, file_ids in ((0, to_off), (1, to_on)):
+            for i in range(0, len(file_ids), step):
+                if cancel_event is not None and cancel_event.is_set():
+                    if wrote_any:
+                        self.bump_index_version()
+                    return wrote_any
+                if val == 0 and not safe_path_exists(root_p):
+                    with conn:
+                        conn.execute(
+                            "UPDATE roots SET needs_availability_sync = 1 WHERE id = ?",
+                            (root.id,),
+                        )
+                    if wrote_any:
+                        self.bump_index_version()
+                    return wrote_any
+                chunk = file_ids[i : i + step]
+                ph = ",".join("?" for _ in chunk)
+                with conn:
                     conn.execute(
                         f"UPDATE files SET is_available = ? WHERE id IN ({ph})",
                         [val, *chunk],
                     )
-        return True
+                wrote_any = True
+
+        if not folder_prefix and (cancel_event is None or not cancel_event.is_set()):
+            if safe_path_exists(root_p):
+                with conn:
+                    conn.execute(
+                        "UPDATE roots SET needs_availability_sync = 0 WHERE id = ? "
+                        "AND needs_availability_sync != 0",
+                        (root.id,),
+                    )
+        if wrote_any:
+            self.bump_index_version()
+        return wrote_any
 
     def relocate_folder(
         self, root_id: int, folder_id: int, new_path: str | Path
@@ -3028,6 +3122,7 @@ class LibraryStore:
 
 
 def _row_to_root(row: sqlite3.Row) -> RootRecord:
+    keys = row.keys()
     return RootRecord(
         id=int(row["id"]),
         path=str(row["path"]),
@@ -3036,6 +3131,9 @@ def _row_to_root(row: sqlite3.Row) -> RootRecord:
         file_count=int(row["file_count"]),
         last_scan_at=None if row["last_scan_at"] is None else float(row["last_scan_at"]),
         status=str(row["status"]),
+        needs_availability_sync=(
+            bool(row["needs_availability_sync"]) if "needs_availability_sync" in keys else False
+        ),
     )
 
 

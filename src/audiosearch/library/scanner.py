@@ -106,7 +106,6 @@ class LibraryScanner:
                     "UPDATE roots SET is_online = 0, status = 'offline' WHERE id = ?",
                     (root_id,),
                 )
-                conn.execute("UPDATE files SET is_available = 0 WHERE root_id = ?", (root_id,))
                 conn.commit()
                 if on_progress:
                     on_progress(

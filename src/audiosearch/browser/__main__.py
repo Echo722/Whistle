@@ -14,15 +14,17 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import QThreadPool
-
-from audiosearch.browser.main_window import BrowserWindow, create_app
-from audiosearch.browser.reaper_setup import find_bundled_spot_script
 from audiosearch.browser.runtime_paths import (
     default_db_path,
     is_frozen,
     resolve_app_icon_path,
 )
+from audiosearch.browser.single_instance import (
+    SingleInstanceGuard,
+    notify_existing_instance,
+)
+from audiosearch.browser.startup_perf import STARTUP_LOG_FILENAME, StartupProfiler
+from audiosearch.browser.updater import restore_patch_boot_sentinel_if_pending
 
 
 def _install_crash_logging(log_path: Path):
@@ -71,6 +73,7 @@ def _install_crash_logging(log_path: Path):
 
 def run_smoke_test(db_path: Path | None = None) -> tuple[int, dict[str, Any]]:
     """Verify bundled resources, SQLite store, audio stack, and optional AI runtime."""
+    from audiosearch.browser.reaper_setup import find_bundled_spot_script
     from audiosearch.library.store import LibraryStore
 
     resolved_db = Path(db_path) if db_path is not None else default_db_path()
@@ -146,11 +149,14 @@ def _has_lingering_exit_blockers(window: Any | None = None) -> bool:
     """Return True if background threads or Qt pool workers would stall interpreter exit."""
     if window is not None and bool(getattr(window, "has_lingering_workers", False)):
         return True
-    try:
-        if QThreadPool.globalInstance().activeThreadCount() > 0:
-            return True
-    except Exception:
-        pass
+    if "PySide6.QtCore" in sys.modules:
+        try:
+            from PySide6.QtCore import QThreadPool
+
+            if QThreadPool.globalInstance().activeThreadCount() > 0:
+                return True
+        except Exception:
+            pass
     main_th = threading.main_thread()
     for th in threading.enumerate():
         if th is main_th or not th.is_alive():
@@ -169,23 +175,73 @@ def launch_browser(
     add_root: Path | None = None,
     argv: list[str] | None = None,
     fast_exit_if_lingering: bool = True,
+    single_instance: bool = True,
+    startup_profiler: StartupProfiler | None = None,
 ) -> int:
-    resolved_db = Path(db_path) if db_path is not None else default_db_path()
+    resolved_db = Path(db_path).resolve() if db_path is not None else default_db_path().resolve()
+    profiler = startup_profiler or StartupProfiler(
+        log_path=resolved_db.parent / "logs" / STARTUP_LOG_FILENAME,
+        enabled=not bool(sys.modules.get("pytest")),
+    )
+    profiler.set_log_path(resolved_db.parent / "logs" / STARTUP_LOG_FILENAME)
+    profiler.mark("launch_enter")
+
+    guard: SingleInstanceGuard | None = None
+    if single_instance:
+        guard = SingleInstanceGuard(resolved_db)
+        if not guard.try_acquire():
+            notify_existing_instance(resolved_db, add_root=add_root)
+            return 0
+    profiler.mark("single_instance_ok")
+
     log_path = resolved_db.parent / "logs" / "browser-crash.log"
     cleanup = _install_crash_logging(log_path)
-    window: BrowserWindow | None = None
+    window: Any | None = None
     force_exit = False
     rc = 0
     try:
+        from PySide6.QtCore import QObject, Signal
+
+        from audiosearch.browser.main_window import BrowserWindow, create_app
+
+        profiler.mark("import_main_window")
         app = create_app(argv)
-        window = BrowserWindow(db_path=resolved_db)
+        profiler.mark("create_app")
+        window = BrowserWindow(db_path=resolved_db, startup_profiler=profiler)
+
+        class _ActivateBridge(QObject):
+            activated = Signal(object)
+
+        activate_bridge = _ActivateBridge(window)
+
+        def _handle_activate(payload: object) -> None:
+            if window is None or getattr(window, "_closing", False):
+                return
+            window.bring_to_front()
+            if isinstance(payload, dict):
+                raw_root = str(payload.get("add_root") or "").strip()
+                if raw_root:
+                    window.add_and_scan_root(Path(raw_root))
+
+        activate_bridge.activated.connect(_handle_activate)
         window.show()
+        if guard is not None:
+            try:
+                hwnd = int(window.winId()) if sys.platform == "win32" else 0
+            except Exception:
+                hwnd = 0
+            guard.register_window(
+                hwnd=hwnd,
+                on_activate=lambda payload: activate_bridge.activated.emit(payload),
+            )
         if add_root is not None:
             window.add_and_scan_root(add_root)
         rc = int(app.exec())
         force_exit = bool(fast_exit_if_lingering and _has_lingering_exit_blockers(window))
         return rc
     finally:
+        if guard is not None:
+            guard.release()
         cleanup()
         if force_exit:
             for stream in (sys.stdout, sys.stderr):
@@ -200,10 +256,12 @@ def launch_browser(
 def main(argv: list[str] | None = None) -> int:
     eff_argv = list(sys.argv[1:] if argv is None else argv)
     if eff_argv and eff_argv[0] == "--worker-daemon":
+        restore_patch_boot_sentinel_if_pending()
         from audiosearch.agent.ipc_worker import run_headless_worker_cli
 
         return run_headless_worker_cli(eff_argv[1:])
     if len(eff_argv) >= 3 and eff_argv[0] == "--cli-redirect":
+        restore_patch_boot_sentinel_if_pending()
         out_p, err_p = Path(eff_argv[1]), Path(eff_argv[2])
         from whistle_cli.cli import main as whistle_cli_main
 
@@ -233,6 +291,7 @@ def main(argv: list[str] | None = None) -> int:
         db_path = default_db_path()
 
     if args.smoke_test:
+        restore_patch_boot_sentinel_if_pending()
         code, report = run_smoke_test(db_path)
         print(json.dumps(report, ensure_ascii=False))
         return code

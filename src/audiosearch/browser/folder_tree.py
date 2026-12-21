@@ -373,7 +373,7 @@ class FolderTree(QTreeWidget):
     removeRootRequested = Signal(int)  # root_id
     relocateRootRequested = Signal(int)  # root_id
     relocateFolderRequested = Signal(int, int)  # (root_id, folder_id)
-    refreshOnlineRequested = Signal(object)  # root_id | None
+    refreshOnlineRequested = Signal(object, str)  # (root_id | None, folder_rel_path)
     addFolderToCollectionRequested = Signal(int, int, object, str, str)  # (collection_id, root_id, folder_id, rel_path, label)
     createCollectionRequested = Signal()
     renameCollectionRequested = Signal(int)
@@ -1753,6 +1753,15 @@ class FolderTree(QTreeWidget):
         expand_all_act.triggered.connect(lambda _c=False: self.expand_all_collections())
         menu.addAction(expand_all_act)
 
+    @staticmethod
+    def _open_in_explorer(full_path: str) -> None:
+        if not full_path or not safe_path_exists(full_path):
+            return
+        try:
+            os.startfile(full_path)  # noqa: S606
+        except OSError:
+            pass
+
     # -- Context menu ------------------------------------------------------
     def _on_context_menu(self, pos) -> None:
         item = self.itemAt(pos)
@@ -1787,9 +1796,9 @@ class FolderTree(QTreeWidget):
         if kind == KIND_COLLECTION_FOLDER:
             cf_id = int(item.data(0, _CF_ID_ROLE))
             full_path = str(item.data(0, _FULL_PATH_ROLE) or "")
-            if full_path and safe_path_exists(full_path):
+            if full_path and not self.is_item_offline(item):
                 open_act = QAction("在资源管理器中打开", menu)
-                open_act.triggered.connect(lambda _c=False, p=full_path: os.startfile(p))  # noqa: S606
+                open_act.triggered.connect(lambda _c=False, p=full_path: self._open_in_explorer(p))
                 menu.addAction(open_act)
             rm_act = QAction("从合集移出此目录", menu)
             rm_act.triggered.connect(
@@ -1808,9 +1817,9 @@ class FolderTree(QTreeWidget):
         rel_path = str(item.data(0, _REL_PATH_ROLE) or "")
         folder_label = str(item.data(0, Qt.ItemDataRole.DisplayRole) or "")
 
-        if full_path and safe_path_exists(full_path):
+        if full_path and not self.is_item_offline(item):
             open_act = QAction("在资源管理器中打开", menu)
-            open_act.triggered.connect(lambda _c=False, p=full_path: os.startfile(p))  # noqa: S606
+            open_act.triggered.connect(lambda _c=False, p=full_path: self._open_in_explorer(p))
             menu.addAction(open_act)
 
         add_coll_menu = menu.addMenu("加入合集分组")
@@ -1834,8 +1843,9 @@ class FolderTree(QTreeWidget):
 
         menu.addSeparator()
         refresh_act = QAction("刷新在线状态", menu)
+        refresh_rel = rel_path if kind == _KIND_FOLDER else ""
         refresh_act.triggered.connect(
-            lambda _c=False, rid=root_id: self.refreshOnlineRequested.emit(rid)
+            lambda _c=False, rid=root_id, rp=refresh_rel: self.refreshOnlineRequested.emit(rid, rp)
         )
         menu.addAction(refresh_act)
 
