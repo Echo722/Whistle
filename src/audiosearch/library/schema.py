@@ -25,7 +25,8 @@ CREATE TABLE IF NOT EXISTS roots (
     last_scan_at REAL,
     scan_cursor TEXT,
     status TEXT NOT NULL DEFAULT 'idle',
-    sort_order INTEGER NOT NULL DEFAULT 0
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    needs_availability_sync INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS folders (
@@ -301,6 +302,10 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
     if "sort_order" not in root_cols:
         conn.execute(
             "ALTER TABLE roots ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0"
+        )
+    if "needs_availability_sync" not in root_cols:
+        conn.execute(
+            "ALTER TABLE roots ADD COLUMN needs_availability_sync INTEGER NOT NULL DEFAULT 0"
         )
     if user_version < 3:
         conn.execute("PRAGMA user_version = 3")

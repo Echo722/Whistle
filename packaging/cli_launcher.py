@@ -7,16 +7,18 @@ import os
 import sys
 from pathlib import Path
 
-from packaging.launcher import _prepare_patch_sys_path, _rollback_patch_dirs
+from packaging.launcher import _prepare_patch_sys_path
 
 
 def _run_cli_with_patch_fallback() -> int:
     exe_dir = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path.cwd()
-    active_patch = _prepare_patch_sys_path(exe_dir) if getattr(sys, "frozen", False) else None
+    active_patch = (
+        _prepare_patch_sys_path(exe_dir, touch_boot_sentinel=False)
+        if getattr(sys, "frozen", False)
+        else None
+    )
     try:
         from whistle_cli.cli import main
-
-        return main(sys.argv[1:])
     except Exception:
         if active_patch is not None:
             patch_str = str(active_patch)
@@ -30,11 +32,10 @@ def _run_cli_with_patch_fallback() -> int:
             ]:
                 sys.modules.pop(mod_name, None)
             os.environ.pop("WHISTLE_PATCH_DIR", None)
-            _rollback_patch_dirs(exe_dir)
             from whistle_cli.cli import main
-
-            return main(sys.argv[1:])
-        raise
+        else:
+            raise
+    return main(sys.argv[1:])
 
 
 if __name__ == "__main__":

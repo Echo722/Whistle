@@ -14,6 +14,7 @@ import threading
 import time
 import traceback
 import uuid
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -285,18 +286,33 @@ class WhistleIpcServer:
         finally:
             self._remove_own_heartbeat()
 
-    def start_background(self) -> threading.Thread:
+    def start_background(
+        self,
+        *,
+        wait_ready: bool = True,
+        pre_start: Callable[[], None] | None = None,
+    ) -> threading.Thread:
         if self._thread is not None and self._thread.is_alive():
             return self._thread
         self._stop_event.clear()
         self._ready_event.clear()
+
+        def _entry() -> None:
+            if pre_start is not None:
+                try:
+                    pre_start()
+                except Exception:
+                    pass
+            self.serve_forever()
+
         self._thread = threading.Thread(
-            target=self.serve_forever,
+            target=_entry,
             name="WhistleAgentIpcServer",
             daemon=True,
         )
         self._thread.start()
-        self._ready_event.wait(timeout=2.0)
+        if wait_ready:
+            self._ready_event.wait(timeout=2.0)
         return self._thread
 
     def begin_shutdown(self) -> threading.Thread | None:
