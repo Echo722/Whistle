@@ -580,9 +580,7 @@ def test_browser_entrypoint_lazy_import_skips_gui_stack_and_cli_launcher_preserv
     )
     assert proc.returncode == 0, proc.stdout + "\n" + proc.stderr
 
-    # 2. cli_launcher must activate app_patch without flipping .boot_attempt or rolling back on CLI errors
-    launcher_mod = _load_launcher_module("whistle_launcher_for_cli_test")
-    monkeypatch.setitem(sys.modules, "packaging.launcher", launcher_mod)
+    # 2. cli_launcher must activate app_patch without touching .boot_attempt or importing packaging.launcher
     cli_launcher_path = Path(__file__).resolve().parents[2] / "packaging" / "cli_launcher.py"
     spec = importlib.util.spec_from_file_location("whistle_cli_launcher_test", str(cli_launcher_path))
     assert spec is not None and spec.loader is not None
