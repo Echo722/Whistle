@@ -444,33 +444,78 @@ def _resolve_profile_for_dir(
 
 
 def _build_portable_cmd_shim(runner_exe: Path) -> str:
-    """Build a Windows ``.cmd`` shim with GUID temps, spaces, ``$``, ``-``, stdin & UTF-8."""
+    """Build a fast Windows ``.cmd`` shim with atomic temp dir, safe stdin & UTF-8."""
     escaped_runner = str(runner_exe).replace("%", "%%")
     invoke_prefix = "call " if runner_exe.suffix.lower() in (".cmd", ".bat") else ""
-    ps_id_and_stdin = (
-        "$id=[guid]::NewGuid().ToString('N'); "
+    ps_stdin_copy = (
         "if ([Console]::IsInputRedirected) { "
-        "$p=Join-Path $env:TEMP ('wcli-in-' + $id + '.bin'); "
-        "$fs=[IO.File]::Create($p); "
-        "try { [Console]::OpenStandardInput().CopyTo($fs) } finally { $fs.Dispose() } }; "
-        "Write-Output $id"
+        "$fs=[IO.File]::Create($env:WCLI_IN); "
+        "try { [Console]::OpenStandardInput().CopyTo($fs) } finally { $fs.Dispose() } }"
     )
     lines = [
         "@echo off",
-        "setlocal",
+        "setlocal DisableDelayedExpansion",
         "chcp 65001 >nul 2>nul",
         f'set "WCLI_RUNNER={escaped_runner}"',
         'set "WHISTLE_CLI_STDIN_FILE="',
-        'set "WCLI_ID="',
+        'set "WCLI_STDIN=0"',
+        'set "WCLI_PREV_AF=0"',
+        ":wcli_argloop",
+        'set "WCLI_ARG="',
+        "set WCLI_ARG=%1",
+        "if not defined WCLI_ARG goto :wcli_argdone",
+        "setlocal EnableDelayedExpansion",
+        'set "WCLI_NEXT_AF=0"',
+        'set "WCLI_HIT=0"',
+        'set "WCLI_STOP=0"',
+        'if "!WCLI_ARG!"=="--" set "WCLI_STOP=1"',
+        'if "!WCLI_ARG!"==""--"" set "WCLI_STOP=1"',
+        'if "!WCLI_PREV_AF!"=="1" (',
+        '  if "!WCLI_ARG!"=="-" set "WCLI_HIT=1"',
+        '  if "!WCLI_ARG!"==""-"" set "WCLI_HIT=1"',
+        ")",
+        'if "!WCLI_ARG!"=="--args-file" set "WCLI_NEXT_AF=1"',
+        'if "!WCLI_ARG!"==""--args-file"" set "WCLI_NEXT_AF=1"',
+        'if "!WCLI_ARG!"==""--args-file=-"" set "WCLI_HIT=1"',
+        'for /f "tokens=1-3" %%A in ("!WCLI_STOP! !WCLI_NEXT_AF! !WCLI_HIT!") do (',
+        "  endlocal",
+        '  if "%%C"=="1" (',
+        '    set "WCLI_STDIN=1"',
+        "    goto :wcli_argdone",
+        "  )",
+        '  if "%%A"=="1" goto :wcli_argdone',
+        '  set "WCLI_PREV_AF=%%B"',
+        ")",
+        "shift",
+        "goto :wcli_argloop",
+        ":wcli_argdone",
+        'set "WCLI_TMP=%TEMP%"',
+        'if not defined WCLI_TMP set "WCLI_TMP=%TMP%"',
+        'if not defined WCLI_TMP set "WCLI_TMP=."',
+        'set "WCLI_T=%TIME::=%"',
+        'set "WCLI_T=%WCLI_T:.=%"',
+        'set "WCLI_T=%WCLI_T:,=%"',
+        'set "WCLI_T=%WCLI_T:/=%"',
+        'set "WCLI_T=%WCLI_T: =0%"',
+        'set "WCLI_DIR="',
+        "set /a WCLI_N=0",
+        ":wcli_mkd",
+        "set /a WCLI_N+=1",
+        'set "WCLI_ID=%WCLI_T%-%RANDOM%-%WCLI_N%"',
+        'set "WCLI_CAND=%WCLI_TMP%\\wcli-%WCLI_ID%"',
+        'mkdir "%WCLI_CAND%" 2>nul && goto :wcli_gotd',
+        "if %WCLI_N% lss 256 goto :wcli_mkd",
+        "exit /b 1",
+        ":wcli_gotd",
+        'set "WCLI_DIR=%WCLI_CAND%"',
+        'set "WCLI_OUT=%WCLI_DIR%\\wcli-out-%WCLI_ID%.txt"',
+        'set "WCLI_ERR=%WCLI_DIR%\\wcli-err-%WCLI_ID%.txt"',
+        'set "WCLI_IN=%WCLI_DIR%\\wcli-in-%WCLI_ID%.bin"',
         (
-            'for /f "usebackq delims=" %%G in (`'
+            'if "%WCLI_STDIN%"=="1" '
             "powershell -NoProfile -ExecutionPolicy Bypass -Command "
-            f'"{ps_id_and_stdin}"`) do set "WCLI_ID=%%G"'
+            f'"{ps_stdin_copy}"'
         ),
-        'if not defined WCLI_ID set "WCLI_ID=%RANDOM%_%RANDOM%_%RANDOM%"',
-        'set "WCLI_OUT=%TEMP%\\wcli-out-%WCLI_ID%.txt"',
-        'set "WCLI_ERR=%TEMP%\\wcli-err-%WCLI_ID%.txt"',
-        'set "WCLI_IN=%TEMP%\\wcli-in-%WCLI_ID%.bin"',
         'if exist "%WCLI_IN%" set "WHISTLE_CLI_STDIN_FILE=%WCLI_IN%"',
         'set "PYTHONUTF8=1"',
         'set "PYTHONIOENCODING=utf-8"',
@@ -478,7 +523,7 @@ def _build_portable_cmd_shim(runner_exe: Path) -> str:
         'set "WCLI_RC=%ERRORLEVEL%"',
         'if exist "%WCLI_OUT%" type "%WCLI_OUT%"',
         'if exist "%WCLI_ERR%" type "%WCLI_ERR%" 1>&2',
-        'del /f /q "%WCLI_OUT%" "%WCLI_ERR%" "%WCLI_IN%" >nul 2>nul',
+        'rd /s /q "%WCLI_DIR%" >nul 2>nul',
         "exit /b %WCLI_RC%",
     ]
     return "\r\n".join(lines) + "\r\n"
@@ -516,6 +561,16 @@ def _build_portable_ps1_shim(runner_exe: Path) -> str:
         '$err = Join-Path $env:TEMP "wcli-err-$id.txt"',
         "$inFile = $null",
         "$utf8NoBom = New-Object System.Text.UTF8Encoding($false)",
+        "$wantsStdin = $false",
+        "for ($i = 0; $i -lt $args.Count; $i++) {",
+        "  $tok = [string]$args[$i]",
+        '  if ($tok -ceq "--") { break }',
+        '  if ($tok -ceq "--args-file=-") { $wantsStdin = $true; break }',
+        (
+            '  if ($tok -ceq "--args-file" -and ($i + 1) -lt $args.Count '
+            '-and ([string]$args[$i + 1]) -ceq "-") { $wantsStdin = $true; break }'
+        ),
+        "}",
         "try {",
         "  $psi = New-Object System.Diagnostics.ProcessStartInfo",
         "  $psi.FileName = $runner",
@@ -528,13 +583,17 @@ def _build_portable_ps1_shim(runner_exe: Path) -> str:
         '  $psi.EnvironmentVariables["PYTHONUTF8"] = "1"',
         '  $psi.EnvironmentVariables["PYTHONIOENCODING"] = "utf-8"',
         '  [void]$psi.EnvironmentVariables.Remove("WHISTLE_CLI_STDIN_FILE")',
-        "  if ($MyInvocation.ExpectingInput) {",
+        (
+            "  $isPsPipeline = $MyInvocation.ExpectingInput "
+            "-and -not [string]::IsNullOrEmpty($MyInvocation.Line)"
+        ),
+        "  if ($isPsPipeline) {",
         '    $inFile = Join-Path $env:TEMP "wcli-in-$id.bin"',
-        "    $piped = @($input)",
+        "    $piped = @(Get-Variable -Name input -ValueOnly)",
         '    $joined = ($piped | ForEach-Object { [string]$_ }) -join "`n"',
         "    [IO.File]::WriteAllText($inFile, $joined, $utf8NoBom)",
         '    $psi.EnvironmentVariables["WHISTLE_CLI_STDIN_FILE"] = $inFile',
-        "  } elseif ([Console]::IsInputRedirected) {",
+        "  } elseif ($wantsStdin -and [Console]::IsInputRedirected) {",
         '    $inFile = Join-Path $env:TEMP "wcli-in-$id.bin"',
         "    $inStream = [Console]::OpenStandardInput()",
         "    $fs = [IO.File]::Create($inFile)",

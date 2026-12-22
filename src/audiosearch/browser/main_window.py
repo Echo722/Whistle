@@ -4693,6 +4693,12 @@ class BrowserWindow(QMainWindow):
 
     @Slot(str)
     def _apply_cuda_upgrade_and_restart(self, script_path: str) -> None:
+        if self._active_write_back_threads():
+            self.statusBar().showMessage(
+                "正在执行元数据写回或撤销，请等待完成后再重启应用。",
+                5000,
+            )
+            return
         from audiosearch.browser.cuda_updater import launch_apply_cuda_script
 
         self._flush_saved_settings()
@@ -4710,24 +4716,25 @@ class BrowserWindow(QMainWindow):
 
     @Slot()
     def _restart_application(self) -> None:
+        if self._active_write_back_threads():
+            self.statusBar().showMessage(
+                "正在执行元数据写回或撤销，请等待完成后再重启应用。",
+                5000,
+            )
+            return
         self._flush_saved_settings()
         cli_args = _strip_one_shot_cli_args(list(sys.argv[1:]))
         if is_frozen():
             cmd = [sys.executable, *cli_args]
         else:
             cmd = [sys.executable, "-m", "audiosearch.browser", *cli_args]
-        released = False
+        helper_cmd, popen_kwargs = _build_delayed_restart_command(os.getpid(), cmd)
+        subprocess.Popen(helper_cmd, **popen_kwargs)  # noqa: S603
         if self._on_before_restart is not None:
             try:
                 self._on_before_restart()
-                released = True
             except Exception:
-                released = False
-        if released:
-            subprocess.Popen(cmd)  # noqa: S603
-        else:
-            helper_cmd, popen_kwargs = _build_delayed_restart_command(os.getpid(), cmd)
-            subprocess.Popen(helper_cmd, **popen_kwargs)  # noqa: S603
+                pass
         self.close()
         app = QApplication.instance()
         if app is not None:
@@ -7362,10 +7369,25 @@ class BrowserWindow(QMainWindow):
         ]
         self._external_worker_threads.append(thread)
 
+    def _active_write_back_threads(self) -> list[threading.Thread]:
+        """Return live R5 metadata write-back or undo threads (excludes read-only preview)."""
+        return [
+            th
+            for th in self._external_worker_threads
+            if th.is_alive() and th.name in ("WhistleWriteBack", "WhistleUndoWriteBack")
+        ]
+
     # -- Shutdown ----------------------------------------------------------
     def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
         if self._closing:
             event.accept()
+            return
+        if self._active_write_back_threads():
+            event.ignore()
+            self.statusBar().showMessage(
+                "正在执行元数据写回或撤销，请等待当前操作完成后再关闭窗口。",
+                5000,
+            )
             return
         self._closing = True
         self._closing_event.set()
@@ -7418,7 +7440,12 @@ class BrowserWindow(QMainWindow):
         db_thread = self._db_worker.begin_shutdown()
         table_threads = self.table_model.begin_shutdown()
         thumb_threads = self.thumbnail_manager.begin_shutdown()
-        self.store.interrupt_all()
+        protected_write_tids: set[int] = {
+            int(th.ident)
+            for th in self._active_write_back_threads()
+            if th.ident is not None
+        }
+        self.store.interrupt_all(skip_thread_ids=protected_write_tids or None)
         with self._ai_init_lock:
             idx_for_interrupt = self._ai_index
         if (
@@ -7473,15 +7500,30 @@ class BrowserWindow(QMainWindow):
             rem = max(0.0, deadline - time.monotonic())
             ai_worker_thread.join(timeout=rem)
 
+        # Defense-in-depth: wait gracefully for any unexpected R5 write-back/undo thread.
+        write_grace_deadline = time.monotonic() + 1.5
+        for th in self._active_write_back_threads():
+            if th.is_alive():
+                rem = max(0.0, write_grace_deadline - time.monotonic())
+                th.join(timeout=rem)
+
+        active_write_tids: set[int] = {
+            int(th.ident)
+            for th in self._active_write_back_threads()
+            if th.ident is not None
+        }
         all_threads = list(fast_threads)
         if ai_worker_thread is not None and id(ai_worker_thread) not in seen_threads:
             all_threads.append(ai_worker_thread)
         lingering_tids: set[int] = {
             int(th.ident)
             for th in all_threads
-            if th.is_alive() and th.ident is not None
+            if th.is_alive()
+            and th.ident is not None
+            and int(th.ident) not in active_write_tids
         }
-        self._has_lingering_workers = bool(lingering_tids)
+        skip_close_tids = lingering_tids | active_write_tids
+        self._has_lingering_workers = bool(lingering_tids) and not active_write_tids
 
         # Phase 3: close shared AI encoders & SQLite connections safely.
         ai_threads_lingering = any(
@@ -7495,11 +7537,11 @@ class BrowserWindow(QMainWindow):
             idx_to_close = self._ai_index
         if self._ai_owns_index and idx_to_close is not None and hasattr(idx_to_close, "close"):
             try:
-                idx_to_close.close(skip_thread_ids=lingering_tids)
+                idx_to_close.close(skip_thread_ids=skip_close_tids)
             except TypeError:
-                if not lingering_tids:
+                if not skip_close_tids:
                     idx_to_close.close()
-        self.store.close(skip_thread_ids=lingering_tids)
+        self.store.close(skip_thread_ids=skip_close_tids)
 
         event.accept()
         super().closeEvent(event)

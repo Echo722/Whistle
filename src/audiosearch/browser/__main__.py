@@ -164,8 +164,24 @@ def run_smoke_test(db_path: Path | None = None) -> tuple[int, dict[str, Any]]:
     return (0 if core_all_ok else 1), report
 
 
+_CRITICAL_WRITE_THREAD_NAMES = frozenset({"WhistleWriteBack", "WhistleUndoWriteBack"})
+
+
+def _active_critical_write_threads() -> list[threading.Thread]:
+    main_th = threading.main_thread()
+    return [
+        th
+        for th in threading.enumerate()
+        if th is not main_th
+        and th.is_alive()
+        and str(th.name or "") in _CRITICAL_WRITE_THREAD_NAMES
+    ]
+
+
 def _has_lingering_exit_blockers(window: Any | None = None) -> bool:
     """Return True if background threads or Qt pool workers would stall interpreter exit."""
+    if _active_critical_write_threads():
+        return False
     if window is not None and bool(getattr(window, "has_lingering_workers", False)):
         return True
     if "PySide6.QtCore" in sys.modules:
@@ -261,6 +277,8 @@ def launch_browser(
         if add_root is not None:
             window.add_and_scan_root(add_root)
         rc = int(app.exec())
+        for th in _active_critical_write_threads():
+            th.join()
         force_exit = bool(fast_exit_if_lingering and _has_lingering_exit_blockers(window))
         return rc
     finally:

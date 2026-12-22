@@ -2030,3 +2030,570 @@ def test_verifier_regressions_ps1_pipeline_and_cmd_guid_isolation(tmp_path: Path
     assert p3.returncode == 0, p3.stderr.decode("utf-8", errors="replace")
     d3 = json.loads(p3.stdout.decode("utf-8"))
     assert d3["stdin"] == ""
+
+
+def test_polish_shims_unclosed_stdin_pipe_no_powershell_and_args_file_forms(
+    tmp_path: Path,
+) -> None:
+    if os.name != "nt":
+        pytest.skip("Windows shim verification only")
+
+    runner_dir = tmp_path / "ShimPolish $100 音效"
+    runner_dir.mkdir(parents=True)
+    echo_py = runner_dir / "echo_target.py"
+    echo_py.write_text(
+        "import json, os, sys\n"
+        "from pathlib import Path\n"
+        "assert sys.argv[1] == '--cli-redirect'\n"
+        "out_p, err_p = Path(sys.argv[2]), Path(sys.argv[3])\n"
+        "in_env = os.environ.get('WHISTLE_CLI_STDIN_FILE', '')\n"
+        "stdin_txt = Path(in_env).read_text(encoding='utf-8') if in_env else ''\n"
+        "payload = {\n"
+        "    'args': sys.argv[4:],\n"
+        "    'stdin': stdin_txt,\n"
+        "    'out_name': out_p.name,\n"
+        "    'out_dir': str(out_p.parent),\n"
+        "}\n"
+        "out_p.write_text(json.dumps(payload, ensure_ascii=False) + '\\n', encoding='utf-8')\n"
+        "err_p.write_text('stderr-ok\\n', encoding='utf-8')\n"
+        "sys.exit(0)\n",
+        encoding="utf-8",
+    )
+    runner_cmd = runner_dir / "fake_whistle.cmd"
+    runner_cmd.write_text(
+        f'@echo off\r\nchcp 65001 >nul 2>nul\r\n"{sys.executable}" "{echo_py}" %*\r\n',
+        encoding="utf-8",
+    )
+
+    cmd_shim = tmp_path / "whistle-cli.cmd"
+    cmd_shim.write_text(_build_portable_cmd_shim(runner_cmd), encoding="utf-8")
+    ps_shim = tmp_path / "whistle-cli.ps1"
+    ps_shim.write_text(_build_portable_ps1_shim(runner_cmd), encoding="utf-8-sig")
+
+    # Production portable shims target Whistle.exe (no 'call' second-pass '%' stripping)
+    echo_cmd_esc = str(echo_py).replace("%", "%%")
+    cmd_exe_shim = tmp_path / "whistle-cli-exe.cmd"
+    cmd_exe_shim.write_text(
+        _build_portable_cmd_shim(Path(sys.executable)).replace(
+            "--cli-redirect", f'"{echo_cmd_esc}" --cli-redirect', 1
+        ),
+        encoding="utf-8",
+    )
+    echo_ps_esc = str(echo_py).replace("'", "''")
+    ps_exe_shim = tmp_path / "whistle-cli-exe.ps1"
+    ps_exe_shim.write_text(
+        _build_portable_ps1_shim(Path(sys.executable)).replace(
+            '$allArgs = @("--cli-redirect", $out, $err)',
+            f"$allArgs = @('{echo_ps_esc}', '--cli-redirect', $out, $err)",
+            1,
+        ),
+        encoding="utf-8-sig",
+    )
+
+    # Isolated TEMP dir so we can assert zero leftover wcli-* temp dirs after execution
+    iso_temp = tmp_path / "Iso & Temp! (1)"
+    iso_temp.mkdir()
+    stale_in = tmp_path / "stale_in.txt"
+    stale_in.write_text("STALE_LEAK", encoding="utf-8")
+
+    # Fake powershell.cmd trap at front of PATH to prove normal .cmd call never launches PowerShell
+    trap_dir = tmp_path / "ps_trap_bin"
+    trap_dir.mkdir()
+    trap_flag = tmp_path / "ps_trap_hit.txt"
+    (trap_dir / "powershell.cmd").write_text(
+        '@echo off\r\necho HIT>"%WCLI_TRAP_FLAG%"\r\nexit /b 99\r\n',
+        encoding="utf-8",
+    )
+
+    base_env = dict(os.environ)
+    base_env["TEMP"] = str(iso_temp)
+    base_env["TMP"] = str(iso_temp)
+    base_env["WHISTLE_CLI_STDIN_FILE"] = str(stale_in)
+
+    trap_env = dict(base_env)
+    trap_env["PATH"] = f"{trap_dir}{os.pathsep}{base_env.get('PATH', '')}"
+    trap_env["WCLI_TRAP_FLAG"] = str(trap_flag)
+
+    # 1. .cmd with UNCLOSED stdin=PIPE on normal 'status' exits quickly & never calls PowerShell
+    p_cmd_open = subprocess.Popen(
+        [str(cmd_shim), "status"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=trap_env,
+    )
+    try:
+        assert p_cmd_open.stdin is not None
+        assert p_cmd_open.stdout is not None
+        assert p_cmd_open.stderr is not None
+        rc = p_cmd_open.wait(timeout=10)
+        out_b = p_cmd_open.stdout.read()
+        err_b = p_cmd_open.stderr.read()
+    finally:
+        if p_cmd_open.stdin is not None:
+            p_cmd_open.stdin.close()
+        if p_cmd_open.poll() is None:
+            p_cmd_open.kill()
+            p_cmd_open.wait(timeout=5)
+    assert rc == 0, err_b.decode("utf-8", errors="replace")
+    assert not trap_flag.exists(), "Normal .cmd invocation must not spawn powershell.exe"
+    d_open = json.loads(out_b.decode("utf-8"))
+    assert d_open["args"] == ["status"]
+    assert d_open["stdin"] == ""
+    assert not list(iso_temp.glob("wcli-*"))
+
+    # Verify the trap itself is active when --args-file - IS passed (no false-positive trap)
+    trap_check_temp = tmp_path / "trap_check_temp"
+    trap_check_temp.mkdir()
+    trap_check_env = {**trap_env, "TEMP": str(trap_check_temp), "TMP": str(trap_check_temp)}
+    p_trap_check = subprocess.run(
+        [str(cmd_shim), "search", "--args-file", "-"],
+        input=b"{}",
+        capture_output=True,
+        env=trap_check_env,
+        timeout=15,
+    )
+    assert p_trap_check.returncode == 99
+    assert trap_flag.is_file()
+    trap_flag.unlink()
+
+    # 2. .ps1 with UNCLOSED stdin=PIPE on normal 'status' exits cleanly without blocking
+    p_ps_open = subprocess.Popen(
+        [
+            "powershell",
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(ps_shim),
+            "status",
+        ],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=base_env,
+    )
+    try:
+        assert p_ps_open.stdin is not None
+        assert p_ps_open.stdout is not None
+        assert p_ps_open.stderr is not None
+        rc_ps = p_ps_open.wait(timeout=15)
+        out_ps = p_ps_open.stdout.read()
+        err_ps = p_ps_open.stderr.read()
+    finally:
+        if p_ps_open.stdin is not None:
+            p_ps_open.stdin.close()
+        if p_ps_open.poll() is None:
+            p_ps_open.kill()
+            p_ps_open.wait(timeout=5)
+    assert rc_ps == 0, err_ps.decode("utf-8", errors="replace")
+    d_ps_open = json.loads(out_ps.decode("utf-8"))
+    assert d_ps_open["args"] == ["status"]
+    assert d_ps_open["stdin"] == ""
+
+    # Also verify PowerShell -Command "& ps_shim status" with unclosed stdin=PIPE exits cleanly
+    p_ps_cmd_open = subprocess.Popen(
+        [
+            "powershell",
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            f"& '{ps_shim}' status",
+        ],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=base_env,
+    )
+    try:
+        assert p_ps_cmd_open.stdin is not None
+        assert p_ps_cmd_open.stdout is not None
+        assert p_ps_cmd_open.stderr is not None
+        rc_psc = p_ps_cmd_open.wait(timeout=15)
+        out_psc = p_ps_cmd_open.stdout.read()
+        err_psc = p_ps_cmd_open.stderr.read()
+    finally:
+        if p_ps_cmd_open.stdin is not None:
+            p_ps_cmd_open.stdin.close()
+        if p_ps_cmd_open.poll() is None:
+            p_ps_cmd_open.kill()
+            p_ps_cmd_open.wait(timeout=5)
+    assert rc_psc == 0, err_psc.decode("utf-8", errors="replace")
+    d_psc_open = json.loads(out_psc.decode("utf-8"))
+    assert d_psc_open["args"] == ["status"]
+    assert d_psc_open["stdin"] == ""
+
+    # Also verify PowerShell pipeline with --args-file=- and ConvertFrom-Json
+    ps_pipe_eq = (
+        "[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false); "
+        "$o = ('{\"q\":\"火球\"}' | "
+        f"& '{ps_shim}' search --args-file=-) | ConvertFrom-Json; "
+        "Write-Output ($o | ConvertTo-Json -Compress)"
+    )
+    r_ps_pipe_eq = subprocess.run(
+        ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_pipe_eq],
+        capture_output=True,
+        env=base_env,
+        timeout=20,
+    )
+    assert r_ps_pipe_eq.returncode == 0, r_ps_pipe_eq.stderr.decode("utf-8", errors="replace")
+    d_pipe_eq = json.loads(r_ps_pipe_eq.stdout.decode("utf-8").strip())
+    assert d_pipe_eq["args"] == ["search", "--args-file=-"]
+    assert json.loads(d_pipe_eq["stdin"]) == {"q": "火球"}
+
+    # 3. Both --args-file - and --args-file=- forward UTF-8 stdin on .cmd and .ps1
+    payload_bytes = json.dumps({"query": "火焰爆炸", "limit": 5}, ensure_ascii=False).encode(
+        "utf-8"
+    )
+    for flag_args in (["--args-file", "-"], ["--args-file=-"]):
+        r_cmd = subprocess.run(
+            [str(cmd_exe_shim), "search", "hello & world", "$price", "100%", *flag_args],
+            input=payload_bytes,
+            capture_output=True,
+            env=base_env,
+            timeout=20,
+        )
+        assert r_cmd.returncode == 0, r_cmd.stderr.decode("utf-8", errors="replace")
+        dc = json.loads(r_cmd.stdout.decode("utf-8"))
+        assert dc["args"] == ["search", "hello & world", "$price", "100%", *flag_args]
+        assert json.loads(dc["stdin"]) == {"query": "火焰爆炸", "limit": 5}
+
+        ps_flag_expr = " ".join(f"'{a}'" for a in flag_args)
+        r_ps = subprocess.run(
+            [
+                "powershell",
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+                f"& '{ps_exe_shim}' search 'hello & world' '$price' '100%' {ps_flag_expr}",
+            ],
+            input=payload_bytes,
+            capture_output=True,
+            env=base_env,
+            timeout=20,
+        )
+        assert r_ps.returncode == 0, r_ps.stderr.decode("utf-8", errors="replace")
+        dp = json.loads(r_ps.stdout.decode("utf-8"))
+        assert dp["args"] == ["search", "hello & world", "$price", "100%", *flag_args]
+        assert json.loads(dp["stdin"]) == {"query": "火焰爆炸", "limit": 5}
+
+    # 4. Pure-batch .cmd arg scanner is immune to >35 args, (), !, &, %, "", and '--' terminator
+    many_args = [f"tok{i}" for i in range(36)]
+    p_many = subprocess.Popen(
+        [
+            str(cmd_exe_shim),
+            "search",
+            "hello & world",
+            "a(b)c",
+            "bang!ok!",
+            "100%",
+            *many_args,
+            "--",
+            "--args-file",
+            "-",
+        ],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=trap_env,
+    )
+    try:
+        assert p_many.stdout is not None and p_many.stderr is not None
+        rc_many = p_many.wait(timeout=15)
+        out_many = p_many.stdout.read()
+        err_many = p_many.stderr.read()
+    finally:
+        if p_many.stdin is not None:
+            p_many.stdin.close()
+        if p_many.poll() is None:
+            p_many.kill()
+            p_many.wait(timeout=5)
+    assert rc_many == 0, err_many.decode("utf-8", errors="replace")
+    assert not trap_flag.exists(), "'--' must stop --args-file - scan without spawning PowerShell"
+    dm = json.loads(out_many.decode("utf-8"))
+    assert dm["stdin"] == ""
+    assert dm["args"][:5] == ["search", "hello & world", "a(b)c", "bang!ok!", "100%"]
+
+    # 5. Concurrent same-second pure-batch .cmd runs never collide on atomic temp dirs
+    procs = [
+        subprocess.Popen(
+            [str(cmd_shim), "search", f"item_{i}", "$100"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=trap_env,
+        )
+        for i in range(4)
+    ]
+    outs: list[dict[str, object]] = []
+    try:
+        for idx, p in enumerate(procs):
+            assert p.stdout is not None and p.stderr is not None
+            rc_i = p.wait(timeout=15)
+            out_i = p.stdout.read()
+            err_i = p.stderr.read()
+            assert rc_i == 0, err_i.decode("utf-8", errors="replace")
+            obj_i = json.loads(out_i.decode("utf-8"))
+            assert obj_i["args"] == ["search", f"item_{idx}", "$100"]
+            outs.append(obj_i)
+    finally:
+        for p in procs:
+            if p.stdin is not None:
+                p.stdin.close()
+            if p.poll() is None:
+                p.kill()
+                p.wait(timeout=5)
+    assert len({o["out_dir"] for o in outs}) == 4
+    assert len({o["out_name"] for o in outs}) == 4
+    assert not trap_flag.exists()
+    assert not list(iso_temp.glob("wcli-*"))
+
+
+def test_launcher_double_layer_exception_fallback_remounts_prev_and_builtin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    launcher_mod = _load_script_module(
+        REPO_ROOT / "packaging" / "launcher.py", "launcher_phase5_polish_test"
+    )
+
+    def _write_runnable_patch_zip(
+        out_zip: Path, *, version: str, main_body: str
+    ) -> tuple[str, int]:
+        out_zip.parent.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("audiosearch/__init__.py", f'__version__ = "{version}"\n')
+            zf.writestr("audiosearch/browser/__init__.py", "")
+            zf.writestr("audiosearch/browser/__main__.py", main_body)
+            zf.writestr(
+                "patch_manifest.json",
+                json.dumps({"version": version, "min_runtime_abi": RUNTIME_ABI}),
+            )
+        raw = out_zip.read_bytes()
+        return hashlib.sha256(raw).hexdigest().lower(), len(raw)
+
+    # Built-in fallback package (simulates frozen PYZ v0.4.0)
+    builtin_root = tmp_path / "builtin_pyz"
+    (builtin_root / "audiosearch" / "browser").mkdir(parents=True)
+    (builtin_root / "audiosearch" / "__init__.py").write_text(
+        '__version__ = "0.4.0"\n', encoding="utf-8"
+    )
+    (builtin_root / "audiosearch" / "browser" / "__init__.py").write_text("", encoding="utf-8")
+    (builtin_root / "audiosearch" / "browser" / "__main__.py").write_text(
+        "import json, os\n"
+        "from pathlib import Path\n"
+        "def main(argv):\n"
+        "    log_p = Path(os.environ['WHISTLE_TEST_TRACE'])\n"
+        "    rec = {'ver': '0.4.0', 'patch_env': os.environ.get('WHISTLE_PATCH_DIR', '')}\n"
+        "    with log_p.open('a', encoding='utf-8') as f:\n"
+        "        f.write(json.dumps(rec) + '\\n')\n"
+        "    return 40\n",
+        encoding="utf-8",
+    )
+
+    saved_modules = {
+        k: v
+        for k, v in sys.modules.items()
+        if k in ("audiosearch", "whistle_cli")
+        or k.startswith(("audiosearch.", "whistle_cli."))
+    }
+    saved_path = list(sys.path)
+    saved_cache = dict(sys.path_importer_cache)
+    monkeypatch.setattr(launcher_mod, "_acquire_gui_mutex_early", lambda *_a, **_kw: True)
+
+    try:
+        # Case A: v0.4.2 raises startup Exception -> rolls back to v0.4.1, remounts & runs it!
+        app_a = tmp_path / "AppFallbackPrev"
+        fake_exe_a = app_a / "Whistle.exe"
+        fake_exe_a.parent.mkdir(parents=True)
+        fake_exe_a.write_bytes(b"")
+        trace_a = tmp_path / "trace_a.jsonl"
+        monkeypatch.setenv("WHISTLE_TEST_TRACE", str(trace_a))
+
+        z_prev_ok = tmp_path / "v041_ok.zip"
+        s1, sz1 = _write_runnable_patch_zip(
+            z_prev_ok,
+            version="0.4.1",
+            main_body=(
+                "import json, os\n"
+                "from pathlib import Path\n"
+                "def main(argv):\n"
+                "    pdir = os.environ.get('WHISTLE_PATCH_DIR', '')\n"
+                "    mver = json.loads((Path(pdir) / 'patch_manifest.json').read_text("
+                "encoding='utf-8'))['version'] if pdir else ''\n"
+                "    rec = {'ver': '0.4.1', 'patch_env': pdir, 'manifest_ver': mver}\n"
+                "    p = Path(os.environ['WHISTLE_TEST_TRACE'])\n"
+                "    with p.open('a', encoding='utf-8') as f:\n"
+                "        f.write(json.dumps(rec) + '\\n')\n"
+                "    os.environ['WHISTLE_BOOT_HEALTHY'] = '1'\n"
+                "    return 41\n"
+            ),
+        )
+        apply_patch_zip(
+            z_prev_ok,
+            UpdateManifest("0.4.1", RUNTIME_ABI, "", s1, sz1, "", "", ""),
+            app_root=app_a,
+        )
+        # Simulate v0.4.1 having previously booted healthy (sentinel deleted)
+        (app_a / "app_patch" / ".boot_attempt").unlink(missing_ok=True)
+
+        z_bad_top = tmp_path / "v042_bad.zip"
+        s2, sz2 = _write_runnable_patch_zip(
+            z_bad_top,
+            version="0.4.2",
+            main_body=(
+                "import json, os\n"
+                "from pathlib import Path\n"
+                "def main(argv):\n"
+                "    rec = {'ver': '0.4.2', 'patch_env': os.environ.get('WHISTLE_PATCH_DIR', '')}\n"
+                "    p = Path(os.environ['WHISTLE_TEST_TRACE'])\n"
+                "    with p.open('a', encoding='utf-8') as f:\n"
+                "        f.write(json.dumps(rec) + '\\n')\n"
+                "    raise ImportError('v0.4.2 startup boom')\n"
+            ),
+        )
+        apply_patch_zip(
+            z_bad_top,
+            UpdateManifest("0.4.2", RUNTIME_ABI, "", s2, sz2, "", "", ""),
+            app_root=app_a,
+        )
+
+        sys.path[:] = [str(builtin_root), *saved_path]
+        for k in list(sys.modules):
+            if k in ("audiosearch", "whistle_cli") or k.startswith(
+                ("audiosearch.", "whistle_cli.")
+            ):
+                sys.modules.pop(k, None)
+        importlib.invalidate_caches()
+        monkeypatch.setattr(sys, "frozen", True, raising=False)
+        monkeypatch.setattr(sys, "executable", str(fake_exe_a))
+
+        rc_a = launcher_mod._run_with_patch_fallback(["--db", str(tmp_path / "a.sqlite3")])
+        assert rc_a == 41
+        rows_a = [json.loads(line) for line in trace_a.read_text(encoding="utf-8").splitlines()]
+        assert [r["ver"] for r in rows_a] == ["0.4.2", "0.4.1"]
+        assert rows_a[1]["patch_env"] == str(app_a / "app_patch")
+        assert rows_a[1]["manifest_ver"] == "0.4.1"
+        assert os.environ.get("WHISTLE_PATCH_DIR") == str(app_a / "app_patch")
+        assert not (app_a / "app_patch.prev").exists()
+        assert (
+            json.loads(
+                (app_a / "app_patch.failed" / "patch_manifest.json").read_text(encoding="utf-8")
+            )["version"]
+            == "0.4.2"
+        )
+        assert effective_version(None) == "0.4.1"
+        assert effective_version(app_a) == "0.4.1"
+
+        # Case B: BOTH v0.4.2 AND restored v0.4.1 raise startup Exception -> falls back to builtin
+        app_b = tmp_path / "AppFallbackBuiltin"
+        fake_exe_b = app_b / "Whistle.exe"
+        fake_exe_b.parent.mkdir(parents=True)
+        fake_exe_b.write_bytes(b"")
+        trace_b = tmp_path / "trace_b.jsonl"
+        monkeypatch.setenv("WHISTLE_TEST_TRACE", str(trace_b))
+
+        z_prev_bad = tmp_path / "v041_bad.zip"
+        sb1, szb1 = _write_runnable_patch_zip(
+            z_prev_bad,
+            version="0.4.1",
+            main_body=(
+                "import json, os\n"
+                "from pathlib import Path\n"
+                "def main(argv):\n"
+                "    rec = {'ver': '0.4.1', 'patch_env': os.environ.get('WHISTLE_PATCH_DIR', '')}\n"
+                "    p = Path(os.environ['WHISTLE_TEST_TRACE'])\n"
+                "    with p.open('a', encoding='utf-8') as f:\n"
+                "        f.write(json.dumps(rec) + '\\n')\n"
+                "    raise RuntimeError('v0.4.1 startup boom')\n"
+            ),
+        )
+        apply_patch_zip(
+            z_prev_bad,
+            UpdateManifest("0.4.1", RUNTIME_ABI, "", sb1, szb1, "", "", ""),
+            app_root=app_b,
+        )
+        apply_patch_zip(
+            z_bad_top,
+            UpdateManifest("0.4.2", RUNTIME_ABI, "", s2, sz2, "", "", ""),
+            app_root=app_b,
+        )
+
+        sys.path[:] = [str(builtin_root), *saved_path]
+        for k in list(sys.modules):
+            if k in ("audiosearch", "whistle_cli") or k.startswith(
+                ("audiosearch.", "whistle_cli.")
+            ):
+                sys.modules.pop(k, None)
+        importlib.invalidate_caches()
+        monkeypatch.setattr(sys, "executable", str(fake_exe_b))
+
+        rc_b = launcher_mod._run_with_patch_fallback(["--db", str(tmp_path / "b.sqlite3")])
+        assert rc_b == 40
+        rows_b = [json.loads(line) for line in trace_b.read_text(encoding="utf-8").splitlines()]
+        assert [r["ver"] for r in rows_b] == ["0.4.2", "0.4.1", "0.4.0"]
+        assert rows_b[2]["patch_env"] == ""
+        assert "WHISTLE_PATCH_DIR" not in os.environ
+        assert not (app_b / "app_patch").exists()
+        assert not (app_b / "app_patch.prev").exists()
+        assert (
+            json.loads(
+                (app_b / "app_patch.failed" / "patch_manifest.json").read_text(encoding="utf-8")
+            )["version"]
+            == "0.4.1"
+        )
+        monkeypatch.setattr(updater_mod, "executable_dir", lambda: app_b)
+        assert effective_version(None) == APP_VERSION
+        assert effective_version(app_b) == APP_VERSION
+
+        # Case C: SystemExit(2) inside restored v0.4.1 preserves SystemExit & restores sentinel
+        app_c = tmp_path / "AppFallbackSysExit"
+        fake_exe_c = app_c / "Whistle.exe"
+        fake_exe_c.parent.mkdir(parents=True)
+        fake_exe_c.write_bytes(b"")
+        trace_c = tmp_path / "trace_c.jsonl"
+        monkeypatch.setenv("WHISTLE_TEST_TRACE", str(trace_c))
+
+        z_prev_sysexit = tmp_path / "v041_sysexit.zip"
+        sc1, szc1 = _write_runnable_patch_zip(
+            z_prev_sysexit,
+            version="0.4.1",
+            main_body="def main(argv):\n    raise SystemExit(2)\n",
+        )
+        apply_patch_zip(
+            z_prev_sysexit,
+            UpdateManifest("0.4.1", RUNTIME_ABI, "", sc1, szc1, "", "", ""),
+            app_root=app_c,
+        )
+        apply_patch_zip(
+            z_bad_top,
+            UpdateManifest("0.4.2", RUNTIME_ABI, "", s2, sz2, "", "", ""),
+            app_root=app_c,
+        )
+
+        sys.path[:] = [str(builtin_root), *saved_path]
+        for k in list(sys.modules):
+            if k in ("audiosearch", "whistle_cli") or k.startswith(
+                ("audiosearch.", "whistle_cli.")
+            ):
+                sys.modules.pop(k, None)
+        importlib.invalidate_caches()
+        monkeypatch.setattr(sys, "executable", str(fake_exe_c))
+
+        with pytest.raises(SystemExit) as exc_c:
+            launcher_mod._run_with_patch_fallback(["--db", str(tmp_path / "c.sqlite3")])
+        assert exc_c.value.code == 2
+        assert (app_c / "app_patch" / ".boot_attempt").read_text(encoding="utf-8") == "0"
+        assert effective_version(None) == "0.4.1"
+    finally:
+        sys.path[:] = saved_path
+        sys.path_importer_cache.clear()
+        sys.path_importer_cache.update(saved_cache)
+        for k in list(sys.modules):
+            if k in ("audiosearch", "whistle_cli") or k.startswith(
+                ("audiosearch.", "whistle_cli.")
+            ):
+                sys.modules.pop(k, None)
+        sys.modules.update(saved_modules)
+        importlib.invalidate_caches()

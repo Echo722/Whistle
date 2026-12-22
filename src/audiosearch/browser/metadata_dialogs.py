@@ -777,7 +777,7 @@ class WriteBackDialog(QDialog):
             self._before_disk_write(target_ids)
         self._set_busy(True, total=len(target_ids))
         self.status_label.setText("正在备份并安全写回源文件…")
-        ids_copy = list(self.file_ids) if self.file_ids is not None else None
+        ids_copy = list(target_ids)
 
         def _emit_progress(i: int, t: int, fn: str) -> None:
             try:

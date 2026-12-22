@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import hashlib
+import importlib
 import json
 import multiprocessing
 import os
@@ -443,6 +444,28 @@ def _prepare_patch_sys_path(
     return patch_dir
 
 
+def _clear_patch_import_state(patch_dir: Path | None) -> None:
+    if patch_dir is not None:
+        patch_str = str(patch_dir)
+        while patch_str in sys.path:
+            sys.path.remove(patch_str)
+        patch_prefix = os.path.normcase(patch_str)
+        for cache_key in list(sys.path_importer_cache):
+            norm_key = os.path.normcase(str(cache_key))
+            if norm_key == patch_prefix or norm_key.startswith(patch_prefix + os.sep):
+                sys.path_importer_cache.pop(cache_key, None)
+    for mod_name in [
+        k
+        for k in sys.modules
+        if k in ("audiosearch", "whistle_cli")
+        or k.startswith(("audiosearch.", "whistle_cli."))
+    ]:
+        sys.modules.pop(mod_name, None)
+    importlib.invalidate_caches()
+    os.environ.pop("WHISTLE_PATCH_DIR", None)
+    os.environ.pop("WHISTLE_BOOT_HEALTHY", None)
+
+
 def _run_with_patch_fallback(argv: list[str] | None = None) -> int:
     os.environ["WHISTLE_LAUNCH_MONO"] = str(time.perf_counter())
     os.environ.pop("WHISTLE_PATCH_DIR", None)
@@ -462,38 +485,44 @@ def _run_with_patch_fallback(argv: list[str] | None = None) -> int:
             if getattr(sys, "frozen", False)
             else None
         )
-        try:
-            from audiosearch.browser.__main__ import main
-
-            return main(eff_argv)
-        except SystemExit as exc:
-            if (
-                active_patch is not None
-                and is_gui
-                and os.environ.get("WHISTLE_BOOT_HEALTHY") != "1"
-                and exc.code in (0, 2, None)
-            ):
-                _restore_boot_sentinel_if_owned(active_patch)
-            raise
-        except Exception:
-            boot_healthy = os.environ.get("WHISTLE_BOOT_HEALTHY") == "1"
-            if active_patch is not None and is_gui and not boot_healthy:
-                patch_str = str(active_patch)
-                while patch_str in sys.path:
-                    sys.path.remove(patch_str)
-                for mod_name in [
-                    k
-                    for k in sys.modules
-                    if k in ("audiosearch", "whistle_cli")
-                    or k.startswith(("audiosearch.", "whistle_cli."))
-                ]:
-                    sys.modules.pop(mod_name, None)
-                os.environ.pop("WHISTLE_PATCH_DIR", None)
-                _rollback_patch_dirs(exe_dir)
+        for attempt in range(3):
+            try:
                 from audiosearch.browser.__main__ import main
 
                 return main(eff_argv)
-            raise
+            except SystemExit as exc:
+                if (
+                    active_patch is not None
+                    and is_gui
+                    and os.environ.get("WHISTLE_BOOT_HEALTHY") != "1"
+                    and exc.code in (0, 2, None)
+                ):
+                    _restore_boot_sentinel_if_owned(active_patch)
+                raise
+            except Exception:
+                boot_healthy = os.environ.get("WHISTLE_BOOT_HEALTHY") == "1"
+                if active_patch is None or not is_gui or boot_healthy:
+                    raise
+                _clear_patch_import_state(active_patch)
+                _rollback_patch_dirs(exe_dir)
+                if attempt == 0 and (exe_dir / _PATCH_DIR_NAME).is_dir():
+                    active_patch = _prepare_patch_sys_path(
+                        exe_dir, touch_boot_sentinel=is_gui
+                    )
+                    if (
+                        active_patch is not None
+                        and not (active_patch / _SENTINEL_NAME).is_file()
+                    ):
+                        try:
+                            (active_patch / _SENTINEL_NAME).write_text("1", encoding="utf-8")
+                            (active_patch / _SENTINEL_PID_NAME).write_text(
+                                str(os.getpid()), encoding="utf-8"
+                            )
+                        except OSError:
+                            pass
+                else:
+                    active_patch = None
+        raise RuntimeError("Patch fallback attempts exhausted")
     finally:
         _release_unconsumed_early_mutex()
 

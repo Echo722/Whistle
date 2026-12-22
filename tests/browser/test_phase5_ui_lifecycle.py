@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import sqlite3
 import subprocess
 import sys
@@ -276,11 +277,12 @@ def test_mw1_restart_releases_lock_strips_add_root_and_delayed_fallback(
     )
     monkeypatch.setattr(QApplication, "quit", lambda _self=None: events.append("quit"))
 
+    # Always uses delayed PID-waiting restart helper before on_before_restart & close
     win = BrowserWindow(
         db_path,
         audition=_FakeAudition(),
         spot_client=_FakeSpotClient(),
-        on_before_restart=lambda: events.append("release_lock"),
+        on_before_restart=lambda: events.append("release_lock") or True,
     )
     try:
         _pump(lambda: win.table_model.rowCount() == 1)
@@ -288,13 +290,15 @@ def test_mw1_restart_releases_lock_strips_add_root_and_delayed_fallback(
     finally:
         win.close()
 
-    assert events[:2] == ["release_lock", "popen"]
+    assert events[:3] == ["popen", "release_lock", "quit"]
     assert len(spawned) == 1
-    assert "--add-root" not in spawned[0]
-    assert not any(a.startswith("--add-root=") for a in spawned[0])
-    assert "--db" in spawned[0]
+    assert spawned[0][1] == "-c"
+    assert f"pid = {os.getpid()}" in spawned[0][2]
+    assert "--add-root" not in spawned[0][2]
+    assert "--db" in spawned[0][2]
+    assert "wintypes.HANDLE" in spawned[0][2]
 
-    # Fallback when on_before_restart is None launches PID-waiting helper
+    # When on_before_restart is None, still launches identical PID-waiting helper
     spawned_fb: list[list[str]] = []
     monkeypatch.setattr(
         subprocess,
@@ -314,6 +318,7 @@ def test_mw1_restart_releases_lock_strips_add_root_and_delayed_fallback(
 
     assert len(spawned_fb) == 1
     assert spawned_fb[0][1] == "-c"
+    assert f"pid = {os.getpid()}" in spawned_fb[0][2]
     assert "--add-root" not in spawned_fb[0][2]
     assert "wintypes.HANDLE" in spawned_fb[0][2]
 
@@ -1648,5 +1653,203 @@ def test_csv_multiline_formulas_missing_cols_aliases_and_atomic_tx(
             pass
         # First file's update must have been rolled back!
         assert store.get_canonical_metadata(f1.id)["description"][0] == "line1\nline2"
+    finally:
+        store.close()
+
+
+# ---------------------------------------------------------------------------
+# 15. Polish: R5 write-back/undo closeEvent & restart protection + target_ids
+# ---------------------------------------------------------------------------
+def test_r5_write_back_and_undo_threads_protected_on_close_restart_and_exit(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from audiosearch.browser import __main__ as browser_main_mod
+
+    create_app([])
+    db_path, _, _ = _make_library(tmp_path, ["alpha.wav", "beta.wav"])
+
+    # 1. BrowserWindow.closeEvent & _restart_application block while WriteBack/Undo alive,
+    #    but allow closing while read-only WhistleWritePreview is alive.
+    for thread_name in ("WhistleWriteBack", "WhistleUndoWriteBack"):
+        win = BrowserWindow(
+            db_path, audition=_FakeAudition(), spot_client=_FakeSpotClient()
+        )
+        release_ev = threading.Event()
+        started_ev = threading.Event()
+        spawned: list[object] = []
+        monkeypatch.setattr(
+            subprocess,
+            "Popen",
+            lambda cmd, _box=spawned, **_kw: _box.append(cmd),
+        )
+
+        def _hold_write(
+            s_ev: threading.Event = started_ev,
+            r_ev: threading.Event = release_ev,
+        ) -> None:
+            s_ev.set()
+            r_ev.wait(timeout=5.0)
+
+        th = threading.Thread(target=_hold_write, name=thread_name, daemon=True)
+        th.start()
+        assert started_ev.wait(timeout=2.0)
+        try:
+            _pump(lambda _w=win: _w.table_model.rowCount() == 2)
+            win._register_background_thread(th)
+            assert win._active_write_back_threads() == [th]
+
+            ev = QCloseEvent()
+            win.closeEvent(ev)
+            assert ev.isAccepted() is False
+            assert win._closing is False
+            assert win.store.total_file_count() == 2
+            assert "写回" in win.statusBar().currentMessage()
+
+            # _restart_application must also refuse while active write-back/undo runs
+            win._restart_application()
+            assert spawned == []
+            assert win._closing is False
+
+            # Process-wide exit blocker guard must never allow os._exit while active
+            assert browser_main_mod._has_lingering_exit_blockers(win) is False
+            win._has_lingering_workers = True
+            assert browser_main_mod._has_lingering_exit_blockers(win) is False
+            win._has_lingering_workers = False
+        finally:
+            release_ev.set()
+            th.join(timeout=3.0)
+            win.close()
+        assert win._closing is True
+
+    # Read-only WhistleWritePreview does NOT block closeEvent
+    win_prev = BrowserWindow(
+        db_path, audition=_FakeAudition(), spot_client=_FakeSpotClient()
+    )
+    prev_started = threading.Event()
+    prev_release = threading.Event()
+
+    def _hold_preview() -> None:
+        prev_started.set()
+        prev_release.wait(timeout=2.0)
+
+    th_prev = threading.Thread(
+        target=_hold_preview, name="WhistleWritePreview", daemon=True
+    )
+    th_prev.start()
+    assert prev_started.wait(timeout=2.0)
+    try:
+        _pump(lambda: win_prev.table_model.rowCount() == 2)
+        win_prev._register_background_thread(th_prev)
+        assert win_prev._active_write_back_threads() == []
+        ev_p = QCloseEvent()
+        win_prev.closeEvent(ev_p)
+        assert ev_p.isAccepted() is True
+        assert win_prev._closing is True
+    finally:
+        prev_release.set()
+        th_prev.join(timeout=3.0)
+
+    # 2. Defense-in-depth: store.interrupt_all(skip_thread_ids=...) skips protected TID,
+    #    and unexpected write-back thread late in closeEvent keeps conn & never triggers os._exit.
+    win_def = BrowserWindow(
+        db_path, audition=_FakeAudition(), spot_client=_FakeSpotClient()
+    )
+    _pump(lambda: win_def.table_model.rowCount() == 2)
+    late_started = threading.Event()
+    late_release = threading.Event()
+    late_tid_box: list[int] = []
+    late_ok = False
+
+    def _late_writer() -> None:
+        nonlocal late_ok
+        tid = threading.get_ident()
+        late_tid_box.append(tid)
+        conn_before = win_def.store._conn()
+        assert win_def.store.total_file_count() == 2
+        late_started.set()
+        assert late_release.wait(timeout=5.0)
+        # Must NOT have been interrupted or closed during closeEvent
+        late_ok = (
+            win_def.store._conn() is conn_before
+            and win_def.store.total_file_count() == 2
+        )
+        win_def.store.close_current_thread()
+
+    th_late = threading.Thread(
+        target=_late_writer, name="WhistleWriteBack", daemon=True
+    )
+    orig_flush = win_def._flush_saved_settings
+    interrupt_calls: list[set[int] | None] = []
+    orig_interrupt_all = win_def.store.interrupt_all
+
+    def _spy_interrupt_all(*, skip_thread_ids=None, only_current_thread=False) -> None:
+        interrupt_calls.append(set(skip_thread_ids) if skip_thread_ids else None)
+        orig_interrupt_all(
+            skip_thread_ids=skip_thread_ids,
+            only_current_thread=only_current_thread,
+        )
+
+    def _spawn_late_after_entry_check() -> None:
+        orig_flush()
+        th_late.start()
+        assert late_started.wait(timeout=2.0)
+        win_def._register_background_thread(th_late)
+
+    monkeypatch.setattr(win_def.store, "interrupt_all", _spy_interrupt_all)
+    monkeypatch.setattr(win_def, "_flush_saved_settings", _spawn_late_after_entry_check)
+    try:
+        ev_def = QCloseEvent()
+        win_def.closeEvent(ev_def)
+        assert ev_def.isAccepted() is True
+        wtid = late_tid_box[0]
+        assert interrupt_calls and interrupt_calls[0] == {wtid}
+        assert wtid in {tid for tid, _ in win_def.store._conns}
+        assert win_def.has_lingering_workers is False
+        assert browser_main_mod._has_lingering_exit_blockers(win_def) is False
+    finally:
+        late_release.set()
+        th_late.join(timeout=3.0)
+    assert late_ok is True
+    assert not win_def.store._conns
+
+    # 3. WriteBackDialog._on_execute_write passes exact preview target_ids (not None)
+    store = LibraryStore(db_path)
+    try:
+        recs = store.query_page(offset=0, limit=10)
+        id1, id2 = recs[0].id, recs[1].id
+        store.update_file_metadata(id1, {"description": "first"}, source="user")
+
+        before_ids: list[list[int]] = []
+        exec_ids: list[list[int] | None] = []
+        done_ev = threading.Event()
+
+        def _capture_exec(_s, file_ids, *, on_progress=None):
+            exec_ids.append(list(file_ids) if file_ids is not None else None)
+            done_ev.set()
+            return SimpleNamespace(succeeded=[], failed=[], skipped=[])
+
+        monkeypatch.setattr(
+            "audiosearch.browser.metadata_dialogs.execute_write_back",
+            _capture_exec,
+        )
+        dlg = WriteBackDialog(
+            store,
+            None,
+            before_disk_write=lambda ids: before_ids.append(list(ids)),
+            async_preview=False,
+        )
+        try:
+            # Dirty a second file AFTER preview was computed
+            store.update_file_metadata(id2, {"description": "late"}, source="user")
+            dlg._on_execute_write()
+            assert done_ev.wait(timeout=3.0)
+            if dlg._worker_thread is not None:
+                dlg._worker_thread.join(timeout=3.0)
+            assert before_ids == [[id1]]
+            assert exec_ids == [[id1]]
+        finally:
+            dlg._op_running = False
+            dlg.close()
+            dlg.deleteLater()
     finally:
         store.close()
