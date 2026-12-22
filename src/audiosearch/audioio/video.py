@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
@@ -51,14 +52,34 @@ def _import_av():
 
 
 def _stream_duration_sec(container: Any, stream: Any, av: Any) -> float:
+    if (
+        stream is not None
+        and getattr(stream, "duration", None)
+        and getattr(stream, "time_base", None)
+    ):
+        dur = float(stream.duration * stream.time_base)
+        if math.isfinite(dur) and dur > 0.0:
+            return dur
     if getattr(container, "duration", None):
         dur = float(container.duration) / float(av.time_base)
-        if dur > 0.0:
+        if math.isfinite(dur) and dur > 0.0:
             return dur
-    if stream is not None and getattr(stream, "duration", None) and getattr(stream, "time_base", None):
-        dur = float(stream.duration * stream.time_base)
-        if dur > 0.0:
-            return dur
+    return 0.0
+
+
+def _stream_start_sec(container: Any, stream: Any, av: Any) -> float:
+    if stream is not None:
+        st = getattr(stream, "start_time", None)
+        tb = getattr(stream, "time_base", None)
+        if st is not None and tb is not None:
+            sec = float(st * tb)
+            if math.isfinite(sec):
+                return sec
+    cst = getattr(container, "start_time", None)
+    if cst is not None:
+        sec = float(cst) / float(av.time_base)
+        if math.isfinite(sec):
+            return sec
     return 0.0
 
 
@@ -145,24 +166,33 @@ class PyAvAudioReader:
         except Exception as exc:
             raise DecodeError(f"无法打开视频音轨：{self._path.name}") from exc
 
-        if not self._container.streams.audio:
-            self._container.close()
-            raise UnsupportedFormatError("视频文件不含音轨")
+        try:
+            if not self._container.streams.audio:
+                raise UnsupportedFormatError("视频文件不含音轨")
 
-        self._astream = self._container.streams.audio[0]
-        self._samplerate = max(1, int(getattr(self._astream.codec_context, "sample_rate", 0) or 48000))
-        self._channels = max(1, int(getattr(self._astream.codec_context, "channels", 0) or 2))
-        self._subtype = str(getattr(self._astream.codec_context, "name", "") or "AAC").upper()
-        dur_sec = _stream_duration_sec(self._container, self._astream, av)
-        self._frames = max(0, int(round(dur_sec * self._samplerate)))
+            self._astream = self._container.streams.audio[0]
+            self._samplerate = max(
+                1, int(getattr(self._astream.codec_context, "sample_rate", 0) or 48000)
+            )
+            self._channels = max(
+                1, int(getattr(self._astream.codec_context, "channels", 0) or 2)
+            )
+            self._subtype = str(getattr(self._astream.codec_context, "name", "") or "AAC").upper()
+            dur_sec = _stream_duration_sec(self._container, self._astream, av)
+            self._frames = max(0, int(round(dur_sec * self._samplerate)))
+            self._start_sec = _stream_start_sec(self._container, self._astream, av)
 
-        self._resampler = self._make_resampler()
-        self._packet_iter = self._container.demux(self._astream)
-        self._queue: deque[np.ndarray] = deque()
-        self._queued_frames = 0
-        self._pos = 0
-        self._eof = False
-        self._trim_until_sec: float | None = None
+            self._resampler = self._make_resampler()
+            self._packet_iter = self._container.demux(self._astream)
+            self._queue: deque[np.ndarray] = deque()
+            self._queued_frames = 0
+            self._pos = 0
+            self._eof = False
+            self._trim_until_sec: float | None = None
+            self._last_rel_end_sec: float | None = None
+        except Exception:
+            self.close()
+            raise
 
     def _make_resampler(self):
         return self._av.AudioResampler(
@@ -203,13 +233,30 @@ class PyAvAudioReader:
         self._eof = False
         target_sec = target / float(self._samplerate)
         self._trim_until_sec = target_sec if target > 0 else None
+        self._last_rel_end_sec = None
         self._resampler = self._make_resampler()
         try:
-            self._container.seek(
-                int(target_sec * self._av.time_base),
-                any_frame=False,
-                backward=True,
-            )
+            abs_target_sec = self._start_sec + target_sec
+            tb = getattr(self._astream, "time_base", None)
+            tb_val = float(tb) if tb is not None else 0.0
+            if tb is not None and tb_val > 0.0:
+                stream_start = getattr(self._astream, "start_time", None)
+                if stream_start is not None:
+                    seek_ts = int(stream_start) + int(round(target_sec / tb_val))
+                else:
+                    seek_ts = int(round(abs_target_sec / tb_val))
+                self._container.seek(
+                    seek_ts,
+                    stream=self._astream,
+                    any_frame=False,
+                    backward=True,
+                )
+            else:
+                self._container.seek(
+                    int(round(abs_target_sec * float(self._av.time_base))),
+                    any_frame=False,
+                    backward=True,
+                )
             try:
                 self._astream.codec_context.flush_buffers()
             except Exception:
@@ -220,71 +267,87 @@ class PyAvAudioReader:
             raise DecodeError(f"视频音轨定位失败：{exc}") from exc
         return self._pos
 
-    def _convert_frame(self, aframe: Any) -> np.ndarray:
-        resampled = self._resampler.resample(aframe)
+    def _convert_resampled(
+        self,
+        resampled: Any,
+        *,
+        fallback_pts: int | None = None,
+        fallback_tb: Any = None,
+        is_flush: bool = False,
+    ) -> np.ndarray:
         if not resampled:
             return np.zeros((0, self._channels), dtype=np.float32)
-        if not isinstance(resampled, list):
-            resampled = [resampled]
+        items = resampled if isinstance(resampled, list) else [resampled]
         parts: list[np.ndarray] = []
-        for rf in resampled:
+        for rf in items:
             nd = rf.to_ndarray()
             if nd.size == 0:
                 continue
             if getattr(rf.format, "is_planar", False):
                 arr = np.ascontiguousarray(nd.T, dtype=np.float32)
-            elif nd.ndim == 2:
-                arr = np.ascontiguousarray(nd.reshape(-1, self._channels), dtype=np.float32)
             else:
                 arr = np.ascontiguousarray(nd.reshape(-1, self._channels), dtype=np.float32)
-            if self._trim_until_sec is not None:
-                pts_val = getattr(rf, "pts", None)
-                tb = getattr(rf, "time_base", None) or getattr(self._astream, "time_base", None)
-                if pts_val is not None and tb is not None:
-                    f_start = float(pts_val * tb)
-                    f_end = f_start + arr.shape[0] / float(self._samplerate)
+            pts_val = getattr(rf, "pts", None)
+            tb = getattr(rf, "time_base", None)
+            if pts_val is None and fallback_pts is not None:
+                pts_val = fallback_pts
+                tb = fallback_tb
+            if tb is None:
+                tb = getattr(self._astream, "time_base", None)
+
+            f_start: float | None = None
+            if pts_val is not None and tb is not None:
+                f_start = float(pts_val * tb) - self._start_sec
+            elif is_flush and self._last_rel_end_sec is not None:
+                f_start = self._last_rel_end_sec
+
+            if f_start is not None:
+                f_end = f_start + arr.shape[0] / float(self._samplerate)
+                self._last_rel_end_sec = f_end
+                if self._trim_until_sec is not None:
                     if f_end <= self._trim_until_sec:
                         continue
                     if f_start < self._trim_until_sec:
                         drop = min(
                             arr.shape[0],
-                            max(0, int(round((self._trim_until_sec - f_start) * self._samplerate))),
+                            max(
+                                0,
+                                int(round((self._trim_until_sec - f_start) * self._samplerate)),
+                            ),
                         )
                         arr = arr[drop:]
                     self._trim_until_sec = None
-                else:
-                    self._trim_until_sec = None
+            elif self._trim_until_sec is not None and not is_flush:
+                self._trim_until_sec = None
+
             if arr.shape[0] > 0:
                 parts.append(arr)
         if not parts:
             return np.zeros((0, self._channels), dtype=np.float32)
         return parts[0] if len(parts) == 1 else np.concatenate(parts, axis=0)
 
+    def _convert_frame(self, aframe: Any) -> np.ndarray:
+        resampled = self._resampler.resample(aframe)
+        return self._convert_resampled(
+            resampled,
+            fallback_pts=getattr(aframe, "pts", None),
+            fallback_tb=getattr(aframe, "time_base", None),
+        )
+
     def _fill_until(self, needed: int) -> None:
         while self._queued_frames < needed and not self._eof:
             try:
                 packet = next(self._packet_iter)
             except StopIteration:
-                # Flush buffered resampler tail.
+                # Flush buffered resampler tail using the same trim rules.
                 tail = self._resampler.resample(None)
-                if tail:
-                    items = tail if isinstance(tail, list) else [tail]
-                    for rf in items:
-                        nd = rf.to_ndarray()
-                        if nd.size > 0:
-                            arr = (
-                                np.ascontiguousarray(nd.T, dtype=np.float32)
-                                if getattr(rf.format, "is_planar", False)
-                                else np.ascontiguousarray(nd.reshape(-1, self._channels), dtype=np.float32)
-                            )
-                            if arr.shape[0] > 0:
-                                self._queue.append(arr)
-                                self._queued_frames += int(arr.shape[0])
+                arr = self._convert_resampled(tail, is_flush=True)
+                if arr.shape[0] > 0:
+                    self._queue.append(arr)
+                    self._queued_frames += int(arr.shape[0])
                 self._eof = True
                 break
 
-            if getattr(packet, "dts", None) is None and getattr(packet, "size", 1) == 0:
-                continue
             try:
                 decoded = packet.decode()
             except Exception:

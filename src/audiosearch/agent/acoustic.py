@@ -17,12 +17,42 @@ from typing import Any
 import numpy as np
 
 from audiosearch.audioio.decode import open_audio_file
+from audiosearch.audioio.resample import resample as polyphase_resample
 
 _NOTE_NAMES = ("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
 _EPS = 1e-9
 _INSPECT_CACHE_MAX = 512
 _INSPECT_CACHE_LOCK = threading.Lock()
 _INSPECT_CACHE: OrderedDict[tuple[Any, ...], dict[str, Any]] = OrderedDict()
+
+
+def _safe_is_file(path: Path) -> bool:
+    try:
+        return path.is_file()
+    except OSError:
+        return False
+
+
+def _sanitize_audio(arr: np.ndarray) -> np.ndarray:
+    a = np.asarray(arr, dtype=np.float32)
+    if a.size == 0 or np.all(np.isfinite(a)):
+        return a
+    return np.nan_to_num(a, nan=0.0, posinf=0.0, neginf=0.0, copy=True)
+
+
+def _decimate_for_analysis(
+    seg: np.ndarray, sr: int, *, max_sr: int = 48_000
+) -> tuple[np.ndarray, int]:
+    """Band-limited polyphase decimation to ``<= max_sr`` without ultrasonic aliasing."""
+    if sr <= max_sr or seg.shape[0] < 64:
+        return seg, sr
+    target_sr = sr
+    while target_sr > max_sr and target_sr % 2 == 0:
+        target_sr //= 2
+    if target_sr > max_sr:
+        target_sr = max_sr
+    out = polyphase_resample(seg, sr, target_sr)
+    return np.ascontiguousarray(out, dtype=np.float32), target_sr
 
 
 @dataclass(frozen=True, slots=True)
@@ -82,7 +112,10 @@ class SubTakeMetrics:
 
 
 def _lin_to_db(val: float) -> float:
-    return round(20.0 * math.log10(max(float(val), 1e-7)), 2)
+    v = float(val)
+    if not math.isfinite(v):
+        v = 0.0
+    return round(20.0 * math.log10(max(v, 1e-7)), 2)
 
 
 def _hz_to_note_info(freq_hz: float) -> tuple[float, str, int]:
@@ -102,6 +135,15 @@ def decode_mono_slice(
     max_analyze_sec: float = 120.0,
 ) -> tuple[np.ndarray, int, int, float, str, float, float, bool]:
     """Decode ``[eff_start, eff_end)`` into mono float32 along with stream metadata."""
+    req_s0 = float(start_sec)
+    if not math.isfinite(req_s0) or req_s0 < 0.0:
+        raise ValueError(f"start_sec must be finite and >= 0, got {start_sec!r}")
+    if end_sec is not None:
+        req_s1_check = float(end_sec)
+        if not math.isfinite(req_s1_check) or req_s1_check <= req_s0:
+            raise ValueError(
+                f"Slice requires start_sec < end_sec, got ({req_s0}, {req_s1_check})"
+            )
     with open_audio_file(path) as handle:
         sr = int(handle.samplerate)
         total_frames = int(len(handle))
@@ -111,7 +153,7 @@ def decode_mono_slice(
             return np.zeros(0, dtype=np.float32), sr, channels, 0.0, subtype, 0.0, 0.0, False
 
         total_dur = total_frames / float(sr)
-        s0 = max(0.0, min(float(start_sec), total_dur))
+        s0 = max(0.0, min(req_s0, total_dur))
         req_end = total_dur if end_sec is None else max(s0, min(float(end_sec), total_dur))
         truncated = False
         if (req_end - s0) > max_analyze_sec:
@@ -136,10 +178,12 @@ def decode_mono_slice(
         raw = handle.read(f1 - f0, dtype="float32", always_2d=True)
         if raw.size == 0:
             mono = np.zeros(0, dtype=np.float32)
-        elif raw.shape[1] == 1:
-            mono = np.ascontiguousarray(raw[:, 0], dtype=np.float32)
         else:
-            mono = np.ascontiguousarray(raw.mean(axis=1), dtype=np.float32)
+            raw = _sanitize_audio(raw)
+            if raw.shape[1] == 1:
+                mono = np.ascontiguousarray(raw[:, 0], dtype=np.float32)
+            else:
+                mono = np.ascontiguousarray(raw.mean(axis=1), dtype=np.float32)
 
         actual_s0 = f0 / float(sr)
         actual_s1 = (f0 + mono.shape[0]) / float(sr)
@@ -164,6 +208,7 @@ def detect_sub_take_bounds(
     min_take_sec: float = 0.035,
 ) -> list[tuple[float, float]]:
     """Split a mono waveform into ``(src_start_sec, src_end_sec)`` active takes by silence."""
+    mono = _sanitize_audio(mono)
     n = int(mono.shape[0])
     if n == 0 or sr <= 0:
         return []
@@ -178,16 +223,17 @@ def detect_sub_take_bounds(
     else:
         buf = mono
     frames = buf.reshape(n_frames, hop)
-    rms = np.sqrt(np.mean(frames * frames, axis=1) + 1e-14)
-    rms_db = 20.0 * np.log10(np.maximum(rms, 1e-7))
-
-    peak_db = float(np.max(rms_db))
-    if peak_db <= -65.0:
+    rms = np.sqrt(np.mean(frames.astype(np.float64) ** 2, axis=1) + 1e-18)
+    peak_rms = float(np.max(rms))
+    if peak_rms <= 1e-6:
         return [(round(offset_sec, 4), round(offset_sec + total_slice_sec, 4))]
 
+    rms_db = 20.0 * np.log10(np.maximum(rms, 1e-8))
+    peak_db = float(np.max(rms_db))
     noise_floor_db = float(np.percentile(rms_db, 15))
+    min_floor_db = min(-56.0, peak_db - 20.0)
     gate_db = max(
-        -56.0,
+        min_floor_db,
         min(peak_db - 26.0, max(noise_floor_db + 12.0, peak_db - 40.0)),
     )
 
@@ -229,12 +275,20 @@ def detect_sub_take_bounds(
     # Multi-take sausage file: add pre-roll & tail margin without overlapping adjacent takes.
     pre_frames = 2  # 10 ms
     post_frames = 5  # 25 ms
+    prev_e_frame = 0
     bounds: list[tuple[float, float]] = []
     for i, (r0, r1) in enumerate(valid_runs):
-        prev_end = valid_runs[i - 1][1] if i > 0 else 0
-        next_start = valid_runs[i + 1][0] if (i + 1) < len(valid_runs) else n_frames
-        s_frame = max(prev_end, r0 - pre_frames)
-        e_frame = min(next_start, r1 + post_frames)
+        s_frame = max(prev_e_frame, r0 - pre_frames)
+        if (i + 1) < len(valid_runs):
+            next_start = valid_runs[i + 1][0]
+            if (r1 + post_frames) <= (next_start - pre_frames):
+                e_frame = r1 + post_frames
+            else:
+                e_frame = min(next_start, max(r1, (r1 + next_start) // 2))
+        else:
+            e_frame = min(n_frames, r1 + post_frames)
+        e_frame = max(s_frame, e_frame)
+        prev_e_frame = e_frame
         s_sec = offset_sec + (s_frame * hop) / float(sr)
         e_sec = offset_sec + min(total_slice_sec, (e_frame * hop) / float(sr))
         if e_sec > s_sec + 0.002:
@@ -244,6 +298,7 @@ def detect_sub_take_bounds(
 
 def compute_2ms_smoothed_envelope(seg: np.ndarray, sr: int) -> tuple[np.ndarray, int]:
     """Return ``(smoothed_abs_env, win_samples)`` using a 2 ms moving-average anti-click kernel."""
+    seg = _sanitize_audio(seg)
     win = max(1, int(round(max(1, sr) * 0.002)))
     abs_x = np.abs(seg)
     if int(seg.shape[0]) >= win and win > 1:
@@ -261,6 +316,7 @@ def find_transient_peak_and_onset(
     src_start_sec: float,
 ) -> tuple[float, float, float, float, str]:
     """Return ``(onset_src_sec, peak_src_sec, peak_rel_sec, attack_ms, envelope_type)``."""
+    seg = _sanitize_audio(seg)
     n = int(seg.shape[0])
     if n == 0 or sr <= 0:
         return round(src_start_sec, 4), round(src_start_sec, 4), 0.0, 0.0, "one_shot"
@@ -278,8 +334,9 @@ def find_transient_peak_and_onset(
     if peak_env <= 1e-7:
         return round(src_start_sec, 4), round(src_start_sec, 4), 0.0, 0.0, "one_shot"
 
-    # Onset: earliest sample reaching -24 dB relative to peak envelope (above floor).
-    onset_thresh = max(peak_env * 0.063, 1e-4)  # -24 dB ~= 0.063
+    # Onset: earliest sample reaching -24 dB relative to peak envelope (scaled floor for 24-bit).
+    onset_floor = min(1e-4, peak_env * 0.25)
+    onset_thresh = max(peak_env * 0.063, onset_floor)  # -24 dB ~= 0.063
     above = np.flatnonzero(env[: coarse_idx + 1] >= onset_thresh)
     onset_idx = int(above[0]) if above.size > 0 else 0
 
@@ -290,7 +347,7 @@ def find_transient_peak_and_onset(
     attack_ms = max(0.0, (peak_rel - onset_rel) * 1000.0)
     span_sec = n / float(sr)
 
-    rms_val = float(np.sqrt(np.mean(seg * seg) + 1e-14))
+    rms_val = float(np.sqrt(np.mean(seg.astype(np.float64) ** 2) + 1e-16))
     crest_db = 20.0 * math.log10(max(float(np.max(abs_x)), 1e-7) / max(rms_val, 1e-7))
 
     if attack_ms >= 75.0 and peak_rel >= 0.10:
@@ -320,29 +377,46 @@ def estimate_pitch_yin(
     fmax_hz: float = 3500.0,
 ) -> tuple[bool, float, float | None, float | None, str | None, int | None]:
     """FFT-accelerated YIN fundamental pitch estimator."""
+    seg = _sanitize_audio(seg)
     n = int(seg.shape[0])
     if n < int(sr * 0.025) or sr <= 0:
         return False, 0.0, None, None, None, None
 
-    # Decimate high sample rates (e.g. 96k/192k -> <=48k) for fast, clean YIN analysis.
-    work = seg
-    work_sr = sr
-    while work_sr > 48000 and work.shape[0] >= 64:
-        # Simple 2-tap anti-alias average before 2x decimation (fmax 3.5 kHz << 24 kHz Nyquist).
-        even_n = (work.shape[0] // 2) * 2
-        work = 0.5 * (work[:even_n:2] + work[1:even_n:2])
-        work_sr //= 2
+    # Band-limited polyphase decimation (e.g. 96k/192k -> <=48k) to avoid ultrasonic aliasing.
+    decimated = sr > 48_000 and n >= 64
+    orig_rms = 0.0
+    if decimated:
+        total_dur = n / float(sr)
+        skip_sec = 0.006 if total_dur > 0.08 else 0.0
+        win_sec = min(total_dur, 0.11)
+        start_sec = min(max(0.0, peak_rel_sec + skip_sec), max(0.0, total_dur - win_sec))
+        pad_sec = 0.025
+        c0 = max(0, int(math.floor((start_sec - pad_sec) * sr)))
+        c1 = min(n, int(math.ceil((start_sec + win_sec + pad_sec) * sr)))
+        crop = seg[c0:c1]
+        orig_rms = float(np.sqrt(np.mean(crop.astype(np.float64) ** 2) + 1e-18))
+        work, work_sr = _decimate_for_analysis(crop, sr, max_sr=48_000)
+        eff_peak_rel = max(0.0, peak_rel_sec - (c0 / float(sr)))
+    else:
+        work = seg
+        work_sr = sr
+        eff_peak_rel = peak_rel_sec
 
     # Select up to ~100 ms tonal core just after initial broadband mallet/click transient.
-    peak_sample = int(round(peak_rel_sec * work_sr))
+    peak_sample = int(round(eff_peak_rel * work_sr))
     skip = int(round(0.006 * work_sr)) if work.shape[0] > int(0.08 * work_sr) else 0
     win_len = min(work.shape[0], int(round(0.11 * work_sr)))
     start = min(max(0, peak_sample + skip), max(0, work.shape[0] - win_len))
     frame = np.asarray(work[start : start + win_len], dtype=np.float64)
     frame = frame - float(np.mean(frame))
     energy = float(np.dot(frame, frame))
-    if energy <= 1e-9:
+    if not math.isfinite(energy) or energy <= 1e-12:
         return False, 0.0, None, None, None, None
+    if decimated:
+        # Reject pure stopband leakage when >=99.9999% (-60 dB) of energy was ultrasonic.
+        frame_rms = math.sqrt(energy / max(1, frame.shape[0]))
+        if frame_rms < orig_rms * 1e-3:
+            return False, 0.0, None, None, None, None
 
     m = frame.shape[0]
     tau_min = max(2, int(math.floor(work_sr / fmax_hz)))
@@ -375,9 +449,9 @@ def estimate_pitch_yin(
     cmnd = np.ones(tau_max + 1, dtype=np.float64)
     running = np.cumsum(diff[1:])
     idx = np.arange(1, tau_max + 1, dtype=np.float64)
-    valid = running > 1e-15
+    valid = np.isfinite(running) & (running > 1e-15) & np.isfinite(diff[1:])
     cmnd[1:][valid] = diff[1:][valid] * idx[valid] / running[valid]
-    cmnd[1:][~valid] = 0.0
+    cmnd[1:][~valid] = 1.0
 
     # Pick first local minimum below threshold 0.22, else global minimum in [tau_min, tau_max].
     yin_thresh = 0.22
@@ -425,6 +499,7 @@ def estimate_pitch_yin(
 
 def compute_spectral_profile(seg: np.ndarray, sr: int) -> tuple[float, float, dict[str, float]]:
     """Return ``(centroid_hz, spectral_flatness, band_energy_pct)`` across Low/Mid/High bands."""
+    seg = _sanitize_audio(seg)
     n = int(seg.shape[0])
     if n < 16 or sr <= 0:
         return 0.0, 1.0, {"low_lt_200hz": 0.0, "mid_200_4khz": 0.0, "high_gt_4khz": 0.0}
@@ -434,15 +509,17 @@ def compute_spectral_profile(seg: np.ndarray, sr: int) -> tuple[float, float, di
     if n > max_n:
         peak_i = int(np.argmax(np.abs(seg)))
         s0 = max(0, min(peak_i - max_n // 4, n - max_n))
-        work = seg[s0 : s0 + max_n].astype(np.float64, copy=False)
+        work = seg[s0 : s0 + max_n].astype(np.float64, copy=True)
     else:
-        work = seg.astype(np.float64, copy=False)
+        work = seg.astype(np.float64, copy=True)
 
+    # Remove DC offset so pure DC or biased signals never pollute <200 Hz / centroid.
+    work -= float(np.mean(work))
     win = np.hanning(work.shape[0])
     spec = np.fft.rfft(work * win)
     power = (spec.real * spec.real) + (spec.imag * spec.imag)
     total_power = float(np.sum(power))
-    if total_power <= _EPS:
+    if not math.isfinite(total_power) or total_power <= _EPS:
         return 0.0, 1.0, {"low_lt_200hz": 0.0, "mid_200_4khz": 0.0, "high_gt_4khz": 0.0}
 
     freqs = np.fft.rfftfreq(work.shape[0], d=1.0 / float(sr))
@@ -478,11 +555,14 @@ def compute_spectral_profile(seg: np.ndarray, sr: int) -> tuple[float, float, di
 
 def _frame_harmonic_prominence(frame: np.ndarray, sr: int) -> float:
     """Detect narrowband harmonic spikes (monophonic or polyphonic chords) invariant to EQ tilt."""
+    frame = _sanitize_audio(frame)
     n = int(frame.shape[0])
     if n < 128 or sr <= 0:
         return 0.0
     win = np.hanning(n)
-    spec = np.fft.rfft(frame.astype(np.float64, copy=False) * win)
+    work = frame.astype(np.float64, copy=True)
+    work -= float(np.mean(work))
+    spec = np.fft.rfft(work * win)
     power = (spec.real * spec.real) + (spec.imag * spec.imag)
     if float(np.sum(power)) <= 1e-12:
         return 0.0
@@ -540,6 +620,7 @@ def analyze_sustained_tonality_and_decay(
     tuple[bool, float, float | None, float | None, str | None, int | None] | None,
 ]:
     """Evaluate multi-frame tonal/chord prominence, tonal tail presence, and decay morphology."""
+    seg = _sanitize_audio(seg)
     n = int(seg.shape[0])
     if n < int(sr * 0.03) or sr <= 0:
         score = round(base_conf if base_is_tonal else 0.0, 3)
@@ -556,26 +637,31 @@ def analyze_sustained_tonality_and_decay(
         decay_type = "short"
     else:
         post_frames = post[: n_post_frames * hop_10ms].reshape(n_post_frames, hop_10ms)
-        post_rms = np.sqrt(np.mean(post_frames * post_frames, axis=1) + 1e-14)
-        post_db = 20.0 * np.log10(np.maximum(post_rms, 1e-7))
-        ref_db = float(np.max(post_db[: min(4, n_post_frames)]))
-        thresh_db = max(-60.0, ref_db - 26.0)
-        active_post = np.flatnonzero(post_db >= thresh_db)
-        tail_span_sec = ((int(active_post[-1]) + 1) * 0.010) if active_post.size > 0 else 0.0
-        if tail_span_sec <= 0.18:
+        post_rms = np.sqrt(np.mean(post_frames.astype(np.float64) ** 2, axis=1) + 1e-18)
+        if float(np.max(post_rms)) <= 1e-6:
             decay_type = "short"
-        elif tail_span_sec >= 0.65:
-            decay_type = "long_tail"
         else:
-            decay_type = "medium"
+            post_db = 20.0 * np.log10(np.maximum(post_rms, 1e-8))
+            ref_db = float(np.max(post_db[: min(4, n_post_frames)]))
+            min_decay_floor = min(-60.0, ref_db - 20.0)
+            thresh_db = max(min_decay_floor, ref_db - 26.0)
+            active_post = np.flatnonzero(post_db >= thresh_db)
+            tail_span_sec = ((int(active_post[-1]) + 1) * 0.010) if active_post.size > 0 else 0.0
+            if tail_span_sec <= 0.18:
+                decay_type = "short"
+            elif tail_span_sec >= 0.65:
+                decay_type = "long_tail"
+            else:
+                decay_type = "medium"
 
-    # 2. Multi-window harmonic/chord check across body and tail (decimated to <=48 kHz).
-    work = seg
-    work_sr = sr
-    while work_sr > 48000 and work.shape[0] >= 128:
-        even_n = (work.shape[0] // 2) * 2
-        work = 0.5 * (work[:even_n:2] + work[1:even_n:2])
-        work_sr //= 2
+    # 2. Multi-window harmonic/chord check across body and tail (anti-aliased <=48 kHz).
+    decimated = sr > 48_000 and n >= 128
+    orig_seg_rms = float(np.sqrt(np.mean(seg.astype(np.float64) ** 2) + 1e-18))
+    if decimated:
+        work, work_sr = _decimate_for_analysis(seg, sr, max_sr=48_000)
+    else:
+        work = seg
+        work_sr = sr
 
     win_len = min(work.shape[0], int(round(0.085 * work_sr)))
     if win_len < 128:
@@ -593,15 +679,15 @@ def analyze_sustained_tonality_and_decay(
     frames_list: list[tuple[int, np.ndarray]] = []
     for st in starts:
         fr = work[st : st + win_len]
-        r_val = float(np.sqrt(np.mean(fr * fr) + 1e-14))
+        r_val = float(np.sqrt(np.mean(fr.astype(np.float64) ** 2) + 1e-18))
         frame_rms_list.append(r_val)
         frames_list.append((st, fr))
 
     max_fr_rms = max(frame_rms_list) if frame_rms_list else 0.0
-    if max_fr_rms <= 1e-6:
+    if max_fr_rms <= 1e-6 or (decimated and max_fr_rms < orig_seg_rms * 1e-3):
         return 0.0, False, decay_type, None
 
-    rms_floor = max(max_fr_rms * 0.025, 1e-5)  # Ignore dead tail frames below -32 dB
+    rms_floor = max(max_fr_rms * 0.025, min(1e-5, max_fr_rms * 0.1))
     tail_boundary = max(
         int(round((peak_rel_sec + 0.16) * work_sr)),
         int(round(0.35 * work.shape[0])),
@@ -666,7 +752,7 @@ def analyze_segment(
     i1 = min(
         int(mono_slice.shape[0]), max(i0 + 1, int(round((src_end_sec - slice_offset_sec) * sr)))
     )
-    seg = mono_slice[i0:i1]
+    seg = _sanitize_audio(mono_slice[i0:i1])
     span = round(max(0.0, src_end_sec - src_start_sec), 4)
 
     if seg.size == 0:
@@ -701,7 +787,7 @@ def analyze_segment(
         seg, sr, src_start_sec=src_start_sec
     )
     peak_lin = float(np.max(np.abs(seg)))
-    rms_lin = float(np.sqrt(np.mean(seg * seg) + 1e-14))
+    rms_lin = float(np.sqrt(np.mean(seg.astype(np.float64) ** 2) + 1e-16))
     is_tonal, t_conf, pitch_hz, midi_note, pitch_note, pitch_cents = estimate_pitch_yin(
         seg, sr, peak_rel_sec=peak_rel
     )
@@ -782,11 +868,19 @@ def inspect_audio_file(
 ) -> dict[str, Any]:
     """Inspect an audio file (or sub-window) and return REAPER-ready alignment & pitch telemetry."""
     file_path = Path(path)
-    w0 = 0.0 if window is None else max(0.0, float(window[0]))
-    w1 = None if (window is None or window[1] is None) else float(window[1])
+    if window is None:
+        w0 = 0.0
+        w1: float | None = None
+    else:
+        w0 = float(window[0])
+        if not math.isfinite(w0) or w0 < 0.0:
+            raise ValueError(f"window start must be finite and >= 0, got {window[0]!r}")
+        w1 = None if window[1] is None else float(window[1])
+        if w1 is not None and (not math.isfinite(w1) or w1 <= w0):
+            raise ValueError(f"window requires start < end, got ({w0}, {w1})")
 
     base_cache_prefix: tuple[Any, ...] | None = None
-    if use_cache and file_path.is_file():
+    if use_cache and _safe_is_file(file_path):
         try:
             st = file_path.stat()
             base_cache_prefix = (
@@ -993,12 +1087,22 @@ def slice_overlaps_excluded(
     min_overlap_ratio: float = 0.45,
 ) -> bool:
     """Return True if ``[s0, s1)`` substantially overlaps any rejected sub-take range."""
-    span = max(1e-4, float(s1) - float(s0))
-    for ex0, ex1 in excluded_ranges:
-        inter = max(0.0, min(float(s1), float(ex1)) - max(float(s0), float(ex0)))
+    a0, a1 = float(s0), float(s1)
+    if not (math.isfinite(a0) and math.isfinite(a1)):
+        raise ValueError(f"Slice range must be finite, got ({s0!r}, {s1!r})")
+    if a0 >= a1:
+        raise ValueError(f"Slice range requires start < end, got ({a0}, {a1})")
+    span = max(1e-4, a1 - a0)
+    for raw_ex0, raw_ex1 in excluded_ranges:
+        ex0, ex1 = float(raw_ex0), float(raw_ex1)
+        if not (math.isfinite(ex0) and math.isfinite(ex1)):
+            raise ValueError(f"Excluded range must be finite, got ({raw_ex0!r}, {raw_ex1!r})")
+        if ex0 >= ex1:
+            raise ValueError(f"Excluded range requires start < end, got ({ex0}, {ex1})")
+        inter = max(0.0, min(a1, ex1) - max(a0, ex0))
         if inter <= 0.0:
             continue
-        ex_span = max(1e-4, float(ex1) - float(ex0))
+        ex_span = max(1e-4, ex1 - ex0)
         if (inter / min(span, ex_span)) >= min_overlap_ratio:
             return True
     return False
@@ -1130,9 +1234,12 @@ def screen_file_acoustics(
     Returns ``None`` if no sub-take survives ``excluded_ranges`` and ``criteria``.
     """
     eff_criteria = criteria or AcousticCriteria(emit_reaper_item=True)
-    win: tuple[float, float | None] | None = (
-        (max(0.0, float(hit_window[0])), float(hit_window[1])) if hit_window is not None else None
-    )
+    win: tuple[float, float | None] | None = None
+    if hit_window is not None:
+        hw0, hw1 = float(hit_window[0]), float(hit_window[1])
+        if not (math.isfinite(hw0) and math.isfinite(hw1)) or hw0 < 0.0 or hw1 <= hw0:
+            raise ValueError(f"hit_window requires 0 <= start < end, got {hit_window!r}")
+        win = (hw0, hw1)
     info = inspect_audio_file(
         path,
         file_id=file_id,

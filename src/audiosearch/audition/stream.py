@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import contextlib
 import math
+import os
 import threading
+import time
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -213,8 +216,9 @@ class FractionalResampler:
         else:
             drop = max(int(math.floor(self._pos)) - 1, 0)
             if drop > 0:
-                self._buf = self._buf[drop:]
-                self._pos -= drop
+                actual_drop = min(drop, self._buf.shape[0])
+                self._buf = self._buf[actual_drop:]
+                self._pos -= actual_drop
 
         return np.ascontiguousarray(out, dtype=np.float32)
 
@@ -263,6 +267,11 @@ class StreamingWSOLA:
     def _emit_ready(self, stretch_factor: float, *, final: bool = False) -> np.ndarray:
         hop_in = max(1.0, self.hop_out * max(0.0625, min(float(stretch_factor), 16.0)))
         real_len = self._buf.shape[0]
+        if final and not self._started and 0 < real_len < self.win:
+            # Preserve ultra-short transient clips verbatim rather than zeroing frame 0 with Hann.
+            out = np.ascontiguousarray(self._buf[:real_len], dtype=np.float32).copy()
+            self.reset()
+            return out
         chunks: list[np.ndarray] = []
 
         while True:
@@ -352,6 +361,22 @@ class StreamingWSOLA:
         return self._emit_ready(stretch_factor, final=True)
 
 
+def _norm_path_key(path: Path | str) -> str:
+    """Normalize a filesystem path for cross-worker comparison on Windows/POSIX."""
+    p = path if isinstance(path, Path) else Path(path)
+    try:
+        text = str(p.resolve())
+    except (OSError, ValueError):
+        try:
+            text = os.path.abspath(str(p))
+        except (OSError, ValueError):
+            text = str(p)
+    text = os.path.normpath(text)
+    if os.name == "nt":
+        return text.casefold()
+    return text
+
+
 @dataclass(slots=True)
 class _QueuedChunk:
     samples: np.ndarray
@@ -367,21 +392,29 @@ class StreamingPlayer:
         self._target_rate = target_rate_hz
         self._lock = threading.Lock()
         self._cond = threading.Condition(self._lock)
+        self._sink_lock = threading.Lock()
         self._chunks: deque[_QueuedChunk] = deque()
         self._buffered_frames = 0
         self._max_buffer_frames = int(MAX_BUFFERED_SECONDS * target_rate_hz)
         self._decode_eof = False
+        self._loading = False
+        self._paused_by_user = False
+        self._channels = 2
         self._state = "empty"  # empty | playing | paused | finished
         self._position_seconds = 0.0
         self._generation = 0
         self._path: Path | None = None
+        self._end_seconds: float | None = None
         self._selection: tuple[float, float] | None = None
+        self._selection_rev = 0
         self._loop = False
         self._volume_gain = 1.0
         self._pitch_semitones = 0.0
         self._rate = 1.0
         self._preserve_pitch = False
         self._stop_event: threading.Event | None = None
+        self._worker_thread: threading.Thread | None = None
+        self._active_workers: dict[threading.Thread, Path] = {}
         self._closed = False
         self._callbacks: tuple[
             Callable[[int, float], None] | None,
@@ -427,7 +460,17 @@ class StreamingPlayer:
     @property
     def has_buffered_audio(self) -> bool:
         with self._lock:
-            return self._buffered_frames > 0 or not self._decode_eof
+            return self._buffered_frames > 0 or (not self._decode_eof and not self._loading)
+
+    @property
+    def is_loading(self) -> bool:
+        with self._lock:
+            return self._loading and not self._paused_by_user
+
+    @property
+    def is_paused_while_loading(self) -> bool:
+        with self._lock:
+            return self._loading and self._paused_by_user
 
     @property
     def selection(self) -> tuple[float, float] | None:
@@ -451,6 +494,8 @@ class StreamingPlayer:
     def set_selection(self, selection: tuple[float, float] | None) -> None:
         with self._cond:
             self._selection = selection
+            self._end_seconds = None
+            self._selection_rev += 1
             self._cond.notify_all()
 
     def set_preserve_pitch(self, enabled: bool) -> None:
@@ -468,6 +513,65 @@ class StreamingPlayer:
         with self._lock:
             return self._rate * (2.0 ** (self._pitch_semitones / 12.0))
 
+    def _start_sink_locked(self, channels: int) -> bool:
+        """Start sink while holding ``_sink_lock``; returns False on fatal device failure."""
+        try:
+            res = self._sink.start(self._pull, channels)
+        except Exception:
+            return False
+        if res is False:
+            return False
+        if getattr(self._sink, "device_error", None):
+            return False
+        return True
+
+    def _join_worker(self, timeout: float = 2.0) -> None:
+        cur = threading.current_thread()
+        with self._lock:
+            threads = [th for th in self._active_workers if th is not cur]
+            if (
+                self._worker_thread is not None
+                and self._worker_thread is not cur
+                and self._worker_thread not in threads
+            ):
+                threads.append(self._worker_thread)
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        for th in threads:
+            if not th.is_alive():
+                continue
+            rem = deadline - time.monotonic()
+            if rem <= 0.0:
+                break
+            th.join(timeout=rem)
+
+    def wait_for_paths(
+        self, paths: Iterable[Path | str], timeout: float = 2.0
+    ) -> bool:
+        """Wait for any active/stopping decoder worker touching ``paths`` to exit."""
+        target_keys = {_norm_path_key(p) for p in paths}
+        if not target_keys:
+            return True
+        cur = threading.current_thread()
+        with self._lock:
+            matches = [
+                th
+                for th, wpath in list(self._active_workers.items())
+                if th is not cur and _norm_path_key(wpath) in target_keys
+            ]
+        if not matches:
+            return True
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        all_done = True
+        for th in matches:
+            if not th.is_alive():
+                continue
+            rem = deadline - time.monotonic()
+            if rem > 0.0:
+                th.join(timeout=rem)
+            if th.is_alive():
+                all_done = False
+        return all_done
+
     def load_and_play(
         self,
         path: Path,
@@ -479,46 +583,65 @@ class StreamingPlayer:
         on_finished: Callable[[int], None] | None = None,
     ) -> int:
         """Cancel any active stream and start streaming ``path`` from ``start_seconds``."""
-        self._sink.stop()
-        with self._cond:
-            if self._stop_event is not None:
-                self._stop_event.set()
-            self._generation += 1
-            gen = self._generation
-            self._chunks.clear()
-            self._buffered_frames = 0
-            self._decode_eof = False
-            self._path = path
-            self._position_seconds = max(0.0, start_seconds)
-            self._state = "paused"
-            self._callbacks = (on_ready, on_error, on_finished)
-            stop_event = threading.Event()
-            self._stop_event = stop_event
-            self._cond.notify_all()
+        with self._sink_lock:
+            self._sink.stop()
+            with self._cond:
+                if self._stop_event is not None:
+                    self._stop_event.set()
+                self._generation += 1
+                gen = self._generation
+                self._chunks.clear()
+                self._buffered_frames = 0
+                self._decode_eof = False
+                self._loading = True
+                self._paused_by_user = False
+                self._path = path
+                self._end_seconds = end_seconds
+                self._position_seconds = max(0.0, start_seconds)
+                self._state = "paused"
+                self._callbacks = (on_ready, on_error, on_finished)
+                stop_event = threading.Event()
+                self._stop_event = stop_event
+                init_sel_rev = self._selection_rev
+                self._cond.notify_all()
 
-        thread = threading.Thread(
-            target=self._decode_worker,
-            args=(
-                gen,
-                path,
-                max(0.0, start_seconds),
-                end_seconds,
-                stop_event,
-                on_ready,
-                on_error,
-                on_finished,
-            ),
-            daemon=True,
-        )
-        thread.start()
+            thread = threading.Thread(
+                target=self._decode_worker,
+                args=(
+                    gen,
+                    path,
+                    max(0.0, start_seconds),
+                    end_seconds,
+                    init_sel_rev,
+                    stop_event,
+                    on_ready,
+                    on_error,
+                    on_finished,
+                ),
+                daemon=True,
+            )
+            with self._lock:
+                self._worker_thread = thread
+                self._active_workers[thread] = Path(path)
+            try:
+                thread.start()
+            except Exception:
+                with self._lock:
+                    self._active_workers.pop(thread, None)
+                    if self._worker_thread is thread:
+                        self._worker_thread = None
+                raise
         return gen
 
     def pause(self) -> None:
-        with self._lock:
-            if self._state != "playing":
-                return
-            self._state = "paused"
-        self._sink.stop()
+        with self._sink_lock:
+            with self._cond:
+                if self._state != "playing" and not self._loading:
+                    return
+                self._paused_by_user = True
+                self._state = "paused"
+                self._cond.notify_all()
+            self._sink.stop()
 
     def resume(
         self,
@@ -528,51 +651,131 @@ class StreamingPlayer:
         on_finished: Callable[[int], None] | None = None,
     ) -> bool:
         """Resume from current cursor, or replay from selection/0 if already finished."""
-        with self._cond:
-            state = self._state
-            path = self._path
-            sel = self._selection
-            has_audio = self._buffered_frames > 0 or not self._decode_eof
-            if state == "paused" and has_audio:
-                self._state = "playing"
-                start_sink = True
-                self._cond.notify_all()
+        replay_args: tuple[Path, float, float | None] | None = None
+        cb_ready = on_ready
+        cb_error = on_error
+        cb_finished = on_finished
+        with self._sink_lock:
+            with self._cond:
+                state = self._state
+                path = self._path
+                sel = self._selection
+                gen = self._generation
+                channels = self._channels
+                if cb_ready is None:
+                    cb_ready = self._callbacks[0]
+                if cb_error is None:
+                    cb_error = self._callbacks[1]
+                if cb_finished is None:
+                    cb_finished = self._callbacks[2]
+                if state == "paused" and self._loading and self._paused_by_user:
+                    self._paused_by_user = False
+                    self._cond.notify_all()
+                    return True
+                has_audio = self._buffered_frames > 0 or (
+                    not self._decode_eof and not self._loading
+                )
+                if state == "paused" and has_audio:
+                    self._paused_by_user = False
+                    start_sink = True
+                    self._cond.notify_all()
+                else:
+                    start_sink = False
+                    if (
+                        state == "finished" or (state == "paused" and not has_audio)
+                    ) and path is not None:
+                        start = sel[0] if sel is not None else 0.0
+                        end = sel[1] if sel is not None else None
+                        replay_args = (path, start, end)
+            if start_sink:
+                if self._start_sink_locked(channels):
+                    actual_rate = int(
+                        getattr(self._sink, "sample_rate_hz", 0) or 0
+                    )
+                    need_stop_sink = False
+                    with self._cond:
+                        if gen == self._generation and not self._closed:
+                            if actual_rate > 0 and actual_rate != self._target_rate:
+                                self._target_rate = actual_rate
+                                self._max_buffer_frames = int(
+                                    MAX_BUFFERED_SECONDS * actual_rate
+                                )
+                                self._chunks.clear()
+                                self._buffered_frames = 0
+                                self._decode_eof = True
+                                self._loading = False
+                                self._state = "paused"
+                                cur_sel = self._selection
+                                resume_end = (
+                                    cur_sel[1]
+                                    if cur_sel is not None
+                                    else self._end_seconds
+                                )
+                                resume_pos = max(0.0, self._position_seconds)
+                                if path is not None:
+                                    replay_args = (path, resume_pos, resume_end)
+                                need_stop_sink = True
+                                self._cond.notify_all()
+                            elif not self._paused_by_user:
+                                self._state = "playing"
+                                self._cond.notify_all()
+                                return True
+                            else:
+                                need_stop_sink = True
+                        else:
+                            need_stop_sink = True
+                    if need_stop_sink:
+                        self._sink.stop()
+                    start_failed = False
+                else:
+                    with self._cond:
+                        if gen == self._generation:
+                            self._state = "paused"
+                            self._cond.notify_all()
+                    start_failed = True
             else:
-                start_sink = False
-        if start_sink:
-            self._sink.start(self._pull, 2)
-            return True
-        if (state == "finished" or (state == "paused" and not has_audio)) and path is not None:
-            start = sel[0] if sel is not None else 0.0
-            end = sel[1] if sel is not None else None
+                start_failed = False
+
+        if start_failed:
+            self.stop()
+            return False
+
+        if replay_args is not None:
+            r_path, r_start, r_end = replay_args
             self.load_and_play(
-                path,
-                start,
-                end_seconds=end,
-                on_ready=on_ready or self._callbacks[0],
-                on_error=on_error or self._callbacks[1],
-                on_finished=on_finished or self._callbacks[2],
+                r_path,
+                r_start,
+                end_seconds=r_end,
+                on_ready=cb_ready,
+                on_error=cb_error,
+                on_finished=cb_finished,
             )
             return True
         return False
 
     def stop(self) -> None:
-        self._sink.stop()
-        with self._cond:
-            if self._stop_event is not None:
-                self._stop_event.set()
-            self._generation += 1
-            self._chunks.clear()
-            self._buffered_frames = 0
-            self._decode_eof = True
-            self._position_seconds = 0.0
-            self._state = "paused" if self._path is not None else "empty"
-            self._cond.notify_all()
+        with self._sink_lock:
+            self._sink.stop()
+            with self._cond:
+                if self._stop_event is not None:
+                    self._stop_event.set()
+                self._generation += 1
+                self._chunks.clear()
+                self._buffered_frames = 0
+                self._decode_eof = True
+                self._loading = False
+                self._paused_by_user = False
+                self._end_seconds = None
+                self._position_seconds = 0.0
+                self._state = "paused" if self._path is not None else "empty"
+                self._cond.notify_all()
+        self._join_worker(timeout=2.0)
 
     def close(self) -> None:
         self._closed = True
         self.stop()
-        self._sink.close()
+        with self._sink_lock:
+            self._sink.close()
 
     def set_target_rate(self, target_rate_hz: int) -> None:
         """Update playback target sample rate when switching output audio devices."""
@@ -587,37 +790,44 @@ class StreamingPlayer:
         if need == 0:
             return np.zeros((0, 2), dtype=np.float32)
 
+        parts: list[np.ndarray] = []
+        finished_now = False
+        playing = False
+        gain = 1.0
         with self._cond:
-            if self._state != "playing":
-                return np.zeros((need, 2), dtype=np.float32)
+            if self._state == "playing":
+                playing = True
+                gain = self._volume_gain
+                got = 0
+                while got < need and self._chunks:
+                    head = self._chunks[0]
+                    avail = head.samples.shape[0]
+                    take = min(need - got, avail)
+                    parts.append(head.samples[:take])
+                    self._position_seconds = head.orig_start_sec + take * head.orig_sec_per_frame
+                    if take == avail:
+                        self._chunks.popleft()
+                    else:
+                        head.samples = head.samples[take:]
+                        head.orig_start_sec = self._position_seconds
+                    self._buffered_frames -= take
+                    got += take
 
-            gain = self._volume_gain
-            parts: list[np.ndarray] = []
-            got = 0
-            while got < need and self._chunks:
-                head = self._chunks[0]
-                avail = head.samples.shape[0]
-                take = min(need - got, avail)
-                parts.append(head.samples[:take])
-                self._position_seconds = head.orig_start_sec + take * head.orig_sec_per_frame
-                if take == avail:
-                    self._chunks.popleft()
-                else:
-                    head.samples = head.samples[take:]
-                    head.orig_start_sec = self._position_seconds
-                self._buffered_frames -= take
-                got += take
+                finished_now = got < need and self._decode_eof and not self._chunks
+                if finished_now:
+                    self._state = "finished"
+                if got > 0 or finished_now:
+                    self._cond.notify_all()
 
-            finished_now = got < need and self._decode_eof and not self._chunks
-            if finished_now:
-                self._state = "finished"
-            self._cond.notify_all()
-
+        if not playing:
+            return np.zeros((need, 2), dtype=np.float32)
         if not parts:
             return np.zeros((0 if finished_now else need, 2), dtype=np.float32)
         out = parts[0] if len(parts) == 1 else np.concatenate(parts, axis=0)
         if gain != 1.0:
             out = out * gain
+        if not np.all(np.isfinite(out)):
+            out = np.nan_to_num(out, nan=0.0, posinf=1.0, neginf=-1.0)
         return out
 
     def _enqueue_chunk(
@@ -652,36 +862,65 @@ class StreamingPlayer:
         path: Path,
         start_seconds: float,
         end_seconds: float | None,
+        init_sel_rev: int,
         stop_event: threading.Event,
         on_ready: Callable[[int, float], None] | None,
         on_error: Callable[[int, str], None] | None,
         on_finished: Callable[[int], None] | None,
     ) -> None:
+        sink_err_msg: str | None = None
+        cur_thread = threading.current_thread()
         try:
-            with open_audio_file(path) as handle:
+            with contextlib.ExitStack() as stack:
+                handle = stack.enter_context(open_audio_file(path))
                 src_rate = int(handle.samplerate)
                 total_frames = int(handle.frames)
                 channels = max(int(handle.channels), 1)
                 if src_rate <= 0 or total_frames <= 0:
                     raise ValueError("音频没有可播放的采样")
 
-                cur_frame = min(int(round(start_seconds * src_rate)), max(total_frames - 1, 0))
+                with self._lock:
+                    if gen != self._generation:
+                        return
+                    self._channels = channels
+                    target_rate = self._target_rate
+
+                init_frame = min(
+                    int(round(start_seconds * src_rate)), max(total_frames - 1, 0)
+                )
+                init_sec = init_frame / src_rate
+                cur_frame = init_frame
                 if cur_frame > 0:
                     handle.seek(cur_frame)
 
-                resampler = FractionalResampler(src_rate, self._target_rate, channels, speed=1.0)
-                wsola = StreamingWSOLA(self._target_rate, channels)
+                resampler = FractionalResampler(
+                    src_rate, target_rate, channels, speed=1.0
+                )
+                wsola = StreamingWSOLA(target_rate, channels)
 
                 started_output = False
+                rate_rebuilt = False
                 is_first_chunk = True
-                pass_orig_sec = cur_frame / src_rate
+                pass_orig_sec = init_sec
                 last_stretch = 1.0
+                last_wsola_rate = 1.0
+                pass_frames_read = 0
+
+                def _bound_end_sec(
+                    sel: tuple[float, float] | None, sel_rev: int
+                ) -> float:
+                    if sel is not None:
+                        return sel[1]
+                    if sel_rev == init_sel_rev and end_seconds is not None:
+                        return end_seconds
+                    return total_frames / src_rate
 
                 while not stop_event.is_set() and not self._closed:
                     with self._lock:
                         if gen != self._generation:
                             return
                         sel = self._selection
+                        sel_rev = self._selection_rev
                         pitch = self._pitch_semitones
                         rate = self._rate
                         preserve_pitch = self._preserve_pitch
@@ -702,14 +941,7 @@ class StreamingPlayer:
                         read_budget = max(read_budget, 1024)
                     is_first_chunk = False
 
-                    # Determine dynamic pass bounds from selection / end_seconds.
-                    if sel is not None:
-                        bound_end_sec = sel[1]
-                    elif end_seconds is not None:
-                        bound_end_sec = end_seconds
-                    else:
-                        bound_end_sec = total_frames / src_rate
-
+                    bound_end_sec = _bound_end_sec(sel, sel_rev)
                     end_frame = min(
                         total_frames, max(cur_frame + 1, int(round(bound_end_sec * src_rate)))
                     )
@@ -721,41 +953,50 @@ class StreamingPlayer:
                         if to_read > 0
                         else np.zeros((0, channels), dtype=np.float32)
                     )
+                    if raw.shape[0] > 0 and not np.all(np.isfinite(raw)):
+                        raw = np.nan_to_num(raw, nan=0.0, posinf=1.0, neginf=-1.0)
                     cur_frame += raw.shape[0]
-                    hit_bound = cur_frame >= end_frame or raw.shape[0] < to_read
+                    pass_frames_read += int(raw.shape[0])
+                    reached_file_eof = raw.shape[0] < to_read or cur_frame >= total_frames
+                    hit_bound = cur_frame >= end_frame or reached_file_eof
 
                     if not preserve_pitch:
                         if wsola.has_pending:
                             tail = wsola.flush(last_stretch)
                             if tail.shape[0] > 0:
-                                tail_rate = last_stretch * pitch_ratio / self._target_rate
+                                tail_rate = last_wsola_rate / target_rate
+                                if not np.all(np.isfinite(tail)):
+                                    tail = np.nan_to_num(
+                                        tail, nan=0.0, posinf=1.0, neginf=-1.0
+                                    )
                                 if not self._enqueue_chunk(
                                     gen, stop_event, tail, pass_orig_sec, tail_rate
                                 ):
                                     return
                                 pass_orig_sec += tail.shape[0] * tail_rate
                         if (
-                            src_rate == self._target_rate
+                            src_rate == target_rate
                             and abs(eff_speed - 1.0) < 1e-6
                             and resampler.is_idle
                         ):
                             out = np.ascontiguousarray(raw, dtype=np.float32)
                             if out.shape[0] > 0:
                                 resampler.seed_last_sample(out)
-                            orig_sec_per_frame = 1.0 / self._target_rate
+                            orig_sec_per_frame = 1.0 / target_rate
                         else:
                             resampler.set_speed(eff_speed)
                             out = resampler.process(raw, eof=hit_bound)
-                            orig_sec_per_frame = eff_speed / self._target_rate
+                            orig_sec_per_frame = eff_speed / target_rate
                     else:
                         resampler.set_speed(pitch_ratio)
                         mid = resampler.process(raw, eof=hit_bound)
-                        orig_sec_per_frame = rate / self._target_rate
+                        orig_sec_per_frame = rate / target_rate
                         if not wsola.has_pending and abs(stretch_factor - 1.0) < 1e-4:
                             out = mid
                         else:
                             out = wsola.process(mid, stretch_factor)
                             last_stretch = stretch_factor
+                            last_wsola_rate = rate
                             if hit_bound and wsola.has_pending:
                                 tail = wsola.flush(stretch_factor)
                                 if tail.shape[0] > 0:
@@ -766,6 +1007,8 @@ class StreamingPlayer:
                                     )
 
                     if out.shape[0] > 0:
+                        if not np.all(np.isfinite(out)):
+                            out = np.nan_to_num(out, nan=0.0, posinf=1.0, neginf=-1.0)
                         if not self._enqueue_chunk(
                             gen, stop_event, out, pass_orig_sec, orig_sec_per_frame
                         ):
@@ -774,12 +1017,116 @@ class StreamingPlayer:
 
                     if not started_output and (out.shape[0] > 0 or hit_bound):
                         started_output = True
-                        with self._lock:
-                            if stop_event.is_set() or self._closed or gen != self._generation:
+                        if out.shape[0] == 0 and hit_bound:
+                            with self._cond:
+                                if stop_event.is_set() or self._closed or gen != self._generation:
+                                    return
+                                self._loading = False
+                                self._decode_eof = True
+                                if not self._paused_by_user:
+                                    self._state = "finished"
+                                self._cond.notify_all()
+                            break
+                        emit_ready = False
+                        rebuilt_rate = 0
+                        with self._sink_lock:
+                            with self._cond:
+                                if (
+                                    stop_event.is_set()
+                                    or self._closed
+                                    or gen != self._generation
+                                ):
+                                    return
+                                paused_before_ready = self._paused_by_user
+                                if paused_before_ready:
+                                    self._loading = False
+                                    self._cond.notify_all()
+                            if not paused_before_ready:
+                                if not self._start_sink_locked(channels):
+                                    with self._cond:
+                                        if gen == self._generation:
+                                            self._loading = False
+                                            self._state = "paused"
+                                            self._decode_eof = True
+                                            self._chunks.clear()
+                                            self._buffered_frames = 0
+                                            self._cond.notify_all()
+                                    sink_err_msg = (
+                                        getattr(self._sink, "device_error", None)
+                                        or "无法打开音频输出"
+                                    )
+                                    break
+                                actual_rate = int(
+                                    getattr(self._sink, "sample_rate_hz", target_rate)
+                                    or target_rate
+                                )
+                                if (
+                                    not rate_rebuilt
+                                    and actual_rate > 0
+                                    and actual_rate != target_rate
+                                ):
+                                    self._sink.stop()
+                                    with self._cond:
+                                        if (
+                                            stop_event.is_set()
+                                            or self._closed
+                                            or gen != self._generation
+                                        ):
+                                            return
+                                        self._target_rate = actual_rate
+                                        self._max_buffer_frames = int(
+                                            MAX_BUFFERED_SECONDS * actual_rate
+                                        )
+                                        self._chunks.clear()
+                                        self._buffered_frames = 0
+                                        self._decode_eof = False
+                                        self._position_seconds = init_sec
+                                        self._loading = True
+                                        self._state = "paused"
+                                        self._cond.notify_all()
+                                    rebuilt_rate = actual_rate
+                                else:
+                                    with self._cond:
+                                        if (
+                                            stop_event.is_set()
+                                            or self._closed
+                                            or gen != self._generation
+                                        ):
+                                            return
+                                        self._loading = False
+                                        if not self._paused_by_user:
+                                            self._state = "playing"
+                                            emit_ready = True
+                                        self._cond.notify_all()
+                                    if not emit_ready:
+                                        self._sink.stop()
+                        if rebuilt_rate > 0:
+                            if stop_event.is_set() or self._closed:
                                 return
-                            self._state = "playing"
-                        self._sink.start(self._pull, channels)
-                        if on_ready is not None:
+                            target_rate = rebuilt_rate
+                            resampler = FractionalResampler(
+                                src_rate, target_rate, channels, speed=1.0
+                            )
+                            wsola = StreamingWSOLA(target_rate, channels)
+                            try:
+                                handle.seek(init_frame)
+                            except Exception:
+                                stack.close()
+                                if stop_event.is_set() or self._closed:
+                                    return
+                                handle = stack.enter_context(open_audio_file(path))
+                                if init_frame > 0:
+                                    handle.seek(init_frame)
+                            cur_frame = init_frame
+                            pass_orig_sec = init_sec
+                            pass_frames_read = 0
+                            last_stretch = 1.0
+                            last_wsola_rate = 1.0
+                            is_first_chunk = True
+                            started_output = False
+                            rate_rebuilt = True
+                            continue
+                        if emit_ready and on_ready is not None:
                             on_ready(gen, start_seconds)
 
                     if hit_bound:
@@ -790,8 +1137,14 @@ class StreamingPlayer:
                                 return
                             loop_now = self._loop
                             sel_now = self._selection
+                            if loop_now and pass_frames_read <= 0:
+                                # Guard against 0-frame tight-loop seeking (e.g. truncated track).
+                                loop_now = False
                             if not loop_now:
                                 self._decode_eof = True
+                                if self._buffered_frames <= 0 and self._state == "playing":
+                                    self._state = "finished"
+                                    self._cond.notify_all()
                         if loop_now:
                             loop_start_sec = sel_now[0] if sel_now is not None else 0.0
                             cur_frame = min(
@@ -800,24 +1153,37 @@ class StreamingPlayer:
                             )
                             handle.seek(cur_frame)
                             resampler = FractionalResampler(
-                                src_rate, self._target_rate, channels, speed=1.0
+                                src_rate, target_rate, channels, speed=1.0
                             )
                             wsola.reset()
                             pass_orig_sec = cur_frame / src_rate
                             is_first_chunk = True
+                            pass_frames_read = 0
                             continue
-                        # Wait until playback finishes or user toggles Loop ON before EOF finishes.
+                        # Wait until playback finishes, user enables Loop, or selection expands.
                         restarted_loop = False
+                        extended_selection = False
                         sel_restart: tuple[float, float] | None = None
                         while not stop_event.is_set() and not self._closed:
                             with self._cond:
                                 if gen != self._generation or self._state == "finished":
                                     break
-                                if self._loop:
+                                if self._loop and pass_frames_read > 0:
                                     sel_restart = self._selection
                                     self._decode_eof = False
                                     restarted_loop = True
                                     break
+                                if not reached_file_eof:
+                                    new_end = _bound_end_sec(
+                                        self._selection, self._selection_rev
+                                    )
+                                    new_end_frame = min(
+                                        total_frames, int(round(new_end * src_rate))
+                                    )
+                                    if new_end_frame > cur_frame:
+                                        self._decode_eof = False
+                                        extended_selection = True
+                                        break
                                 self._cond.wait(timeout=0.05)
                         if restarted_loop:
                             loop_start_sec = (
@@ -831,18 +1197,49 @@ class StreamingPlayer:
                             if stop_event.is_set() or self._closed:
                                 return
                             resampler = FractionalResampler(
-                                src_rate, self._target_rate, channels, speed=1.0
+                                src_rate, target_rate, channels, speed=1.0
                             )
                             wsola.reset()
                             pass_orig_sec = cur_frame / src_rate
                             is_first_chunk = True
+                            pass_frames_read = 0
+                            continue
+                        if extended_selection:
+                            resampler = FractionalResampler(
+                                src_rate, target_rate, channels, speed=1.0
+                            )
+                            wsola.reset()
+                            pass_orig_sec = cur_frame / src_rate
                             continue
                         break
 
+            if sink_err_msg is not None:
+                if not stop_event.is_set() and not self._closed and on_error is not None:
+                    on_error(gen, sink_err_msg)
+                return
+
+            should_finish = False
             if not stop_event.is_set() and not self._closed:
                 with self._lock:
-                    if gen == self._generation and self._state == "finished" and on_finished is not None:
-                        on_finished(gen)
+                    should_finish = (
+                        gen == self._generation
+                        and self._state == "finished"
+                        and on_finished is not None
+                    )
+            if should_finish and on_finished is not None:
+                on_finished(gen)
         except Exception as exc:
+            with self._cond:
+                if gen == self._generation:
+                    self._loading = False
+                    self._decode_eof = True
+                    if self._state == "playing":
+                        self._state = "paused"
+                    self._cond.notify_all()
             if not stop_event.is_set() and not self._closed and on_error is not None:
                 on_error(gen, str(exc))
+        finally:
+            with self._lock:
+                self._active_workers.pop(cur_thread, None)
+                if self._worker_thread is cur_thread:
+                    self._worker_thread = None

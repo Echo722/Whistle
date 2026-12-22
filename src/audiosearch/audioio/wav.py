@@ -26,6 +26,7 @@ EXTENSIBLE = 0xFFFE
 _KSDATAFORMAT_TAIL: Final = b"\x00\x00\x10\x00\x80\x00\x00\xaa\x00\x38\x9b\x71"
 
 _RIFF_HEADERS: Final = {b"RIFF": False, b"RIFX": False, b"RF64": True, b"BW64": True}
+_MAX_FMT_CHUNK_BYTES: Final = 64 * 1024
 
 
 @dataclass(frozen=True, slots=True)
@@ -89,7 +90,7 @@ def parse_wav(stream: BinaryIO, *, file_size: int | None = None) -> WavInfo:
     header = stream.read(12)
     if len(header) < 12:
         raise UnsupportedFormatError("file is shorter than a RIFF header")
-    riff, _riff_size, wave = header[:4], struct.unpack("<I", header[4:8])[0], header[8:12]
+    riff, riff_size, wave = header[:4], struct.unpack("<I", header[4:8])[0], header[8:12]
     if riff not in _RIFF_HEADERS:
         raise UnsupportedFormatError(f"not a RIFF/RF64 container: {riff!r}")
     if riff == b"RIFX":
@@ -117,37 +118,49 @@ def parse_wav(stream: BinaryIO, *, file_size: int | None = None) -> WavInfo:
         chunk_id = chunk_header[:4]
         chunk_size = struct.unpack("<I", chunk_header[4:8])[0]
         body_start = position + 8
+        remaining_file = max(0, file_size - body_start)
+        step_size = chunk_size
         if chunk_id == b"ds64" and is_rf64:
-            body = stream.read(28)
+            body = stream.read(min(28, chunk_size, remaining_file))
             if len(body) >= 16:
                 # ds64: riffSize(8), dataSize(8), sampleCount(8), tableLength(4)
                 rf64_data_bytes = struct.unpack("<Q", body[8:16])[0]
         elif chunk_id == b"fmt ":
             if fmt is None:
-                fmt = _parse_fmt(stream.read(chunk_size))
+                read_len = min(chunk_size, remaining_file, _MAX_FMT_CHUNK_BYTES)
+                fmt = _parse_fmt(stream.read(read_len))
         elif chunk_id == b"data":
+            size = chunk_size
+            declared = True
+            if is_rf64 and size == 0xFFFFFFFF:
+                if rf64_data_bytes is None:
+                    raise DecodeError("RF64 data chunk without a ds64 size")
+                size = rf64_data_bytes
+                step_size = rf64_data_bytes
+            elif size == 0xFFFFFFFF:
+                # Streaming writers leave a placeholder size.
+                size = remaining_file
+                step_size = remaining_file
+                declared = False
+            elif size == 0 and (
+                (not is_rf64 and riff_size in (0, 0xFFFFFFFF)) or body_start >= file_size
+            ):
+                # Streaming writer zero placeholder (or empty data at EOF).
+                size = remaining_file
+                step_size = remaining_file
+                declared = False
             if data_offset is None:
                 data_offset = body_start
-                size = chunk_size
-                declared = True
-                if is_rf64 and size == 0xFFFFFFFF:
-                    if rf64_data_bytes is None:
-                        raise DecodeError("RF64 data chunk without a ds64 size")
-                    size = rf64_data_bytes
-                elif size == 0 or size == 0xFFFFFFFF:
-                    # Streaming writers leave a zero/placeholder size.
-                    size = file_size - body_start
-                    declared = False
-                if declared and size > file_size - body_start:
+                if declared and size > remaining_file:
                     # Keep the declared size: reading past the truncation must
                     # surface as a decode error, not silently shorter audio.
                     data_bytes = size
                 else:
-                    data_bytes = min(size, file_size - body_start)
+                    data_bytes = min(size, remaining_file)
         if fmt is not None and data_offset is not None:
             break
         # Chunks are word aligned; odd sizes carry one pad byte.
-        position = body_start + chunk_size + (chunk_size & 1)
+        position = body_start + step_size + (step_size & 1)
 
     if fmt is None:
         raise UnsupportedFormatError("WAVE has no fmt chunk")

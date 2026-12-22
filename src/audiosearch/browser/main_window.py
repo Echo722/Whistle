@@ -6755,6 +6755,13 @@ class BrowserWindow(QMainWindow):
 
     def _prepare_files_for_disk_write(self, file_ids: list[int]) -> None:
         target_set = {int(fid) for fid in file_ids} if file_ids else set()
+        target_paths: list[Path] = []
+        if target_set:
+            try:
+                recs = self.store.get_files_by_ids(list(target_set))
+                target_paths = [rec.full_path for rec in recs.values()]
+            except Exception:
+                target_paths = []
         audition_fid = getattr(self.audition, "current_file_id", None)
         affects_playback = (
             not target_set
@@ -6764,6 +6771,10 @@ class BrowserWindow(QMainWindow):
         if affects_playback:
             self.audition.stop()
             self._stop_silent_video(reset_pos=True, clear_state=True)
+        if target_paths:
+            waiter = getattr(self.audition, "wait_for_paths", None)
+            if callable(waiter):
+                waiter(target_paths)
         inspector_fid = getattr(self.inspector, "_current_file_id", None)
         if (
             not target_set

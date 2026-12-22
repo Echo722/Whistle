@@ -110,6 +110,8 @@ class WavReader:
     # -- reading ------------------------------------------------------------
     def read_frames(self, start_frame: int, count: int) -> np.ndarray:
         """Read ``count`` interleaved frames starting at ``start_frame``."""
+        if start_frame < 0:
+            raise SourceRangeError(f"start_frame must be non-negative: {start_frame}")
         if count <= 0:
             return np.zeros((0, self.info.channel_count), dtype=np.float32)
         block_align = self.info.block_align
@@ -175,7 +177,10 @@ class WavReader:
     ) -> np.ndarray:
         """Decode a range as mono float32 (mean of channels), block by block."""
         first, last = self.frame_bounds(start_seconds, end_seconds)
-        parts = [block.mean(axis=1, dtype=np.float32) for block in self.iter_frames(first, last)]
+        parts = [
+            block.mean(axis=1, dtype=np.float32)
+            for block in self.iter_frames(first, last, block_frames=block_frames)
+        ]
         if not parts:
             return np.zeros(0, dtype=np.float32)
         return np.concatenate(parts)
@@ -281,10 +286,17 @@ class _SoundFilePedalboardFallback:
     def __init__(self, audio_file: object) -> None:
         self._af = audio_file
         self._pos = 0
-        self._samplerate = int(audio_file.samplerate)
-        self._frames = int(audio_file.frames)
-        self._channels = int(audio_file.num_channels)
-        self._subtype = str(getattr(audio_file, "file_dtype", "FLOAT") or "FLOAT")
+        try:
+            self._samplerate = int(audio_file.samplerate)
+            self._frames = int(audio_file.frames)
+            self._channels = int(audio_file.num_channels)
+            self._subtype = str(getattr(audio_file, "file_dtype", "FLOAT") or "FLOAT")
+        except Exception:
+            try:
+                audio_file.close()
+            except Exception:
+                pass
+            raise
 
     @property
     def samplerate(self) -> int:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import threading
 import time
 from pathlib import Path
@@ -31,7 +32,14 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from audiosearch.audioio.video import VideoProbeInfo, frame_to_rgb24, probe_video
+from audiosearch.audioio.video import (
+    VideoProbeInfo,
+    _stream_start_sec,
+    frame_to_rgb24,
+    probe_video,
+)
+
+_MAX_NO_PTS_DECODE_FRAMES = 600
 
 
 def _make_popout_icon() -> QIcon:
@@ -89,7 +97,7 @@ class VideoFrameWorker(QObject):
         self._thread: threading.Thread | None = None
 
     def _ensure_thread_locked(self) -> None:
-        if self._thread is None:
+        if self._thread is None or not self._thread.is_alive():
             self._thread = threading.Thread(
                 target=self._run, name="WhistleVideoDecoder", daemon=True
             )
@@ -184,13 +192,20 @@ class VideoFrameWorker(QObject):
         packet_iter: Any = None
         open_gen = -1
         last_pts: float | None = None
+        last_size: tuple[int, int] | None = None
+        last_frame: Any = None
+        start_sec = 0.0
+        est_fps = 30.0
+        est_frame_idx = 0
         at_eof = False
         av_mod: Any = None
 
         def _close_local() -> None:
-            nonlocal container, vstream, packet_iter, open_gen, last_pts, at_eof
+            nonlocal container, vstream, packet_iter, open_gen, last_pts
+            nonlocal last_size, last_frame, start_sec, est_fps, est_frame_idx, at_eof
             packet_iter = None
             vstream = None
+            last_frame = None
             if container is not None:
                 try:
                     container.close()
@@ -199,6 +214,10 @@ class VideoFrameWorker(QObject):
             container = None
             open_gen = -1
             last_pts = None
+            last_size = None
+            start_sec = 0.0
+            est_fps = 30.0
+            est_frame_idx = 0
             at_eof = False
             with self._cond:
                 self._container_open = False
@@ -209,31 +228,59 @@ class VideoFrameWorker(QObject):
                 return self._stop or self._gen != expected_gen or self._load_request is not None
 
         def _decode_until(target_sec: float, expected_gen: int, max_w: int, max_h: int) -> None:
-            nonlocal packet_iter, last_pts, at_eof
+            nonlocal packet_iter, last_pts, last_size, last_frame, est_frame_idx, at_eof
             if container is None or vstream is None or av_mod is None:
                 return
 
             tb = getattr(vstream, "time_base", None)
-            if last_pts is not None and abs(target_sec - last_pts) < 0.012:
-                return
-            if at_eof and last_pts is not None and target_sec >= last_pts:
-                return
+            tb_val = float(tb) if tb is not None else 0.0
+            size_grew = (
+                last_size is None or max_w > last_size[0] or max_h > last_size[1]
+            )
+            cache_hit = last_pts is not None and (
+                abs(target_sec - last_pts) < 0.012 or (at_eof and target_sec >= last_pts)
+            )
+            if cache_hit:
+                if not size_grew:
+                    return
+                if last_frame is not None and not _should_abort(expected_gen):
+                    try:
+                        qimg = self._frame_to_qimage(last_frame, max_w, max_h)
+                        last_size = (max_w, max_h)
+                        self._emit_safe(self.frameReady, expected_gen, last_pts, qimg)
+                    except Exception as exc:
+                        self._emit_safe(self.videoFailed, expected_gen, str(exc))
+                    return
 
             need_seek = (
-                last_pts is None
-                or target_sec < (last_pts - 0.04)
-                or (target_sec - last_pts) > 1.2
+                (last_pts is None and (packet_iter is None or target_sec > 0.015))
+                or cache_hit
+                or (last_pts is not None and target_sec < (last_pts - 0.04))
+                or (last_pts is not None and (target_sec - last_pts) > 1.2)
             )
             if need_seek:
                 at_eof = False
                 last_pts = None
+                last_size = None
+                last_frame = None
+                est_frame_idx = 0
                 try:
-                    container.seek(
-                        max(0, int(target_sec * float(av_mod.time_base))),
-                        stream=vstream,
-                        any_frame=False,
-                        backward=True,
-                    )
+                    req_sec = max(0.0, float(target_sec))
+                    if tb is not None and tb_val > 0.0:
+                        stream_start = getattr(vstream, "start_time", None)
+                        if stream_start is not None:
+                            seek_ts = int(stream_start) + int(round(req_sec / tb_val))
+                        else:
+                            seek_ts = int(round((start_sec + req_sec) / tb_val))
+                        container.seek(
+                            seek_ts,
+                            stream=vstream,
+                            any_frame=False,
+                            backward=True,
+                        )
+                    else:
+                        abs_ts = int(round((start_sec + req_sec) * float(av_mod.time_base)))
+                        container.seek(abs_ts, any_frame=False, backward=True)
                     try:
                         vstream.codec_context.flush_buffers()
                     except Exception:
@@ -249,6 +296,7 @@ class VideoFrameWorker(QObject):
             best_frame: Any = None
             best_pts: float = 0.0
             reached_target = False
+            no_pts_frames = 0
             while not reached_target:
                 if _should_abort(expected_gen):
                     return
@@ -265,23 +313,36 @@ class VideoFrameWorker(QObject):
                 except StopIteration:
                     at_eof = True
                     break
-                if getattr(packet, "dts", None) is None and getattr(packet, "size", 1) == 0:
-                    continue
                 try:
                     frames = packet.decode()
                 except Exception:
                     continue
                 for frame in frames:
                     pts_val = getattr(frame, "pts", None)
-                    pts_sec = float(pts_val * tb) if (pts_val is not None and tb is not None) else 0.0
+                    dts_val = getattr(frame, "dts", None)
+                    if pts_val is not None and tb is not None:
+                        pts_sec = max(0.0, float(pts_val * tb) - start_sec)
+                        est_frame_idx = max(est_frame_idx + 1, int(round(pts_sec * est_fps)))
+                    elif dts_val is not None and tb is not None:
+                        pts_sec = max(0.0, float(dts_val * tb) - start_sec)
+                        est_frame_idx = max(est_frame_idx + 1, int(round(pts_sec * est_fps)))
+                    else:
+                        pts_sec = float(est_frame_idx) / est_fps
+                        est_frame_idx += 1
+                        no_pts_frames += 1
                     best_frame = frame
                     best_pts = pts_sec
                     if pts_sec >= target_sec - 0.015:
                         reached_target = True
                         break
+                    if no_pts_frames >= _MAX_NO_PTS_DECODE_FRAMES:
+                        reached_target = True
+                        break
 
             if best_frame is not None and not _should_abort(expected_gen):
                 last_pts = best_pts
+                last_size = (max_w, max_h)
+                last_frame = best_frame
                 try:
                     qimg = self._frame_to_qimage(best_frame, max_w, max_h)
                     self._emit_safe(self.frameReady, expected_gen, best_pts, qimg)
@@ -356,6 +417,24 @@ class VideoFrameWorker(QObject):
                         vstream = container.streams.video[0]
                         open_gen = req_gen
                         last_pts = None
+                        last_size = None
+                        last_frame = None
+                        start_sec = _stream_start_sec(container, vstream, av_mod)
+                        fps_val = (
+                            float(info.fps)
+                            if math.isfinite(info.fps) and info.fps > 0
+                            else 0.0
+                        )
+                        if fps_val <= 0.0:
+                            rate = getattr(vstream, "average_rate", None) or getattr(
+                                vstream, "guessed_rate", None
+                            )
+                            try:
+                                fps_val = float(rate) if rate is not None else 0.0
+                            except Exception:
+                                fps_val = 0.0
+                        est_fps = fps_val if (math.isfinite(fps_val) and fps_val > 0.0) else 30.0
+                        est_frame_idx = 0
                         at_eof = False
                         packet_iter = container.demux(vstream)
                         _decode_until(0.0, req_gen, req_w, req_h)
@@ -367,7 +446,11 @@ class VideoFrameWorker(QObject):
                 if time_req is not None:
                     t_gen, target_sec = time_req
                     if t_gen == open_gen and not _should_abort(t_gen):
-                        _decode_until(target_sec, t_gen, max_w, max_h)
+                        try:
+                            _decode_until(target_sec, t_gen, max_w, max_h)
+                        except Exception as exc:
+                            _close_local()
+                            self._emit_safe(self.videoFailed, t_gen, str(exc))
         finally:
             _close_local()
             with self._cond:
