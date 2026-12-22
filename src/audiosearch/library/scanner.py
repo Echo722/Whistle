@@ -1070,19 +1070,21 @@ def _inspect_audio_file_impl(
             description = meta.description or ""
             text_parts: list[str] = []
             by_field: dict[str, str] = {}
+            seen_sources: set[str] = set()
             for item in meta.values:
-                fields.append((item.source, item.value))
+                if item.source not in seen_sources:
+                    seen_sources.add(item.source)
+                    fields.append((item.source, item.value))
                 text_parts.append(item.value)
                 by_field.setdefault(item.field, item.value)
                 if item.family == "bext":
-                    bext_dict[item.source] = item.value
+                    bext_dict.setdefault(item.field, item.value)
                 elif item.family == "ixml":
-                    ixml_dict[item.source] = item.value
+                    ixml_dict.setdefault(item.source, item.value)
             if not description:
                 for fallback_field in (
                     "ixml_user_description",
                     "info_comment",
-                    "info_subject",
                     "info_title",
                 ):
                     if by_field.get(fallback_field):
@@ -1135,6 +1137,23 @@ def _read_non_wav_tags(path: Path) -> tuple[str, str, list[tuple[str, str]]]:
     except ImportError:
         return "", "", []
 
+    if path.suffix.lower() == ".mp3":
+        try:
+            with path.open("rb") as fh:
+                head3 = fh.read(3)
+                if head3 != b"ID3":
+                    fh.seek(0, os.SEEK_END)
+                    sz = fh.tell()
+                    if sz >= 128:
+                        fh.seek(sz - 128)
+                        if fh.read(3) == b"TAG":
+                            from audiosearch.library.metadata_writer import _mp3_has_real_tags
+
+                            if not _mp3_has_real_tags(path):
+                                return "", "", []
+        except OSError:
+            return "", "", []
+
     try:
         audio = mutagen.File(str(path), easy=False)
     except Exception:
@@ -1146,6 +1165,9 @@ def _read_non_wav_tags(path: Path) -> tuple[str, str, list[tuple[str, str]]]:
     raw_map: dict[str, str] = {}
 
     if hasattr(tags, "values") and any(hasattr(v, "FrameID") for v in tags.values()):
+        main_comment = ""
+        main_comment_default_lang = False
+        fallback_comment = ""
         for frame in tags.values():
             fid = str(getattr(frame, "FrameID", "") or "").upper()
             if fid == "TXXX":
@@ -1155,16 +1177,30 @@ def _read_non_wav_tags(path: Path) -> tuple[str, str, list[tuple[str, str]]]:
                 if desc and val:
                     raw_map[desc] = val
             elif fid == "COMM":
+                comm_desc = str(getattr(frame, "desc", "") or "").strip()
+                if comm_desc.casefold().startswith("itun"):
+                    continue
                 texts = getattr(frame, "text", []) or []
                 val = " ".join(str(x).strip() for x in texts if str(x).strip())
-                if val and "COMMENT" not in raw_map:
-                    raw_map["COMMENT"] = val
+                if not val:
+                    continue
+                lang = str(getattr(frame, "lang", "") or "").strip("\x00 ").lower()
+                is_default_lang = lang in ("eng", "xxx", "")
+                if comm_desc == "":
+                    if not main_comment or (is_default_lang and not main_comment_default_lang):
+                        main_comment = val
+                        main_comment_default_lang = is_default_lang
+                elif not fallback_comment:
+                    fallback_comment = val
             elif fid in ("TIT2", "TPE1", "TALB", "TCON"):
                 texts = getattr(frame, "text", []) or []
                 val = " ".join(str(x).strip() for x in texts if str(x).strip())
                 key_name = {"TIT2": "TITLE", "TPE1": "ARTIST", "TALB": "ALBUM", "TCON": "GENRE"}[fid]
                 if val and key_name not in raw_map:
                     raw_map[key_name] = val
+        chosen_comment = main_comment or fallback_comment
+        if chosen_comment and "COMMENT" not in raw_map:
+            raw_map["COMMENT"] = chosen_comment
     elif hasattr(tags, "items"):
         for k, v in tags.items():
             key_up = str(k).strip().upper()

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -83,6 +84,8 @@ class VideoFrameWorker(QObject):
         self._stop = False
         self._max_w = 520
         self._max_h = 360
+        self._busy = False
+        self._container_open = False
         self._thread: threading.Thread | None = None
 
     def _ensure_thread_locked(self) -> None:
@@ -129,7 +132,24 @@ class VideoFrameWorker(QObject):
             self._gen += 1
             self._load_request = None
             self._pending_time = None
-            self._cond.notify()
+            self._cond.notify_all()
+
+    def release_handle(self, timeout: float = 2.0) -> bool:
+        """Invalidate current video and synchronously wait until PyAV container closes."""
+        deadline = time.monotonic() + max(0.05, float(timeout))
+        with self._cond:
+            self._gen += 1
+            self._load_request = None
+            self._pending_time = None
+            self._cond.notify_all()
+            if self._thread is None or not self._thread.is_alive():
+                return True
+            while (self._busy or self._container_open) and not self._stop:
+                rem = deadline - time.monotonic()
+                if rem <= 0.0:
+                    return False
+                self._cond.wait(timeout=rem)
+            return not self._container_open
 
     def begin_shutdown(self) -> threading.Thread | None:
         with self._cond:
@@ -169,17 +189,20 @@ class VideoFrameWorker(QObject):
 
         def _close_local() -> None:
             nonlocal container, vstream, packet_iter, open_gen, last_pts, at_eof
+            packet_iter = None
+            vstream = None
             if container is not None:
                 try:
                     container.close()
                 except Exception:
                     pass
             container = None
-            vstream = None
-            packet_iter = None
             open_gen = -1
             last_pts = None
             at_eof = False
+            with self._cond:
+                self._container_open = False
+                self._cond.notify_all()
 
         def _should_abort(expected_gen: int) -> bool:
             with self._cond:
@@ -268,6 +291,8 @@ class VideoFrameWorker(QObject):
         try:
             while True:
                 with self._cond:
+                    self._busy = False
+                    self._cond.notify_all()
                     while not self._stop:
                         if self._gen != open_gen and open_gen != -1 and self._load_request is None:
                             break
@@ -284,6 +309,7 @@ class VideoFrameWorker(QObject):
                     if self._stop:
                         break
 
+                    self._busy = True
                     if self._gen != open_gen and open_gen != -1 and self._load_request is None:
                         drop_open = True
                     else:
@@ -317,7 +343,12 @@ class VideoFrameWorker(QObject):
                         if _should_abort(req_gen):
                             continue
                         self._emit_safe(self.videoLoaded, req_gen, info)
+                        with self._cond:
+                            self._container_open = True
                         container = av.open(str(path), mode="r")
+                        if _should_abort(req_gen):
+                            _close_local()
+                            continue
                         if not container.streams.video:
                             self._emit_safe(self.videoFailed, req_gen, "视频文件不包含可用画面流")
                             _close_local()
@@ -339,6 +370,10 @@ class VideoFrameWorker(QObject):
                         _decode_until(target_sec, t_gen, max_w, max_h)
         finally:
             _close_local()
+            with self._cond:
+                self._busy = False
+                self._container_open = False
+                self._cond.notify_all()
 
 
 class VideoCanvasWidget(QWidget):

@@ -110,7 +110,7 @@ def test_bext_description_and_provenance(tmp_path):
     assert metadata.description == "Sudden and extremely fast whoosh-by."
     description = [value for value in metadata.values if value.role == ROLE_DESCRIPTION]
     assert len(description) == 1
-    assert description[0].source == "embedded:bext"
+    assert description[0].source == "embedded:bext:Description"
     assert values_of(metadata, "bext_originator") == ["2014 Example Library"]
     assert values_of(metadata, "bext_originator_reference") == ["www.example.com"]
     assert values_of(metadata, "bext_origination_date") == ["2014-05-01"]

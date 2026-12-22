@@ -600,6 +600,32 @@ class ThumbnailManager(QObject):
                     worker.start()
                 self._cond.notify_all()
 
+    def wait_for_files(
+        self, file_ids: list[int] | None = None, timeout: float = 2.0
+    ) -> bool:
+        """Drop queued thumbnail jobs for ``file_ids`` (or all) and wait for in-flight handles."""
+        target_set = {int(fid) for fid in file_ids} if file_ids else None
+        deadline = time.monotonic() + max(0.05, float(timeout))
+        with self._cond:
+            if target_set is None:
+                self._pending.clear()
+                self._pending_keys.clear()
+            else:
+                kept = deque(item for item in self._pending if item[0] not in target_set)
+                self._pending = kept
+                self._pending_keys = {(fid, mtime) for fid, mtime, _p in kept}
+            while not self._closed:
+                busy = any(
+                    target_set is None or fid in target_set for fid, _mtime in self._in_flight
+                )
+                if not busy:
+                    return True
+                rem = deadline - time.monotonic()
+                if rem <= 0.0:
+                    return False
+                self._cond.wait(timeout=rem)
+            return True
+
     def begin_shutdown(self) -> list[threading.Thread]:
         """Signal all thumbnail workers to stop immediately without blocking."""
         with self._cond:
@@ -679,6 +705,7 @@ class ThumbnailManager(QObject):
                 should_notify = False
                 with self._cond:
                     self._in_flight.discard(key)
+                    self._cond.notify_all()
                     closed = self._closed
                     if blob is None:
                         self._mark_failed_locked(key)

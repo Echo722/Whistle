@@ -84,17 +84,14 @@ def apply_field_transform(
 _RAW_FALLBACK_ORDER: dict[str, tuple[str, ...]] = {
     "description": (
         "embedded:ixml:USER:DESCRIPTION",
-        "embedded:bext",
+        "embedded:bext:Description",
         "embedded:info:ICMT",
-        "embedded:info:ISBJ",
         "embedded:tag:DESCRIPTION",
         "embedded:tag:COMMENT",
     ),
     "keywords": (
         "embedded:ixml:USER:KEYWORDS",
         "embedded:info:IKEY",
-        "embedded:ixml:NOTE",
-        "embedded:info:ICMT",
         "embedded:tag:KEYWORDS",
     ),
     "cat_id": (
@@ -128,7 +125,7 @@ _RAW_FALLBACK_ORDER: dict[str, tuple[str, ...]] = {
     "designer": (
         "embedded:ixml:USER:DESIGNER",
         "embedded:info:IART",
-        "embedded:bext",
+        "embedded:bext:Originator",
         "embedded:tag:DESIGNER",
         "embedded:tag:ARTIST",
     ),
@@ -142,13 +139,19 @@ _RAW_FALLBACK_ORDER: dict[str, tuple[str, ...]] = {
 def extract_canonical_from_raw(
     file_rec: Any,
     raw_fields: list[tuple[str, str, str, int]],
+    *,
+    allow_record_fallback: bool = True,
 ) -> dict[str, tuple[str, str, bool]]:
     """Resolve canonical R5 fields as ``{key: (value, source, is_dirty)}``."""
     by_name: dict[str, tuple[str, str, int]] = {}
+    dirty_keys: set[str] = set()
     for field_name, value, source, dirty in raw_fields:
+        dirty_int = int(dirty)
+        if dirty_int:
+            dirty_keys.add(field_name)
         existing = by_name.get(field_name)
-        if existing is None or (dirty and not existing[2]):
-            by_name[field_name] = (value, source, int(dirty))
+        if existing is None or (dirty_int and not existing[2]):
+            by_name[field_name] = (value, source, dirty_int)
 
     resolved: dict[str, tuple[str, str, bool]] = {}
     for key in EDITABLE_FIELD_KEYS:
@@ -159,19 +162,29 @@ def extract_canonical_from_raw(
         val = ""
         src = "embedded"
         for raw_key in _RAW_FALLBACK_ORDER.get(key, ()):
-            # Skip bext for designer fallback because embedded:bext stores Description.
-            if key == "designer" and raw_key == "embedded:bext":
-                continue
             cand = by_name.get(raw_key)
             if cand is not None and cand[0]:
                 val, src, _ = cand
                 break
-        if not val and key == "description" and getattr(file_rec, "description", ""):
-            val = str(file_rec.description)
-            src = "embedded"
-        elif not val and key == "library" and getattr(file_rec, "package", ""):
-            val = str(file_rec.package)
-            src = "derived"
+        if allow_record_fallback and file_rec is not None:
+            if (
+                not val
+                and key == "description"
+                and "description" not in dirty_keys
+                and "fx_name" not in dirty_keys
+                and "embedded:bext:Description" not in by_name
+                and getattr(file_rec, "description", "")
+            ):
+                val = str(file_rec.description)
+                src = "embedded"
+            elif (
+                not val
+                and key == "library"
+                and "library" not in dirty_keys
+                and getattr(file_rec, "package", "")
+            ):
+                val = str(file_rec.package)
+                src = "derived"
         resolved[key] = (val, src, False)
     return resolved
 
@@ -280,6 +293,15 @@ _INSPECTOR_LABEL_MAP: dict[str, tuple[str, int]] = {
     "embedded:info:ISRF": ("原始介质 (ISRF)", 95),
     "embedded:info:ISFT": ("写入软件 (ISFT)", 200),
     "embedded:ixml:IXML_VERSION": ("iXML 版本", 201),
+    "embedded:bext:Description": ("BWF 描述 (Description)", 71),
+    "embedded:bext:Originator": ("BWF 作者 (Originator)", 15),
+    "embedded:bext:OriginatorReference": ("BWF 来源引用", 151),
+    "embedded:bext:OriginationDate": ("BWF 创建日期", 152),
+    "embedded:bext:OriginationTime": ("BWF 创建时间", 153),
+    "embedded:bext:TimeReference": ("BWF 时间码偏移", 154),
+    "embedded:bext:Version": ("BWF 版本", 202),
+    "embedded:bext:CodingHistory": ("BWF 编码历史", 203),
+    "embedded:bext:UMID": ("BWF UMID", 300),
     "embedded:bext": ("BWF (bext)", 210),
 }
 
@@ -369,36 +391,48 @@ def extract_inspector_summary(
 ) -> InspectorSummary:
     """Extract promoted brand/package/UCS/path and readable field rows for the inspector."""
     lookup: dict[str, tuple[str, str]] = {}
+    cleared_keys: set[str] = set()
     for field_name, value, source in fields:
         clean_val = str(value or "").strip()
-        if not clean_val:
-            continue
         src = str(source or "embedded")
+        if not clean_val:
+            if src in ("user", "ai"):
+                cleared_keys.add(field_name)
+            continue
         prio = _SOURCE_PRIORITY.get(src, 0)
         prev = lookup.get(field_name)
         if prev is None or prio > _SOURCE_PRIORITY.get(prev[1], 0):
             lookup[field_name] = (clean_val, src)
 
-    package = _lookup_clean(
-        lookup,
-        (
-            "library",
-            "embedded:ixml:USER:LIBRARY",
-            "embedded:tag:LIBRARY",
-            "embedded:tag:ALBUM",
-            "embedded:ixml:PROJECT",
-        ),
+    package = (
+        ""
+        if "library" in cleared_keys
+        else _lookup_clean(
+            lookup,
+            (
+                "library",
+                "embedded:ixml:USER:LIBRARY",
+                "embedded:tag:LIBRARY",
+                "embedded:tag:ALBUM",
+                "embedded:ixml:PROJECT",
+            ),
+        )
     )
 
-    brand = _lookup_clean(
-        lookup,
-        (
-            "designer",
-            "embedded:ixml:USER:DESIGNER",
-            "embedded:info:IART",
-            "embedded:tag:DESIGNER",
-            "embedded:tag:ARTIST",
-        ),
+    brand = (
+        ""
+        if "designer" in cleared_keys
+        else _lookup_clean(
+            lookup,
+            (
+                "designer",
+                "embedded:ixml:USER:DESIGNER",
+                "embedded:info:IART",
+                "embedded:bext:Originator",
+                "embedded:tag:DESIGNER",
+                "embedded:tag:ARTIST",
+            ),
+        )
     )
 
     if brand and package and brand.casefold() == package.casefold():
@@ -413,20 +447,32 @@ def extract_inspector_summary(
     root_path_str = str(getattr(rec, "root_path", "") or "").strip()
     root_label = (Path(root_path_str).name or root_path_str) if root_path_str else ""
 
-    cat_id = _lookup_first(lookup, ("cat_id", "embedded:ixml:USER:CATID", "embedded:tag:CATID"))
-    category = _lookup_first(
-        lookup,
-        (
-            "category",
-            "embedded:ixml:USER:CATEGORY",
-            "embedded:info:IGNR",
-            "embedded:tag:CATEGORY",
-            "embedded:tag:GENRE",
-        ),
+    cat_id = (
+        ""
+        if "cat_id" in cleared_keys
+        else _lookup_first(lookup, ("cat_id", "embedded:ixml:USER:CATID", "embedded:tag:CATID"))
     )
-    subcategory = _lookup_first(
-        lookup,
-        ("subcategory", "embedded:ixml:USER:SUBCATEGORY", "embedded:tag:SUBCATEGORY"),
+    category = (
+        ""
+        if "category" in cleared_keys
+        else _lookup_first(
+            lookup,
+            (
+                "category",
+                "embedded:ixml:USER:CATEGORY",
+                "embedded:info:IGNR",
+                "embedded:tag:CATEGORY",
+                "embedded:tag:GENRE",
+            ),
+        )
+    )
+    subcategory = (
+        ""
+        if "subcategory" in cleared_keys
+        else _lookup_first(
+            lookup,
+            ("subcategory", "embedded:ixml:USER:SUBCATEGORY", "embedded:tag:SUBCATEGORY"),
+        )
     )
     cat_part = " / ".join(part for part in (category, subcategory) if part)
     if cat_id and cat_part:

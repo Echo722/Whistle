@@ -6,13 +6,11 @@ import struct
 from pathlib import Path
 
 import numpy as np
-import pytest
 import soundfile as sf
 
 import audiosearch.library.metadata_writer as writer_mod
 from audiosearch.catalog.embedded import read_embedded_metadata
 from audiosearch.library.metadata_writer import (
-    AudioIntegrityError,
     build_write_back_preview,
     compute_audio_hash,
     execute_write_back,
@@ -145,7 +143,7 @@ def test_wav_safe_write_preserves_data_hash_unknown_chunks_and_supports_undo(tmp
     assert by_src["embedded:ixml:USER:CATID"] == "MAGSpel"
     assert by_src["embedded:ixml:USER:DESIGNER"] == "Echo"
     assert by_src["embedded:ixml:USER:FXNAME"] == "ArcaneCast"
-    assert "embedded:bext" in by_src
+    assert "embedded:bext:Description" in by_src
 
     # Verify DB cleaned dirty state & updated waveform cache mtime_ns
     rec_after = store.get_file(rec.id)

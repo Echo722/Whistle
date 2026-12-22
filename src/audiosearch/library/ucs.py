@@ -119,7 +119,7 @@ UCS_CATALOG: tuple[UcsEntry, ...] = (
     _e("DSGNBoom", "DESIGNED", "BOOM", "设计合成", "低频重击/Boom", "sub drop cinematic boom"),
     _e("DSGNBrhm", "DESIGNED", "BRAAM", "设计合成", "铜管巨响/Braam", "trailer horn braam"),
     _e("DSGNClck", "DESIGNED", "CLICK", "设计合成", "合成点击", "synth tick click"),
-    _e("DSGNDone", "DESIGNED", "DRONE", "设计合成", "氛围长音/Drone", "drone pad dark"),
+    _e("DSGNDrone", "DESIGNED", "DRONE", "设计合成", "氛围长音/Drone", "drone pad dark"),
     _e("DSGNImpt", "DESIGNED", "IMPACT", "设计合成", "设计冲击/重击", "trailer hit slam"),
     _e("DSGNMisc", "DESIGNED", "MISC", "设计合成", "其他设计音效", "designed synth"),
     _e("DSGNMrph", "DESIGNED", "MORPH", "设计合成", "变形/转化", "morph transform"),
