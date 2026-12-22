@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -31,9 +32,11 @@ from typing import Any
 import numpy as np
 import pytest
 from whistle_cli import cli as whistle_cli_mod
+from whistle_cli import installer as installer_mod
 from whistle_cli import ipc_client as ipc_client_mod
 from whistle_cli.sqlite_fast import query_status_ro
 
+from audiosearch.agent import setup_helper as setup_helper_mod
 from audiosearch.agent.ipc_worker import WhistleIpcServer, write_global_cli_config
 from audiosearch.agent.search_service import WhistleAgentService
 from audiosearch.ai import indexer as indexer_mod
@@ -1600,3 +1603,425 @@ def test_small_profile_full_cli_worker_daemon_and_index_reload(
         assert svc._index_mtime_ns > 0
     finally:
         svc.close()
+
+
+# ---------------------------------------------------------------------------
+# 6. Phase 3 polish regressions (post-negation 的, package idx, small, close/0-dur)
+# ---------------------------------------------------------------------------
+
+
+def test_post_positioned_chinese_negation_with_de_modifier_vs_attributive() -> None:
+    # 1. Post-positioned 「爆炸 不要刺耳的金属声」 keeps metal negative, replaces modifier 刺耳
+    r_metal = interpret("爆炸 不要刺耳的金属声")
+    assert r_metal.audio_descriptions == ["explosion"]
+    assert "刺耳" not in r_metal.excluded_terms
+    p_metal = analyze_ai_query("爆炸 不要刺耳的金属声")
+    assert p_metal.positive_text_query == "爆炸"
+    assert "explosion" in p_metal.audio_prompt.casefold()
+    assert "metal" not in p_metal.audio_prompt.casefold()
+    assert "metal" in p_metal.hard_exclusions
+    assert "刺耳" not in p_metal.hard_exclusions
+    assert _matches_exclusions(_make_record("Explosion_Metal_01.wav"), p_metal.hard_exclusions)
+    assert not _matches_exclusions(
+        _make_record("Explosion_Deep_01.wav"), p_metal.hard_exclusions
+    )
+
+    # 2. Post-positioned with unknown positive subject 「环境音 不要嘈杂的人声」
+    p_amb = analyze_ai_query("环境音 不要嘈杂的人声")
+    assert p_amb.positive_text_query == "环境音"
+    assert "人声" not in p_amb.positive_text_query
+    assert "voice" not in p_amb.audio_prompt.casefold()
+    assert "voice" in p_amb.hard_exclusions
+    assert "嘈杂" not in p_amb.hard_exclusions
+
+    # 3. Post-positioned 「脚步 不要太响的回声」
+    p_step = analyze_ai_query("脚步 不要太响的回声")
+    assert p_step.positive_text_query == "脚步"
+    assert "footsteps" in p_step.audio_prompt.casefold()
+    assert "echo" not in p_step.audio_prompt.casefold()
+    assert "echo" in p_step.hard_exclusions
+    assert "太响" not in p_step.hard_exclusions
+
+    # 4. Chained post-positioned 「爆炸 不要金属 不要刺耳的人声」 keeps first exclusion
+    p_chain = analyze_ai_query("爆炸 不要金属 不要刺耳的人声")
+    assert p_chain.positive_text_query == "爆炸"
+    assert "explosion" in p_chain.audio_prompt.casefold()
+    assert "metal" not in p_chain.audio_prompt.casefold()
+    assert "voice" not in p_chain.audio_prompt.casefold()
+    assert "metal" in p_chain.hard_exclusions
+    assert "voice" in p_chain.hard_exclusions
+    assert "刺耳" not in p_chain.hard_exclusions
+
+    # 5. Trailing 的 with no head noun 「爆炸 不要刺耳的」 keeps modifier A
+    p_tail = analyze_ai_query("爆炸 不要刺耳的")
+    assert p_tail.positive_text_query == "爆炸"
+    assert "explosion" in p_tail.audio_prompt.casefold()
+    assert "刺耳" in p_tail.hard_exclusions
+
+    # 6. Comma / spaced variants still keep head noun excluded
+    for variant in ("爆炸，不要刺耳的金属声", "爆炸 不要 刺耳 的 金属声"):
+        p_var = analyze_ai_query(variant)
+        assert p_var.positive_text_query == "爆炸", variant
+        assert "metal" not in p_var.audio_prompt.casefold(), variant
+        assert "metal" in p_var.hard_exclusions, variant
+        assert "刺耳" not in p_var.hard_exclusions, variant
+
+    # 7. Pre-positioned attributive exclusions still close at 的 and preserve positive head
+    p_attr1 = analyze_ai_query("不要金属的木头敲击")
+    assert p_attr1.positive_text_query == "木头敲击"
+    assert "wood" in p_attr1.audio_prompt.casefold()
+    assert "knock" in p_attr1.audio_prompt.casefold()
+    assert "metal" not in p_attr1.audio_prompt.casefold()
+    assert "metal" in p_attr1.hard_exclusions
+
+    p_attr2 = analyze_ai_query("不含金属的木头敲击 脚步")
+    assert p_attr2.positive_text_query == "木头敲击 脚步"
+    assert "wood" in p_attr2.audio_prompt.casefold()
+    assert "knock" in p_attr2.audio_prompt.casefold()
+    assert "footsteps" in p_attr2.audio_prompt.casefold()
+    assert "metal" in p_attr2.hard_exclusions
+
+    p_attr3 = analyze_ai_query("没有人的森林鸟鸣 夜晚")
+    assert p_attr3.positive_text_query == "森林鸟鸣 夜晚"
+    assert "forest" in p_attr3.audio_prompt.casefold()
+    assert "bird chirp" in p_attr3.audio_prompt.casefold()
+    assert "night ambience" in p_attr3.audio_prompt.casefold()
+    assert "人" in p_attr3.hard_exclusions
+
+
+def test_same_folder_or_package_uses_package_index_and_narrow_unicode_fallback(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "pkg_idx.sqlite3"
+    sfx = tmp_path / "sfx"
+    names = (
+        "a1.wav",
+        "a2.wav",
+        "cn1.wav",
+        "cn2.wav",
+        "eu1.wav",
+        "eu2.wav",
+        "um1.wav",
+        "um2.wav",
+        "de1.wav",
+        "de2.wav",
+    )
+    for name in names:
+        _write_wav(sfx / name.split(".")[0] / name, seconds=0.2)
+
+    store = LibraryStore(db_path)
+    try:
+        root = store.add_root(sfx)
+        LibraryScanner(db_path).scan_root(root.id)
+        recs = {r.filename: r for r in store.query_page(offset=0, limit=20)}
+
+        pkg_assign = {
+            "a1.wav": "PackAlpha",
+            "a2.wav": "packalpha",
+            "cn1.wav": "中文武器音效包",
+            "cn2.wav": "中文武器音效包",
+            "eu1.wav": "épée",
+            "eu2.wav": "Épée",
+            "um1.wav": "ümlaut",
+            "um2.wav": "Ümlaut",
+            "de1.wav": "Straße",
+            "de2.wav": "strasse",
+        }
+        conn = store._conn()
+        with conn:
+            for fname, pkg in pkg_assign.items():
+                conn.execute("UPDATE files SET package = ? WHERE id = ?", (pkg, recs[fname].id))
+
+        refreshed = {r.filename: r for r in store.query_page(offset=0, limit=20)}
+
+        # 1. EXPLAIN QUERY PLAN must use idx_files_package (never full-table SCAN files)
+        for sql, params in (
+            (
+                "EXPLAIN QUERY PLAN SELECT id FROM files "
+                "WHERE (root_id = ? AND folder_id = ?) OR package = ? COLLATE NOCASE",
+                (root.id, refreshed["a1.wav"].folder_id, "PackAlpha"),
+            ),
+            (
+                "EXPLAIN QUERY PLAN SELECT id FROM files "
+                "WHERE (root_id = ? AND folder_id IS NULL) OR package = ? COLLATE NOCASE",
+                (root.id, "PackAlpha"),
+            ),
+        ):
+            details = [str(r["detail"]) for r in conn.execute(sql, params).fetchall()]
+            assert any("SEARCH files USING INDEX idx_files_package" in d for d in details), details
+            assert not any("SCAN files" in d for d in details), details
+
+        # 2. Trace SQL to ensure ASCII and pure-Chinese packages NEVER run full-table fallback
+        executed_sql: list[str] = []
+        conn.set_trace_callback(executed_sql.append)
+        try:
+            executed_sql.clear()
+            ascii_ids = store.same_folder_or_package_file_ids(refreshed["a1.wav"])
+            assert ascii_ids == {refreshed["a1.wav"].id, refreshed["a2.wav"].id}
+            assert len(executed_sql) == 1
+            assert not any("package != ''" in q for q in executed_sql)
+
+            executed_sql.clear()
+            cn_ids = store.same_folder_or_package_file_ids(refreshed["cn1.wav"])
+            assert cn_ids == {refreshed["cn1.wav"].id, refreshed["cn2.wav"].id}
+            assert len(executed_sql) == 1
+            assert not any("package != ''" in q for q in executed_sql)
+
+            # 3. Cased non-ASCII Latin packages match bidirectionally (épée/Épée, ü/Ü, ß)
+            eu_lower = store.same_folder_or_package_file_ids(refreshed["eu1.wav"])
+            eu_upper = store.same_folder_or_package_file_ids(refreshed["eu2.wav"])
+            assert eu_lower == {refreshed["eu1.wav"].id, refreshed["eu2.wav"].id}
+            assert eu_upper == {refreshed["eu1.wav"].id, refreshed["eu2.wav"].id}
+
+            um_lower = store.same_folder_or_package_file_ids(refreshed["um1.wav"])
+            um_upper = store.same_folder_or_package_file_ids(refreshed["um2.wav"])
+            assert um_lower == {refreshed["um1.wav"].id, refreshed["um2.wav"].id}
+            assert um_upper == {refreshed["um1.wav"].id, refreshed["um2.wav"].id}
+
+            de_sharp = store.same_folder_or_package_file_ids(refreshed["de1.wav"])
+            assert de_sharp == {refreshed["de1.wav"].id, refreshed["de2.wav"].id}
+        finally:
+            conn.set_trace_callback(None)
+    finally:
+        store.close()
+
+
+def test_small_profile_settings_precedence_and_setup_installer_persistence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    appdata = tmp_path / "appdata"
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    monkeypatch.setenv("APPDATA", str(appdata))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(appdata))
+    monkeypatch.delenv("WHISTLE_CLI_DATA_DIR", raising=False)
+    monkeypatch.delenv("AUDIOSEARCH_DATA_DIR", raising=False)
+    monkeypatch.delenv("AUDIOSEARCH_MODELS_DIR", raising=False)
+    monkeypatch.delattr(sys, "frozen", raising=False)
+
+    fake_repo = tmp_path / "repo"
+    data_dir = fake_repo / ".local"
+    db_path = data_dir / "library.sqlite3"
+    LibraryStore(db_path).close()
+    (fake_repo / "pyproject.toml").write_text("[project]\nname='demo'\n", encoding="utf-8")
+    venv_bin = fake_repo / ".venv" / ("Scripts" if os.name == "nt" else "bin")
+    venv_bin.mkdir(parents=True)
+    py_name = "python.exe" if os.name == "nt" else "python"
+    (venv_bin / py_name).write_bytes(b"py")
+
+    # 1. Local browser-settings.json ai_profile="small" beats stale config.json profile="large"
+    cfg_file = appdata / "whistle-cli" / "config.json"
+    cfg_file.parent.mkdir(parents=True, exist_ok=True)
+    cfg_file.write_text(
+        json.dumps(
+            {
+                "data_dir": str(data_dir),
+                "db_path": str(db_path),
+                "profile": "large",
+            }
+        ),
+        encoding="utf-8",
+    )
+    (data_dir / "browser-settings.json").write_text(
+        json.dumps({"ai_profile": "small"}), encoding="utf-8"
+    )
+    rcfg = ipc_client_mod.resolve_runtime_config()
+    assert rcfg.profile == "small"
+
+    # 2. setup_helper.deploy_cli_and_skills resolves small HF root and persists profile="small"
+    local_large_hf = data_dir / "models" / "hf"
+    _seed_snapshot(local_large_hf, DEFAULT_QWEN3_MODEL, "q_l", "config.json")
+    _seed_snapshot(local_large_hf, DEFAULT_CLAP2_MODEL, "c_l", "open_clip_config.json")
+    hf_home_small = tmp_path / "hf_home_small"
+    _seed_snapshot(hf_home_small, DEFAULT_QWEN3_MODEL, "q_s", "config.json")
+    _seed_snapshot(hf_home_small, SMALL_CLAP2_MODEL, "c_s", "open_clip_config.json")
+    monkeypatch.setenv("HF_HOME", str(hf_home_small))
+
+    reg_state: dict[str, Any] = {"path": r"C:\Tools", "type": 2}
+    setup_helper_mod.deploy_cli_and_skills(
+        db_path,
+        home_dir=fake_home,
+        appdata_dir=appdata,
+        read_user_path=lambda: (reg_state["path"], reg_state["type"]),
+        write_user_path=lambda v, t: reg_state.update({"path": v, "type": t}),
+    )
+    saved_after_deploy = json.loads(cfg_file.read_text(encoding="utf-8"))
+    assert saved_after_deploy["profile"] == "small"
+    assert Path(saved_after_deploy["models_dir"]).resolve() == hf_home_small.resolve()
+
+    # 3. installer.configure_whistle persists profile="small" even when old config had "large"
+    saved_after_deploy["profile"] = "large"
+    cfg_file.write_text(json.dumps(saved_after_deploy), encoding="utf-8")
+    installer_mod.configure_whistle(whistle_dir=str(fake_repo))
+    saved_after_cfg = json.loads(cfg_file.read_text(encoding="utf-8"))
+    assert saved_after_cfg["profile"] == "small"
+
+
+def test_vector_store_skip_close_does_not_interrupt_kept_thread_and_indexer_skips_silent_media(
+    tmp_path: Path,
+) -> None:
+    # Part A: LibraryVectorIndex.close(skip_thread_ids={tid}) only interrupts to_close conns
+    vec_dir = tmp_path / "vec_no_int"
+    idx = LibraryVectorIndex(vec_dir, profile="small")
+    kept_in_query_ev = threading.Event()
+    victim_in_query_ev = threading.Event()
+    release_ev = threading.Event()
+    kept_res: dict[str, Any] = {}
+    victim_res: dict[str, Any] = {}
+
+    def _kept_worker() -> None:
+        kept_res["tid"] = threading.get_ident()
+        conn = idx._conn()
+
+        def _hold() -> str:
+            kept_in_query_ev.set()
+            assert release_ev.wait(timeout=5.0)
+            return "ok"
+
+        conn.create_function("hold_udf", 0, _hold)
+        try:
+            row = conn.execute("SELECT hold_udf()").fetchone()
+            kept_res["value"] = row[0] if row else None
+        except BaseException as exc:
+            kept_res["error"] = exc
+        finally:
+            idx.close_current_thread()
+
+    def _victim_worker() -> None:
+        conn = idx._conn()
+        conn.create_function("mark_started", 0, lambda: (victim_in_query_ev.set(), 1)[1])
+        try:
+            row = conn.execute(
+                "WITH RECURSIVE cnt(x) AS ("
+                "SELECT mark_started() UNION ALL SELECT x + 1 FROM cnt WHERE x < 100000000"
+                ") SELECT COUNT(*) FROM cnt"
+            ).fetchone()
+            victim_res["value"] = row[0] if row else None
+        except BaseException as exc:
+            victim_res["error"] = exc
+        finally:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+
+    try:
+        main_conn = idx._conn()
+        th_kept = threading.Thread(target=_kept_worker)
+        th_victim = threading.Thread(target=_victim_worker)
+        th_kept.start()
+        th_victim.start()
+        assert kept_in_query_ev.wait(timeout=5.0)
+        assert victim_in_query_ev.wait(timeout=5.0)
+        idx.close(skip_thread_ids={kept_res["tid"]})
+        release_ev.set()
+        th_kept.join(timeout=5.0)
+        th_victim.join(timeout=5.0)
+        assert "error" not in kept_res
+        assert kept_res["value"] == "ok"
+        assert isinstance(victim_res.get("error"), sqlite3.OperationalError)
+        assert "interrupted" in str(victim_res["error"]).casefold()
+        with pytest.raises(sqlite3.ProgrammingError):
+            main_conn.execute("SELECT 1")
+    finally:
+        idx.close()
+
+    # Part B: VectorIndexer skips silent video (sr=0/ch=0) and 0-dur WAV (100%, failed=0)
+    sfx = tmp_path / "sfx_silent"
+    _write_wav(sfx / "good.wav", seconds=0.5)
+    zero_wav = sfx / "zero.wav"
+    with wave.open(str(zero_wav), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(16_000)
+        wf.writeframes(b"")
+    silent_mp4 = sfx / "silent_clip.mp4"
+    silent_mp4.write_bytes(b"")
+
+    db_path = tmp_path / "silent_lib.sqlite3"
+    store = LibraryStore(db_path)
+    root = store.add_root(sfx)
+    LibraryScanner(db_path).scan_root(root.id)
+    with store._conn() as conn:
+        conn.execute(
+            "INSERT INTO files(root_id, folder_id, rel_path, filename, ext, size_bytes, "
+            "mtime_ns, duration_sec, sample_rate, channels, bit_depth, package, "
+            "description, embedded_text, bext_json, ixml_json, is_available) "
+            "VALUES (?, NULL, 'silent_clip.mp4', 'silent_clip.mp4', '.mp4', 1024, "
+            "100, 3.0, 0, 0, 0, '', 'silent video', '', '{}', '{}', 1)",
+            (root.id,),
+        )
+    store.close()
+
+    class _StubTextEnc:
+        def load(self) -> None:
+            return None
+
+        def encode_documents(self, texts, *, batch_size=None):
+            return np.stack([_unit_vec(512, 0) for _ in texts], axis=0)
+
+    class _StubAudioEnc:
+        def __init__(self) -> None:
+            self.loads = 0
+
+        def load(self) -> None:
+            self.loads += 1
+
+        def encode_audio_items(self, items, *, batch_size=None):
+            return np.stack([_unit_vec(512, 0) for _ in items], axis=0)
+
+    a_enc = _StubAudioEnc()
+    progress_events: list[Any] = []
+    indexer = VectorIndexer(
+        db_path,
+        profile="small",
+        text_encoder=_StubTextEnc(),
+        audio_encoder=a_enc,
+    )
+    report = indexer.run(on_progress=progress_events.append)
+    assert report.status == "done"
+    assert report.total_files == 3
+    assert report.encoded_text == 3
+    assert report.encoded_audio == 1
+    assert report.skipped_audio == 2
+    assert report.failed == 0
+    assert progress_events
+    final_prog = progress_events[-1]
+    assert final_prog.phase == "done"
+    assert final_prog.text_done == final_prog.total_files == 3
+    assert final_prog.audio_done == final_prog.total_files == 3
+    assert final_prog.failed == 0
+
+    # All-silent library reaches 100% without loading the audio encoder
+    only_silent_db = tmp_path / "only_silent.sqlite3"
+    only_dir = tmp_path / "only_silent_sfx"
+    only_dir.mkdir()
+    store2 = LibraryStore(only_silent_db)
+    r2 = store2.add_root(only_dir)
+    with store2._conn() as conn:
+        conn.execute(
+            "INSERT INTO files(root_id, folder_id, rel_path, filename, ext, size_bytes, "
+            "mtime_ns, duration_sec, sample_rate, channels, bit_depth, package, "
+            "description, embedded_text, bext_json, ixml_json, is_available) "
+            "VALUES (?, NULL, 'no_audio.mp4', 'no_audio.mp4', '.mp4', 512, "
+            "100, 2.0, 0, 0, 0, '', '', '', '{}', '{}', 1)",
+            (r2.id,),
+        )
+    store2.close()
+
+    a_enc2 = _StubAudioEnc()
+    prog2: list[Any] = []
+    rep2 = VectorIndexer(
+        only_silent_db,
+        profile="small",
+        text_encoder=_StubTextEnc(),
+        audio_encoder=a_enc2,
+    ).run(on_progress=prog2.append)
+    assert rep2.status == "done"
+    assert rep2.total_files == 1
+    assert rep2.encoded_audio == 0
+    assert rep2.skipped_audio == 1
+    assert rep2.failed == 0
+    assert a_enc2.loads == 0
+    assert prog2[-1].audio_done == prog2[-1].total_files == 1
+    assert prog2[-1].failed == 0

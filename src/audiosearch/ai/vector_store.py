@@ -426,7 +426,6 @@ class LibraryVectorIndex:
             pass
 
     def close(self, *, skip_thread_ids: set[int] | None = None) -> None:
-        self.interrupt_all()
         skip = skip_thread_ids or set()
         cur_tid = threading.get_ident()
         to_close: list[sqlite3.Connection] = []
@@ -441,6 +440,11 @@ class LibraryVectorIndex:
             self._conns = kept
         if cur_tid not in skip:
             self._local.conn = None
+        for conn in to_close:
+            try:
+                conn.interrupt()
+            except sqlite3.Error:
+                pass
         for conn in to_close:
             try:
                 conn.close()

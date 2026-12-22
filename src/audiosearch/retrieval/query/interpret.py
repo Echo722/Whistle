@@ -744,13 +744,22 @@ def interpret(text: str, *, max_descriptions: int = 3) -> InterpretedQuery:
     cue_waiting_for_object = False
     active_cue = ""
     excluded_this_clause = 0
+    neg_had_prior_positive = False
+    segment_excl_start = 0
+    de_replace_from: int | None = None
+    neg_pending_boundary = False
 
     def close_exclusion() -> None:
         nonlocal polarity_negative, cue_waiting_for_object, active_cue, excluded_this_clause
+        nonlocal neg_had_prior_positive, segment_excl_start, de_replace_from, neg_pending_boundary
         polarity_negative = False
         cue_waiting_for_object = False
         active_cue = ""
         excluded_this_clause = 0
+        neg_had_prior_positive = False
+        segment_excl_start = len(excluded)
+        de_replace_from = None
+        neg_pending_boundary = False
 
     for atom in atoms:
         if atom.kind in {"separator", "boundary"}:
@@ -758,6 +767,8 @@ def interpret(text: str, *, max_descriptions: int = 3) -> InterpretedQuery:
                 if cue_waiting_for_object:
                     uncertain = True
                 close_exclusion()
+            elif polarity_negative and excluded_this_clause > 0:
+                neg_pending_boundary = True
             flush_group()
             continue
         if atom.kind == "negation":
@@ -769,6 +780,10 @@ def interpret(text: str, *, max_descriptions: int = 3) -> InterpretedQuery:
             cue_waiting_for_object = True
             active_cue = atom.cue or atom.raw
             excluded_this_clause = 0
+            neg_had_prior_positive = bool(positives)
+            segment_excl_start = len(excluded)
+            de_replace_from = None
+            neg_pending_boundary = False
             flush_group()
             continue
         if atom.kind == "only":
@@ -779,14 +794,20 @@ def interpret(text: str, *, max_descriptions: int = 3) -> InterpretedQuery:
             continue
         if atom.kind == "filler":
             dropped.append(atom.raw)
-            if (
+            if polarity_negative and atom.raw == "的" and excluded_this_clause > 0:
+                if neg_had_prior_positive:
+                    # Post-positioned 「A的B」 stays negative; head B replaces modifier A.
+                    de_replace_from = segment_excl_start
+                    neg_pending_boundary = False
+                elif active_cue in _RELATIVE_EXCLUSION_CUES:
+                    close_exclusion()
+                    flush_group()
+            elif (
                 polarity_negative
-                and atom.raw == "的"
-                and active_cue in _RELATIVE_EXCLUSION_CUES
+                and atom.raw in _CONJ_SINGLE_FILLERS
                 and excluded_this_clause > 0
             ):
-                close_exclusion()
-                flush_group()
+                neg_pending_boundary = True
             continue
 
         # Content-bearing: term, english, or unknown span.
@@ -802,6 +823,14 @@ def interpret(text: str, *, max_descriptions: int = 3) -> InterpretedQuery:
             omitted.append(atom.raw)
 
         if polarity_negative:
+            if de_replace_from is not None:
+                del excluded[de_replace_from:]
+                segment_excl_start = de_replace_from
+                de_replace_from = None
+                neg_pending_boundary = False
+            elif neg_pending_boundary:
+                segment_excl_start = len(excluded)
+                neg_pending_boundary = False
             excluded.append(atom.value)
             excluded_this_clause += 1
             cue_waiting_for_object = False

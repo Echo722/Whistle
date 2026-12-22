@@ -272,12 +272,12 @@ def _resolve_profile(
     *,
     prefer_saved: bool = False,
 ) -> str:
-    saved_prof = _normalize_profile(saved.get("profile"))
     settings_prof = _read_settings_profile(data_dir)
-    if prefer_saved:
-        return saved_prof or settings_prof or "large"
     if settings_prof is not None:
         return settings_prof
+    saved_prof = _normalize_profile(saved.get("profile"))
+    if prefer_saved:
+        return saved_prof or "large"
     if saved_prof is not None:
         saved_dir_raw = saved.get("data_dir") or (
             str(Path(saved["db_path"]).parent) if saved.get("db_path") else ""

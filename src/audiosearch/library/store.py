@@ -1898,12 +1898,12 @@ class LibraryStore:
         if seed_pkg:
             sql = (
                 f"SELECT id FROM files WHERE {folder_cond} "
-                "OR LOWER(TRIM(package)) = LOWER(?)"
+                "OR package = ? COLLATE NOCASE"
             )
             params.append(seed_pkg)
             rows = conn.execute(sql, params).fetchall()
             out = {int(r["id"]) for r in rows}
-            if not seed_pkg.isascii():
+            if any(not ch.isascii() and ch.upper() != ch.lower() for ch in seed_pkg):
                 target_cf = seed_pkg.casefold()
                 pkg_rows = conn.execute(
                     "SELECT id, package FROM files WHERE package != ''"

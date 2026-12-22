@@ -348,6 +348,7 @@ class IndexReport:
     elapsed_seconds: float
     pruned_text: int = 0
     pruned_audio: int = 0
+    skipped_audio: int = 0
 
 
 class VectorIndexer:
@@ -442,6 +443,7 @@ class VectorIndexer:
         encoded_audio = 0
         reused_text = 0
         reused_audio = 0
+        skipped_audio = 0
         windows_added = 0
         failed = 0
         pruned_text = 0
@@ -618,14 +620,15 @@ class VectorIndexer:
                 existing_audio = index.indexed_audio_map()
                 audio_todo: list[FileRecord] = []
                 for rec in all_records:
-                    if rec.sample_rate <= 0 or rec.channels <= 0:
+                    if rec.sample_rate <= 0 or rec.channels <= 0 or rec.duration_sec <= 0:
+                        skipped_audio += 1
                         continue
                     prev_mtime = existing_audio.get(rec.id)
                     if prev_mtime is not None and prev_mtime == rec.mtime_ns:
                         reused_audio += 1
                     else:
                         audio_todo.append(rec)
-                audio_done = reused_audio
+                audio_done = reused_audio + skipped_audio
 
                 if audio_todo:
                     if self._wait_if_paused(
@@ -846,7 +849,13 @@ class VectorIndexer:
                             ):
                                 a_encoder.close()
                 else:
-                    emit("audio", "indexing", f"声波索引已全部复用 ({reused_audio}/{total_files})", started, 0)
+                    msg = (
+                        f"声波索引已完成 ({audio_done}/{total_files}，"
+                        f"跳过 {skipped_audio} 个无音轨/空音频)"
+                        if skipped_audio > 0
+                        else f"声波索引已全部复用 ({reused_audio}/{total_files})"
+                    )
+                    emit("audio", "indexing", msg, started, 0)
 
             elapsed = time.perf_counter() - started
             if on_progress is not None:
@@ -878,6 +887,7 @@ class VectorIndexer:
                 elapsed_seconds=round(elapsed, 3),
                 pruned_text=pruned_text,
                 pruned_audio=pruned_audio,
+                skipped_audio=skipped_audio,
             )
         finally:
             if index is not None:

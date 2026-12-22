@@ -118,12 +118,15 @@ def _extract_positive_text(text: str) -> str:
     polarity_negative = False
     active_cue = ""
     excluded_this_clause = 0
+    has_positive_content = False
+    neg_had_prior_positive = False
 
     for atom in atoms:
         if atom.kind == "separator":
             polarity_negative = False
             active_cue = ""
             excluded_this_clause = 0
+            neg_had_prior_positive = False
             if parts:
                 need_space = True
             continue
@@ -135,11 +138,13 @@ def _extract_positive_text(text: str) -> str:
             polarity_negative = True
             active_cue = atom.cue or atom.raw
             excluded_this_clause = 0
+            neg_had_prior_positive = has_positive_content
             continue
         if atom.kind == "only":
             polarity_negative = False
             active_cue = ""
             excluded_this_clause = 0
+            neg_had_prior_positive = False
             if parts:
                 need_space = True
             continue
@@ -147,12 +152,14 @@ def _extract_positive_text(text: str) -> str:
             if polarity_negative:
                 if (
                     atom.raw == "的"
+                    and not neg_had_prior_positive
                     and active_cue in _RELATIVE_EXCLUSION_CUES
                     and excluded_this_clause > 0
                 ):
                     polarity_negative = False
                     active_cue = ""
                     excluded_this_clause = 0
+                    neg_had_prior_positive = False
                     if parts:
                         need_space = True
                 continue
@@ -175,6 +182,8 @@ def _extract_positive_text(text: str) -> str:
             excluded_this_clause += 1
             continue
 
+        has_positive_content = True
+
         cur_is_cjk = _has_cjk(atom.raw)
         if parts and (need_space or not (prev_is_cjk and cur_is_cjk)):
             parts.append(" ")
@@ -185,13 +194,23 @@ def _extract_positive_text(text: str) -> str:
     return " ".join("".join(parts).split())
 
 
-def _expand_exclusion_terms(raw_terms: list[str], extra_translated: tuple[str, ...]) -> tuple[str, ...]:
+_EXCLUSION_TOKEN_SYNONYMS: dict[str, tuple[str, ...]] = {
+    "metallic": ("metal",),
+}
+
+
+def _expand_exclusion_terms(
+    raw_terms: list[str], extra_translated: tuple[str, ...]
+) -> tuple[str, ...]:
     seen: list[str] = []
 
     def add(term: str) -> None:
         cleaned = term.strip().casefold()
         if cleaned and cleaned not in seen:
             seen.append(cleaned)
+            for syn in _EXCLUSION_TOKEN_SYNONYMS.get(cleaned, ()):
+                if syn not in seen:
+                    seen.append(syn)
 
     for raw in raw_terms:
         add(raw)
