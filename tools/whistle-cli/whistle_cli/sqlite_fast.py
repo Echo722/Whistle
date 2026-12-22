@@ -373,7 +373,30 @@ def read_vector_coverage_ro(
     }
 
 
-def query_status_ro(db_path: Path, *, worker_hb: dict[str, Any] | None = None) -> dict[str, Any]:
+def _detect_profile_for_data_dir(data_dir: Path) -> str:
+    import json
+
+    for fname in ("browser-settings.json", "settings.json"):
+        p = data_dir / fname
+        if not p.is_file():
+            continue
+        try:
+            raw = json.loads(p.read_text(encoding="utf-8-sig"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if isinstance(raw, dict):
+            prof = str(raw.get("ai_profile") or "").strip().lower()
+            if prof in {"large", "small"}:
+                return prof
+    return "large"
+
+
+def query_status_ro(
+    db_path: Path,
+    *,
+    worker_hb: dict[str, Any] | None = None,
+    profile: str | None = None,
+) -> dict[str, Any]:
     conn = _open_ro(db_path)
     try:
         total_row = conn.execute("SELECT COUNT(*) AS c FROM files").fetchone()
@@ -412,18 +435,23 @@ def query_status_ro(db_path: Path, *, worker_hb: dict[str, Any] | None = None) -
                 it_row = conn.execute(
                     "SELECT COUNT(*) AS c FROM collection_files WHERE collection_id = ?", (cid,)
                 ).fetchone()
+                direct_cnt = int(it_row["c"]) if it_row else 0
                 collections.append(
                     {
                         "id": cid,
                         "name": str(c["name"]),
                         "folder_count": int(fc_row["c"]) if fc_row else 0,
-                        "direct_item_count": int(it_row["c"]) if it_row else 0,
+                        "file_count": direct_cnt,
+                        "direct_item_count": direct_cnt,
                     }
                 )
     finally:
         conn.close()
 
-    vectors = read_vector_coverage_ro(db_path.parent, total_files)
+    eff_profile = (profile or "").strip().lower()
+    if eff_profile not in {"large", "small"}:
+        eff_profile = _detect_profile_for_data_dir(db_path.parent)
+    vectors = read_vector_coverage_ro(db_path.parent, total_files, profile=eff_profile)
     worker_info = (
         {
             "running": True,

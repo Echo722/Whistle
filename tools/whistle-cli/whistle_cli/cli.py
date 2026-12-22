@@ -378,7 +378,7 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         return 1
 
     hb = get_worker_heartbeat(cfg)
-    status = query_status_ro(cfg.db_path, worker_hb=hb)
+    status = query_status_ro(cfg.db_path, worker_hb=hb, profile=cfg.profile)
     print(f"total files     : {status['total_files']:,}")
     for r in status["roots"]:
         tag = "ONLINE" if r["is_online"] else "OFFLINE"
@@ -440,7 +440,7 @@ def _cmd_install_skill(args: argparse.Namespace) -> int:
 def _cmd_status(args: argparse.Namespace) -> int:
     cfg = resolve_runtime_config(args.db)
     hb = get_worker_heartbeat(cfg)
-    data = query_status_ro(cfg.db_path, worker_hb=hb)
+    data = query_status_ro(cfg.db_path, worker_hb=hb, profile=cfg.profile)
     if args.json:
         _emit_json(data)
         return 0
@@ -860,7 +860,14 @@ def _cmd_worker_daemon(args: argparse.Namespace) -> int:
     """Internal entry point used by frozen ``whistle-cli.exe`` to host the headless IPC worker."""
     from audiosearch.agent.ipc_worker import run_headless_worker_cli
 
-    forwarded: list[str] = ["--db", str(args.db), "--idle-timeout", str(args.idle_timeout)]
+    forwarded: list[str] = [
+        "--db",
+        str(args.db),
+        "--profile",
+        str(args.profile),
+        "--idle-timeout",
+        str(args.idle_timeout),
+    ]
     if args.models_dir:
         forwarded.extend(["--models-dir", str(args.models_dir)])
     return run_headless_worker_cli(forwarded)
@@ -1105,6 +1112,7 @@ def build_parser() -> argparse.ArgumentParser:
     # internal frozen daemon host
     p_daemon = sub.add_parser("worker-daemon")
     p_daemon.add_argument("--db", required=True)
+    p_daemon.add_argument("--profile", default="large")
     p_daemon.add_argument("--models-dir", default=None)
     p_daemon.add_argument("--idle-timeout", type=float, default=1200.0)
 

@@ -400,10 +400,54 @@ def inspect_cli_integration_status(
     )
 
 
+def _read_desktop_settings_profile(data_dir: Path) -> str | None:
+    for fname in ("browser-settings.json", "settings.json"):
+        cand = data_dir / fname
+        if not _safe_is_file(cand):
+            continue
+        try:
+            raw = json.loads(cand.read_text(encoding="utf-8-sig"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if isinstance(raw, dict):
+            prof = str(raw.get("ai_profile") or "").strip().lower()
+            if prof in {"large", "small"}:
+                return prof
+    return None
+
+
+def _resolve_profile_for_dir(
+    data_dir: Path,
+    existing_cfg: dict[str, Any],
+    *,
+    explicit_profile: str | None = None,
+) -> str:
+    explicit = str(explicit_profile or "").strip().lower()
+    if explicit in {"large", "small"}:
+        return explicit
+    local_prof = _read_desktop_settings_profile(data_dir)
+    if local_prof is not None:
+        return local_prof
+    saved_prof = str(existing_cfg.get("profile") or "").strip().lower()
+    if saved_prof in {"large", "small"}:
+        saved_dir_raw = existing_cfg.get("data_dir") or (
+            str(Path(existing_cfg["db_path"]).parent) if existing_cfg.get("db_path") else ""
+        )
+        if not saved_dir_raw:
+            return saved_prof
+        try:
+            if Path(saved_dir_raw).resolve() == data_dir.resolve():
+                return saved_prof
+        except OSError:
+            pass
+    return "large"
+
+
 def deploy_cli_and_skills(
     db_path: str | Path,
     *,
     models_dir: Path | None = None,
+    profile: str | None = None,
     home_dir: Path | None = None,
     appdata_dir: Path | None = None,
     frozen_exe_dir: Path | None = None,
@@ -558,10 +602,12 @@ def deploy_cli_and_skills(
             cli_bin_dir = local_bin
             notes.append("已生成本地命令行启动垫片")
 
+    eff_profile = _resolve_profile_for_dir(data_dir, existing_cfg, explicit_profile=profile)
+
     if models_dir is None:
         from audiosearch.ai.indexer import resolve_hf_cache_root
 
-        models_dir = resolve_hf_cache_root(resolved_db)
+        models_dir = resolve_hf_cache_root(resolved_db, profile=eff_profile)
 
     path_updated = ensure_dir_on_user_path(
         cli_bin_dir,
@@ -579,6 +625,7 @@ def deploy_cli_and_skills(
         "runner_exe": str(runner_exe),
         "pythonpath": pythonpath_str,
         "cli_bin_dir": str(cli_bin_dir),
+        "profile": eff_profile,
     }
     cfg_file.parent.mkdir(parents=True, exist_ok=True)
     tmp_cfg = cfg_file.with_name(f".{cfg_file.name}.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp")

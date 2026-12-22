@@ -58,6 +58,21 @@ def reset_cuda_probe_cache() -> None:
     """Clear the cached CUDA usability probe result (primarily for tests)."""
     global _CUDA_PROBE_CACHE
     _CUDA_PROBE_CACHE = None
+    try:
+        from audiosearch.ai import vector_store as _vs
+
+        _vs._CUDA_TORCH_CACHE = None
+    except Exception:
+        pass
+
+
+def _cuda_usable_safe(torch_mod: Any | None = None) -> bool:
+    """Return True only when CUDA is actually usable according to ``probe_cuda``."""
+    try:
+        ok, _ = probe_cuda(torch_mod)
+        return bool(ok)
+    except Exception:
+        return False
 
 
 def probe_cuda(torch_mod: Any | None = None, *, force: bool = False) -> tuple[bool, str]:
@@ -118,18 +133,25 @@ class ResourceMeter:
             import torch
         except ImportError:
             return
-        if torch.cuda.is_available():
+        if not _cuda_usable_safe():
+            return
+        try:
             torch.cuda.reset_peak_memory_stats()
             torch.cuda.synchronize()
+        except Exception:
+            pass
 
     def sample_gpu(self) -> int | None:
         try:
             import torch
         except ImportError:
             return None
-        if not torch.cuda.is_available():
+        if not _cuda_usable_safe():
             return None
-        peak = torch.cuda.max_memory_allocated()
+        try:
+            peak = int(torch.cuda.max_memory_allocated())
+        except Exception:
+            return None
         self.gpu_peak_bytes = max(self.gpu_peak_bytes or 0, peak)
         return peak
 
@@ -153,16 +175,24 @@ def peak_memory():
         import torch
     except ImportError:
         torch = None
-    if torch is not None and torch.cuda.is_available():
-        torch.cuda.reset_peak_memory_stats()
+    cuda_ok = torch is not None and _cuda_usable_safe()
+    if cuda_ok and torch is not None:
+        try:
+            torch.cuda.reset_peak_memory_stats()
+        except Exception:
+            cuda_ok = False
     try:
         yield
     finally:
         end_rss = _rss_bytes()
         gpu_peak = None
-        if torch is not None and torch.cuda.is_available():
-            gpu_peak = torch.cuda.max_memory_allocated()
-        _LAST_PEAK["rss_peak_bytes"] = max(start_rss, end_rss) if end_rss else start_rss
+        if cuda_ok and torch is not None:
+            try:
+                gpu_peak = int(torch.cuda.max_memory_allocated())
+            except Exception:
+                gpu_peak = None
+        rss_vals = [v for v in (start_rss, end_rss) if v is not None]
+        _LAST_PEAK["rss_peak_bytes"] = max(rss_vals) if rss_vals else None
         _LAST_PEAK["gpu_peak_bytes"] = gpu_peak
 
 
@@ -246,8 +276,12 @@ def release_memory() -> None:
         import torch
     except ImportError:
         return
-    if torch.cuda.is_available():
+    if not _cuda_usable_safe():
+        return
+    try:
         torch.cuda.empty_cache()
+    except Exception:
+        pass
 
 
 __all__ = [

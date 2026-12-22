@@ -385,13 +385,37 @@ _TERM_MAP: dict[str, str] = {
 }
 
 # Cues that start an exclusion object. None of these become a database hard filter.
+_BIE_PREFIX_NEGATION_CUES: frozenset[str] = frozenset({"别", "别放", "别加", "别带", "别用"})
+_BIE_NON_NEGATION_PREFIXES: tuple[str, ...] = (
+    "别人",
+    "别处",
+    "别致",
+    "别离",
+    "别扭",
+    "别称",
+    "别样",
+)
 _NEGATION_CUES: frozenset[str] = frozenset(
-    {"不要", "别", "不要的", "没有", "去掉", "排除", "不含", "不是"}
+    {
+        "不要",
+        "不要的",
+        "不需要",
+        "不带",
+        "没有",
+        "去掉",
+        "排除",
+        "不含",
+        "不是",
+        *_BIE_PREFIX_NEGATION_CUES,
+    }
 )
 _ENGLISH_NEGATION_CUES: frozenset[str] = frozenset({"without", "excluding", "except", "no", "not"})
+_ENGLISH_NEGATION_STOPWORDS: frozenset[str] = frozenset({"a", "an", "the", "too", "very", "so"})
 # After these cues, a following 的 closes the excluded noun and returns to positive
-# (「不含金属的木头敲击」). 不要 / without keep the rest of the clause excluded.
-_RELATIVE_EXCLUSION_CUES: frozenset[str] = frozenset({"排除", "不含", "没有"})
+# (「不含金属的木头敲击」「不要金属的木头敲击」).
+_RELATIVE_EXCLUSION_CUES: frozenset[str] = frozenset(
+    {"排除", "不含", "没有", "不要", "不需要", "不带"}
+)
 _POSITIVE_ONLY: frozenset[str] = frozenset({"只要", "只有"})
 
 _FILLERS = {
@@ -447,6 +471,15 @@ _LEXICON: tuple[str, ...] = tuple(
 )
 
 _SINGLE_CHAR_TERMS: frozenset[str] = frozenset(key for key in _TERM_MAP if len(key) == 1)
+_STRUCTURAL_SINGLE_FILLERS: frozenset[str] = frozenset({"的"})
+_SINGLE_CHAR_FILLERS: frozenset[str] = (
+    frozenset(key for key in _FILLERS if len(key) == 1) - _STRUCTURAL_SINGLE_FILLERS
+)
+_PREFIX_SINGLE_FILLERS: frozenset[str] = frozenset({"带", "像", "请", "找", "查"})
+_CONJ_SINGLE_FILLERS: frozenset[str] = frozenset({"和", "与", "或"})
+_SUFFIX_SINGLE_FILLERS: frozenset[str] = frozenset({"声", "了", "后"})
+_CN_NUMERAL_CHARS: frozenset[str] = frozenset("零一二三四五六七八九十百千万两")
+_BIT_NON_AUDIO_SUFFIX_CHARS: frozenset[str] = frozenset("置于数移次面")
 
 
 @dataclass(frozen=True, slots=True)
@@ -493,52 +526,122 @@ def _match_at(term: str, index: int) -> tuple[str, str] | None:
 def _cjk_segments(term: str) -> list[_Atom]:
     """Greedy longest-match segmentation with unknown spans kept intact.
 
-    One-character source terms are accepted only when they are not glued to
-    unmatched CJK. Unknown runs stay as a single ``unknown`` atom so they are
-    never split into tags the rules claim to have understood.
+    One-character terms and one-character lexical fillers require both-sided
+    adhesion protection so unlisted CJK compounds (「磁带」「传送带」「和弦」
+    「后坐力」「麦克风」「闹钟」「火箭」) are never split, while 「别」-prefixed
+    negation cues require a left boundary so 「特别」「识别」「区别」「告别」
+    「类别」 are never flipped into exclusions.
     """
     atoms: list[_Atom] = []
     index = 0
+    prev_unknown = False
+    prev_single_term = False
     while index < len(term):
-        match = _match_at(term, index)
-        if match is not None:
-            kind, key = match
-            if kind == "term" and key in _SINGLE_CHAR_TERMS:
-                end = index + len(key)
-                if end < len(term) and _accepted_match(term, end) is None:
-                    # Glued to following unmatched CJK: start an unknown span.
-                    match = None
+        match = _accepted_match(
+            term,
+            index,
+            prev_unknown=prev_unknown,
+            prev_single_term=prev_single_term,
+        )
         if match is not None:
             kind, key = match
             if kind == "term":
                 atoms.append(_Atom("term", key, _TERM_MAP[key]))
+                prev_single_term = key in _SINGLE_CHAR_TERMS
             elif kind == "negation":
                 atoms.append(_Atom("negation", key, key, cue=key))
+                prev_single_term = False
             elif kind == "only":
                 atoms.append(_Atom("only", key, key))
+                prev_single_term = False
             else:
                 atoms.append(_Atom("filler", key, key))
+                prev_single_term = False
+            prev_unknown = False
             index += len(key)
             continue
         # Consume a maximal unknown span up to the next accepted match.
         start = index
         index += 1
-        while index < len(term) and _accepted_match(term, index) is None:
+        while (
+            index < len(term)
+            and _accepted_match(
+                term, index, prev_unknown=True, prev_single_term=False
+            )
+            is None
+        ):
             index += 1
         span = term[start:index]
         atoms.append(_Atom("unknown", span, span))
+        prev_unknown = True
+        prev_single_term = False
     return atoms
 
 
-def _accepted_match(term: str, index: int) -> tuple[str, str] | None:
+def _accepted_match(
+    term: str,
+    index: int,
+    *,
+    prev_unknown: bool = False,
+    prev_single_term: bool = False,
+) -> tuple[str, str] | None:
     match = _match_at(term, index)
     if match is None:
         return None
     kind, key = match
-    if kind == "term" and key in _SINGLE_CHAR_TERMS:
-        end = index + len(key)
-        if end < len(term) and _match_at(term, end) is None:
+    end = index + len(key)
+
+    # Left-boundary protection for 「别」 / 「别放」 / 「别加」 etc.
+    if kind == "negation" and key in _BIE_PREFIX_NEGATION_CUES:
+        if index > 0:
             return None
+        if key == "别" and any(term.startswith(w, index) for w in _BIE_NON_NEGATION_PREFIXES):
+            return None
+        return match
+
+    # Boundary protection for 「八位」 so 「十八位」 / 「八位置」 / 「八位数」 are never misparsed.
+    if kind == "term" and key == "八位":
+        if index > 0 and term[index - 1] in _CN_NUMERAL_CHARS:
+            return None
+        if end < len(term) and term[end] in _BIT_NON_AUDIO_SUFFIX_CHARS:
+            return None
+        return match
+
+    # Both-sided anti-adhesion protection for single-character nouns/terms.
+    if kind == "term" and key in _SINGLE_CHAR_TERMS:
+        if prev_unknown or prev_single_term:
+            return None
+        if end < len(term):
+            nxt = _accepted_match(term, end, prev_unknown=False, prev_single_term=True)
+            if nxt is None:
+                return None
+        return match
+
+    # Both-sided & positional anti-adhesion protection for single-character fillers.
+    if kind == "filler" and key in _SINGLE_CHAR_FILLERS:
+        if prev_unknown:
+            return None
+        if len(term) == 1:
+            return match
+        if key in _PREFIX_SINGLE_FILLERS:
+            if end == len(term):
+                return None
+            if _accepted_match(term, end, prev_unknown=False, prev_single_term=False) is None:
+                return None
+        elif key in _CONJ_SINGLE_FILLERS:
+            if index == 0 or end == len(term):
+                return None
+            if _accepted_match(term, end, prev_unknown=False, prev_single_term=False) is None:
+                return None
+        elif key in _SUFFIX_SINGLE_FILLERS:
+            if index == 0:
+                return None
+            if end < len(term) and (
+                _accepted_match(term, end, prev_unknown=False, prev_single_term=False) is None
+            ):
+                return None
+        return match
+
     return match
 
 
@@ -641,13 +744,22 @@ def interpret(text: str, *, max_descriptions: int = 3) -> InterpretedQuery:
     cue_waiting_for_object = False
     active_cue = ""
     excluded_this_clause = 0
+    neg_had_prior_positive = False
+    segment_excl_start = 0
+    de_replace_from: int | None = None
+    neg_pending_boundary = False
 
     def close_exclusion() -> None:
         nonlocal polarity_negative, cue_waiting_for_object, active_cue, excluded_this_clause
+        nonlocal neg_had_prior_positive, segment_excl_start, de_replace_from, neg_pending_boundary
         polarity_negative = False
         cue_waiting_for_object = False
         active_cue = ""
         excluded_this_clause = 0
+        neg_had_prior_positive = False
+        segment_excl_start = len(excluded)
+        de_replace_from = None
+        neg_pending_boundary = False
 
     for atom in atoms:
         if atom.kind in {"separator", "boundary"}:
@@ -655,16 +767,23 @@ def interpret(text: str, *, max_descriptions: int = 3) -> InterpretedQuery:
                 if cue_waiting_for_object:
                     uncertain = True
                 close_exclusion()
+            elif polarity_negative and excluded_this_clause > 0:
+                neg_pending_boundary = True
             flush_group()
             continue
         if atom.kind == "negation":
             seen_cue = True
-            if polarity_negative or cue_waiting_for_object:
+            if cue_waiting_for_object:
+                # Two negation cues back-to-back with no object in between ("不是没有水花").
                 uncertain = True
             polarity_negative = True
             cue_waiting_for_object = True
             active_cue = atom.cue or atom.raw
             excluded_this_clause = 0
+            neg_had_prior_positive = bool(positives)
+            segment_excl_start = len(excluded)
+            de_replace_from = None
+            neg_pending_boundary = False
             flush_group()
             continue
         if atom.kind == "only":
@@ -675,21 +794,43 @@ def interpret(text: str, *, max_descriptions: int = 3) -> InterpretedQuery:
             continue
         if atom.kind == "filler":
             dropped.append(atom.raw)
-            if (
+            if polarity_negative and atom.raw == "的" and excluded_this_clause > 0:
+                if neg_had_prior_positive:
+                    # Post-positioned 「A的B」 stays negative; head B replaces modifier A.
+                    de_replace_from = segment_excl_start
+                    neg_pending_boundary = False
+                elif active_cue in _RELATIVE_EXCLUSION_CUES:
+                    close_exclusion()
+                    flush_group()
+            elif (
                 polarity_negative
-                and atom.raw == "的"
-                and active_cue in _RELATIVE_EXCLUSION_CUES
+                and atom.raw in _CONJ_SINGLE_FILLERS
                 and excluded_this_clause > 0
             ):
-                close_exclusion()
-                flush_group()
+                neg_pending_boundary = True
             continue
 
         # Content-bearing: term, english, or unknown span.
+        if (
+            polarity_negative
+            and atom.kind == "english"
+            and atom.raw.casefold() in _ENGLISH_NEGATION_STOPWORDS
+        ):
+            dropped.append(atom.raw)
+            continue
+
         if atom.kind == "unknown":
             omitted.append(atom.raw)
 
         if polarity_negative:
+            if de_replace_from is not None:
+                del excluded[de_replace_from:]
+                segment_excl_start = de_replace_from
+                de_replace_from = None
+                neg_pending_boundary = False
+            elif neg_pending_boundary:
+                segment_excl_start = len(excluded)
+                neg_pending_boundary = False
             excluded.append(atom.value)
             excluded_this_clause += 1
             cue_waiting_for_object = False

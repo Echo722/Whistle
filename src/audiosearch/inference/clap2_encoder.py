@@ -23,6 +23,7 @@ legal, comparing it with a ``clap-htsat-unfused`` vector is not (different ids).
 
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Callable, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass
@@ -31,7 +32,7 @@ from typing import Any
 
 import numpy as np
 
-from .runtime import plan_device, require_torch
+from .runtime import plan_device, probe_cuda, require_torch
 from .spaces import EmbeddingSpace, ModelFingerprint, ModelUnavailableError, l2_normalize
 
 DEFAULT_CLAP2_MODEL = "laion/clap2-large-audioxl-s1B"
@@ -44,39 +45,93 @@ CLAP2_WINDOW_SECONDS = 10.0
 CLAP2_PREPROCESSING_VERSION = "clap2-openclip-v1/mono32k/logmel128-patch16/10s"
 
 
+_SNAPSHOT_MARKER_FILES: frozenset[str] = frozenset(
+    {"config.json", "open_clip_config.json", "tokenizer_config.json"}
+)
+_SNAPSHOT_WEIGHT_SUFFIXES: frozenset[str] = frozenset({".safetensors", ".bin", ".pt", ".pth"})
+
+
+def _is_cuda_oom(torch_mod: Any, exc: BaseException) -> bool:
+    cuda_mod = getattr(torch_mod, "cuda", None)
+    oom_cls = getattr(cuda_mod, "OutOfMemoryError", None) if cuda_mod is not None else None
+    if oom_cls is not None and isinstance(exc, oom_cls):
+        return True
+    return "out of memory" in str(exc).lower()
+
+
+def _safe_empty_cuda_cache(torch_mod: Any) -> None:
+    cuda_mod = getattr(torch_mod, "cuda", None)
+    if cuda_mod is None:
+        return
+    try:
+        if cuda_mod.is_available():
+            cuda_mod.empty_cache()
+    except Exception:
+        pass
+
+
+def is_valid_snapshot_dir(path: Path) -> bool:
+    """Return True when ``path`` is a non-empty snapshot containing real config/weights."""
+    try:
+        if not path.is_dir():
+            return False
+        for entry in path.iterdir():
+            if not entry.is_file():
+                continue
+            name = entry.name
+            if name in _SNAPSHOT_MARKER_FILES or entry.suffix.lower() in _SNAPSHOT_WEIGHT_SUFFIXES:
+                return True
+    except OSError:
+        return False
+    return False
+
+
 def encode_in_length_buckets(
     lengths: Sequence[int],
     batch_size: int,
     run_batch: Callable[[list[int]], np.ndarray],
     is_oom: Callable[[BaseException], bool],
+    *,
+    on_oom: Callable[[], None] | None = None,
 ) -> np.ndarray:
     """Run ``run_batch`` over length-sorted buckets and restore input order.
 
     ``run_batch`` receives original indices and returns a ``(k, dim)`` array. A
-    failure for which ``is_oom`` is true splits the batch in half and retries;
-    a single-item batch (or any other error) is re-raised.
+    failure for which ``is_oom`` is true exits the ``except`` frame first (so
+    failed tensors can be released), optionally runs ``on_oom``, halves the
+    batch iteratively, and retries; a single-item batch or other error re-raises.
     """
     n = len(lengths)
     if n == 0:
         return np.zeros((0, 0), dtype=np.float32)
     size = max(1, int(batch_size))
     order = sorted(range(n), key=lambda i: (lengths[i], i))
-
-    def run(idxs: list[int]) -> list[tuple[list[int], np.ndarray]]:
+    pending: deque[list[int]] = deque(
+        order[start : start + size] for start in range(0, n, size)
+    )
+    out: np.ndarray | None = None
+    while pending:
+        idxs = pending.popleft()
+        oom_hit = False
         try:
-            return [(idxs, np.asarray(run_batch(idxs)))]
+            rows = np.asarray(run_batch(idxs))
         except Exception as exc:  # noqa: BLE001 - only OOM is recoverable
             if len(idxs) > 1 and is_oom(exc):
-                mid = len(idxs) // 2
-                return run(idxs[:mid]) + run(idxs[mid:])
-            raise
-
-    out: np.ndarray | None = None
-    for start in range(0, n, size):
-        for idxs, rows in run(order[start : start + size]):
-            if out is None:
-                out = np.empty((n, rows.shape[1]), dtype=rows.dtype)
-            out[idxs] = rows
+                oom_hit = True
+            else:
+                if is_oom(exc) and on_oom is not None:
+                    on_oom()
+                raise
+        if oom_hit:
+            if on_oom is not None:
+                on_oom()
+            mid = len(idxs) // 2
+            pending.appendleft(idxs[mid:])
+            pending.appendleft(idxs[:mid])
+            continue
+        if out is None:
+            out = np.empty((n, rows.shape[1]), dtype=rows.dtype)
+        out[idxs] = rows
     assert out is not None
     return out
 
@@ -86,27 +141,38 @@ def snapshot_directory(model_id: str, revision: str, cache_root: Path | None) ->
 
     ``cache_root`` is an ``HF_HOME``-style directory (the one that contains
     ``hub/``); the default resolves via ``HF_HOME``. If ``revision`` is empty or
-    ``"latest"``, pick the newest snapshot directory on disk; otherwise require
-    the exact pinned revision folder. Never triggers a network fetch.
+    ``"latest"``, prefer ``refs/main`` when it points to a valid non-empty
+    snapshot, then fall back to the newest valid snapshot directory on disk.
+    Never triggers a network fetch.
     """
     if cache_root is None:
-        cache_root = Path(_default_hf_home())
+        cache_root = Path(_default_hf_home()).expanduser()
+    else:
+        cache_root = Path(cache_root).expanduser()
     repo = "models--" + model_id.replace("/", "--")
-    snapshots = cache_root / "hub" / repo / "snapshots"
+    repo_dir = cache_root / "hub" / repo
+    snapshots = repo_dir / "snapshots"
     if revision in ("", "latest"):
+        refs_main = repo_dir / "refs" / "main"
+        try:
+            if refs_main.is_file():
+                ref_rev = refs_main.read_text(encoding="utf-8").strip()
+                if ref_rev:
+                    ref_dir = snapshots / ref_rev
+                    if is_valid_snapshot_dir(ref_dir):
+                        return ref_dir
+        except OSError:
+            pass
         if snapshots.is_dir():
-            candidates = sorted(
-                (p for p in snapshots.iterdir() if p.is_dir()),
-                key=lambda p: p.stat().st_mtime,
-                reverse=True,
-            )
-            if candidates:
-                return candidates[0]
+            valid_cands = [p for p in snapshots.iterdir() if is_valid_snapshot_dir(p)]
+            valid_cands.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+            if valid_cands:
+                return valid_cands[0]
         raise ModelUnavailableError(
             f"No cached snapshot found for {model_id} in {snapshots}; download it locally first"
         )
     candidate = snapshots / revision
-    if candidate.is_dir():
+    if is_valid_snapshot_dir(candidate):
         return candidate
     raise ModelUnavailableError(
         f"CLAP2 snapshot {model_id}@{revision[:12]} is not in {snapshots}; "
@@ -117,7 +183,10 @@ def snapshot_directory(model_id: str, revision: str, cache_root: Path | None) ->
 def _default_hf_home() -> str:
     import os
 
-    return os.environ.get("HF_HOME") or str(Path.home() / ".cache" / "huggingface")
+    raw = os.environ.get("HF_HOME", "").strip()
+    if raw:
+        return str(Path(raw).expanduser())
+    return str(Path.home() / ".cache" / "huggingface")
 
 
 @dataclass
@@ -226,9 +295,10 @@ class Clap2Encoder:
         try:
             import torch
 
-            if torch.cuda.is_available():
+            ok, _ = probe_cuda()
+            if ok:
                 torch.cuda.empty_cache()
-        except ImportError:  # pragma: no cover
+        except Exception:  # pragma: no cover
             pass
 
     @property
@@ -297,12 +367,14 @@ class Clap2Encoder:
             return embeddings.float().cpu().numpy()
 
         def is_oom(exc: BaseException) -> bool:
-            if isinstance(exc, torch.cuda.OutOfMemoryError):
-                torch.cuda.empty_cache()
-                return True
-            return False
+            return _is_cuda_oom(torch, exc)
 
-        return l2_normalize(encode_in_length_buckets(lengths, size, run_batch, is_oom))
+        def on_oom() -> None:
+            _safe_empty_cuda_cache(torch)
+
+        return l2_normalize(
+            encode_in_length_buckets(lengths, size, run_batch, is_oom, on_oom=on_oom)
+        )
 
     def encode_audio_items(
         self,
@@ -347,13 +419,36 @@ class Clap2Encoder:
             return np.zeros((0, self.space.dimension), dtype=np.float32)  # type: ignore[union-attr]
         torch = self._torch
         device = self._model_device()
-        size = batch_size or self.config.batch_size
+        size = max(1, int(batch_size or self.config.batch_size))
         outputs: list[np.ndarray] = []
-        for start in range(0, len(texts), size):
-            tokens = self._tokenizer(texts[start : start + size]).to(device)
+
+        def _forward_texts(sub_texts: list[str]) -> np.ndarray:
+            tokens = self._tokenizer(sub_texts).to(device)
             with torch.inference_mode(), self._autocast_ctx():
                 embeddings = self._model.encode_text(tokens, normalize=True)
-            outputs.append(embeddings.float().cpu().numpy())
+            return embeddings.float().cpu().numpy()
+
+        pending: deque[list[str]] = deque(
+            list(texts[start : start + size]) for start in range(0, len(texts), size)
+        )
+        while pending:
+            sub_texts = pending.popleft()
+            oom_hit = False
+            try:
+                outputs.append(_forward_texts(sub_texts))
+            except Exception as exc:  # noqa: BLE001 - halve batch iteratively on OOM
+                if _is_cuda_oom(torch, exc) and len(sub_texts) > 1:
+                    oom_hit = True
+                else:
+                    if _is_cuda_oom(torch, exc):
+                        _safe_empty_cuda_cache(torch)
+                    raise
+            if oom_hit:
+                _safe_empty_cuda_cache(torch)
+                mid = len(sub_texts) // 2
+                pending.appendleft(sub_texts[mid:])
+                pending.appendleft(sub_texts[:mid])
+
         return l2_normalize(np.concatenate(outputs, axis=0))
 
 
@@ -380,5 +475,6 @@ __all__ = [
     "Clap2EncoderConfig",
     "clap2_space",
     "encode_in_length_buckets",
+    "is_valid_snapshot_dir",
     "snapshot_directory",
 ]

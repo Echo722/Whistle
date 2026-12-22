@@ -7,20 +7,44 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-from audiosearch.retrieval.query.interpret import interpret
+from audiosearch.retrieval.query.interpret import (
+    _ENGLISH_NEGATION_STOPWORDS,
+    _RELATIVE_EXCLUSION_CUES,
+    _tokenize,
+    interpret,
+)
 
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]+")
 _ASCII_TOKEN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9'_-]*")
+_EN_NEG_STOPWORD_ALT = "|".join(
+    re.escape(w) for w in sorted(_ENGLISH_NEGATION_STOPWORDS, key=len, reverse=True)
+)
+# Boolean ME syntax: -term / -"phrase" and UPPERCASE NOT (never hijack lowercase "not").
 _NEG_TOKEN_RE = re.compile(
-    r'(?:(?<=^)|(?<=\s))(?:-"([^"]+)"|-([^\s]+)|NOT\s+"([^"]+)"|NOT\s+([^\s]+))',
+    r'(?:(?<=^)|(?<=\s))'
+    r'(?:-"([^"]+)"|-([^\s]+)|'
+    rf'NOT\s+(?:(?i:{_EN_NEG_STOPWORD_ALT})\s+)*"([^"]+)"|'
+    rf'NOT\s+(?:(?i:{_EN_NEG_STOPWORD_ALT})\s+)*([^\s]+))'
+)
+_NUMERIC_VAL_RE = re.compile(
+    r"^\d+(?:\.\d+)?(?:db|lufs|lkfs|hz|khz|ms|s|st|%)?$",
     re.IGNORECASE,
 )
-_CN_NEG_CLAUSE_RE = re.compile(r"(?:不要|排除|不含|没有|去掉|别)[\u4e00-\u9fffA-Za-z0-9_-]*")
 
 # Spoken numeric+unit phrases normalized before ``interpret()`` (which splits digits & CJK).
 _PRE_NORMALIZATIONS: tuple[tuple[re.Pattern[str], str], ...] = (
-    (re.compile(r"(?i)(?:8|八)\s*-?\s*位"), " eight-bit chiptune "),
-    (re.compile(r"(?i)(?:16|十六)\s*-?\s*位"), " sixteen-bit retro "),
+    (
+        re.compile(
+            r"(?:(?<![0-9])8|(?<![零一二三四五六七八九十百千万两])八)\s*-?\s*位(?!置|于|数|移|次|面)"
+        ),
+        " eight-bit chiptune ",
+    ),
+    (
+        re.compile(
+            r"(?:(?<![0-9])16|(?<![零一二三四五六七八九十百千万两])十六)\s*-?\s*位(?!置|于|数|移|次|面)"
+        ),
+        " sixteen-bit retro ",
+    ),
 )
 
 
@@ -52,9 +76,32 @@ def _extract_me_exclusions(query: str) -> tuple[str, list[str]]:
     exclusions: list[str] = []
 
     def _collect(match: re.Match[str]) -> str:
-        raw_val = next((g for g in match.groups() if g is not None), "").strip()
-        if raw_val:
-            exclusions.append(raw_val)
+        quoted_minus, bare_minus, quoted_not, bare_not = match.groups()
+        is_not = quoted_not is not None or bare_not is not None
+        raw_val = (
+            quoted_minus
+            if quoted_minus is not None
+            else bare_minus
+            if bare_minus is not None
+            else quoted_not
+            if quoted_not is not None
+            else bare_not
+            if bare_not is not None
+            else ""
+        ).strip()
+        if bare_minus is not None:
+            # Preserve negative numeric tokens such as "-12dB" or "-3.5".
+            if _NUMERIC_VAL_RE.fullmatch(raw_val):
+                return match.group(0)
+            # Clean unclosed quote forms like `-"fire` without leaking raw `"`.
+            raw_val = raw_val.strip('"')
+        elif bare_not is not None:
+            raw_val = raw_val.strip('"')
+            if raw_val.casefold() in _ENGLISH_NEGATION_STOPWORDS:
+                return " "
+        if not raw_val:
+            return " " if is_not else match.group(0)
+        exclusions.append(raw_val)
         return " "
 
     positive = _NEG_TOKEN_RE.sub(_collect, query)
@@ -62,13 +109,108 @@ def _extract_me_exclusions(query: str) -> tuple[str, list[str]]:
     return positive, exclusions
 
 
-def _expand_exclusion_terms(raw_terms: list[str], extra_translated: tuple[str, ...]) -> tuple[str, ...]:
+def _extract_positive_text(text: str) -> str:
+    """Strip recognized Chinese/English negation clauses while preserving positive spans."""
+    atoms = _tokenize(text)
+    parts: list[str] = []
+    need_space = False
+    prev_is_cjk = False
+    polarity_negative = False
+    active_cue = ""
+    excluded_this_clause = 0
+    has_positive_content = False
+    neg_had_prior_positive = False
+
+    for atom in atoms:
+        if atom.kind == "separator":
+            polarity_negative = False
+            active_cue = ""
+            excluded_this_clause = 0
+            neg_had_prior_positive = False
+            if parts:
+                need_space = True
+            continue
+        if atom.kind == "boundary":
+            if parts:
+                need_space = True
+            continue
+        if atom.kind == "negation":
+            polarity_negative = True
+            active_cue = atom.cue or atom.raw
+            excluded_this_clause = 0
+            neg_had_prior_positive = has_positive_content
+            continue
+        if atom.kind == "only":
+            polarity_negative = False
+            active_cue = ""
+            excluded_this_clause = 0
+            neg_had_prior_positive = False
+            if parts:
+                need_space = True
+            continue
+        if atom.kind == "filler":
+            if polarity_negative:
+                if (
+                    atom.raw == "的"
+                    and not neg_had_prior_positive
+                    and active_cue in _RELATIVE_EXCLUSION_CUES
+                    and excluded_this_clause > 0
+                ):
+                    polarity_negative = False
+                    active_cue = ""
+                    excluded_this_clause = 0
+                    neg_had_prior_positive = False
+                    if parts:
+                        need_space = True
+                continue
+            cur_is_cjk = _has_cjk(atom.raw)
+            if parts and (need_space or not (prev_is_cjk and cur_is_cjk)):
+                parts.append(" ")
+            parts.append(atom.raw)
+            need_space = False
+            prev_is_cjk = cur_is_cjk
+            continue
+
+        if (
+            polarity_negative
+            and atom.kind == "english"
+            and atom.raw.casefold() in _ENGLISH_NEGATION_STOPWORDS
+        ):
+            continue
+
+        if polarity_negative:
+            excluded_this_clause += 1
+            continue
+
+        has_positive_content = True
+
+        cur_is_cjk = _has_cjk(atom.raw)
+        if parts and (need_space or not (prev_is_cjk and cur_is_cjk)):
+            parts.append(" ")
+        parts.append(atom.raw)
+        need_space = False
+        prev_is_cjk = cur_is_cjk
+
+    return " ".join("".join(parts).split())
+
+
+_EXCLUSION_TOKEN_SYNONYMS: dict[str, tuple[str, ...]] = {
+    "metallic": ("metal",),
+}
+
+
+def _expand_exclusion_terms(
+    raw_terms: list[str], extra_translated: tuple[str, ...]
+) -> tuple[str, ...]:
     seen: list[str] = []
 
     def add(term: str) -> None:
         cleaned = term.strip().casefold()
         if cleaned and cleaned not in seen:
             seen.append(cleaned)
+            for syn in _EXCLUSION_TOKEN_SYNONYMS.get(cleaned, ()):
+                if syn not in seen:
+                    seen.append(syn)
 
     for raw in raw_terms:
         add(raw)
@@ -129,9 +271,8 @@ def analyze_ai_query(query: str) -> AiQueryPlan:
     interpreted = interpret(interp_input) if interp_input else None
 
     if interpreted is not None and interpreted.exclusion_scope == "recognized_not_enforced":
-        # Remove Chinese negation clauses from positive query sent to dense text tower.
-        cleaned_pos = _CN_NEG_CLAUSE_RE.sub(" ", positive_raw)
-        cleaned_pos = " ".join(cleaned_pos.split())
+        # Strip recognized Chinese & English negation clauses from dense text query.
+        cleaned_pos = _extract_positive_text(positive_raw)
         if cleaned_pos:
             positive_text_query = cleaned_pos
         elif interpreted.audio_descriptions:

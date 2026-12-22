@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass
@@ -10,8 +11,8 @@ from typing import Any
 
 import numpy as np
 
-from .clap2_encoder import snapshot_directory
-from .runtime import plan_device, require_torch, require_transformers
+from .clap2_encoder import _is_cuda_oom, _safe_empty_cuda_cache, snapshot_directory
+from .runtime import plan_device, probe_cuda, require_torch, require_transformers
 from .spaces import EmbeddingSpace, ModelFingerprint, ModelUnavailableError, l2_normalize
 
 DEFAULT_QWEN3_MODEL = "Qwen/Qwen3-Embedding-0.6B"
@@ -98,17 +99,18 @@ class Qwen3TextEncoder:
                 f"Qwen3 text model {self.config.model_id} could not be loaded: "
                 f"{type(exc).__name__}: {exc}"
             ) from exc
+        hidden_dim = int(model.config.hidden_size)
+        out_dim = int(self.config.mrl_dim) if self.config.mrl_dim is not None else hidden_dim
+        if out_dim <= 0 or out_dim > hidden_dim:
+            del model
+            raise ValueError(f"invalid MRL dimension {out_dim} for hidden_size {hidden_dim}")
+
         model.eval()
         model.to(device.device)
         self._tokenizer = tokenizer
         self._model = model
         self._precision = resolved_precision
         self.snapshot = snapshot
-
-        hidden_dim = int(model.config.hidden_size)
-        out_dim = int(self.config.mrl_dim) if self.config.mrl_dim else hidden_dim
-        if out_dim <= 0 or out_dim > hidden_dim:
-            raise ValueError(f"invalid MRL dimension {out_dim} for hidden_size {hidden_dim}")
 
         resolved_revision = snapshot.name
         self.space = EmbeddingSpace(
@@ -137,9 +139,10 @@ class Qwen3TextEncoder:
         try:
             import torch
 
-            if torch.cuda.is_available():
+            ok, _ = probe_cuda()
+            if ok:
                 torch.cuda.empty_cache()
-        except ImportError:  # pragma: no cover
+        except Exception:  # pragma: no cover
             pass
 
     def _require_loaded(self) -> None:
@@ -154,44 +157,45 @@ class Qwen3TextEncoder:
 
         torch = self._torch
         device = next(self._model.parameters()).device
-        size = batch_size or self.config.batch_size
+        size = max(1, int(batch_size or self.config.batch_size))
         out_dim = self.space.dimension
         outputs: list[np.ndarray] = []
 
-        def _is_oom(exc: BaseException) -> bool:
-            cuda_mod = getattr(torch, "cuda", None)
-            oom_cls = getattr(cuda_mod, "OutOfMemoryError", None) if cuda_mod is not None else None
-            if oom_cls is not None and isinstance(exc, oom_cls):
-                return True
-            return "out of memory" in str(exc).lower()
+        def _forward_chunk(sub_chunk: list[str]) -> np.ndarray:
+            encoded = self._tokenizer(
+                sub_chunk,
+                padding=True,
+                truncation=True,
+                max_length=self.config.max_tokens,
+                return_tensors="pt",
+            ).to(device)
+            with torch.inference_mode(), self._autocast_ctx():
+                model_out = self._model(**encoded)
+                pooled = last_token_pool(model_out.last_hidden_state, encoded["attention_mask"])
+                pooled = pooled[:, :out_dim]
+            return pooled.float().cpu().numpy()
 
-        def _encode_chunk(sub_chunk: list[str]) -> list[np.ndarray]:
+        pending: deque[list[str]] = deque(
+            [str(t) if t else " " for t in texts[start : start + size]]
+            for start in range(0, len(texts), size)
+        )
+        while pending:
+            sub_chunk = pending.popleft()
+            oom_hit = False
             try:
-                encoded = self._tokenizer(
-                    sub_chunk,
-                    padding=True,
-                    truncation=True,
-                    max_length=self.config.max_tokens,
-                    return_tensors="pt",
-                ).to(device)
-                with torch.inference_mode(), self._autocast_ctx():
-                    model_out = self._model(**encoded)
-                    pooled = last_token_pool(model_out.last_hidden_state, encoded["attention_mask"])
-                    pooled = pooled[:, :out_dim]
-                return [pooled.float().cpu().numpy()]
-            except Exception as exc:  # noqa: BLE001 - halve batch and retry on OOM
-                if _is_oom(exc):
-                    cuda_mod = getattr(torch, "cuda", None)
-                    if cuda_mod is not None and cuda_mod.is_available():
-                        cuda_mod.empty_cache()
-                    if len(sub_chunk) > 1:
-                        mid = len(sub_chunk) // 2
-                        return _encode_chunk(sub_chunk[:mid]) + _encode_chunk(sub_chunk[mid:])
-                raise
-
-        for start in range(0, len(texts), size):
-            chunk = [str(t) if t else " " for t in texts[start : start + size]]
-            outputs.extend(_encode_chunk(chunk))
+                outputs.append(_forward_chunk(sub_chunk))
+            except Exception as exc:  # noqa: BLE001 - halve batch iteratively on OOM
+                if _is_cuda_oom(torch, exc) and len(sub_chunk) > 1:
+                    oom_hit = True
+                else:
+                    if _is_cuda_oom(torch, exc):
+                        _safe_empty_cuda_cache(torch)
+                    raise
+            if oom_hit:
+                _safe_empty_cuda_cache(torch)
+                mid = len(sub_chunk) // 2
+                pending.appendleft(sub_chunk[mid:])
+                pending.appendleft(sub_chunk[:mid])
 
         return l2_normalize(np.concatenate(outputs, axis=0))
 

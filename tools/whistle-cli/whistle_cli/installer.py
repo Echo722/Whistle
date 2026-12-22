@@ -9,7 +9,13 @@ import sys
 from importlib import resources
 from pathlib import Path
 
-from whistle_cli.ipc_client import read_saved_config, write_saved_config
+from whistle_cli.ipc_client import (
+    _infer_models_dir,
+    _normalize_profile,
+    _resolve_profile,
+    read_saved_config,
+    write_saved_config,
+)
 
 SKILL_NAME = "whistle-cli"
 SKILL_TARGETS = ("agents", "antigravity", "claude", "codex", "cursor", "gemini")
@@ -57,6 +63,7 @@ def configure_whistle(
     whistle_dir: str | None = None,
     db_path: str | None = None,
     models_dir: str | None = None,
+    profile: str | None = None,
 ) -> Path:
     """Detect Whistle repo or portable bundle and save ``%APPDATA%/whistle-cli/config.json``."""
     base_dir = Path(whistle_dir).expanduser().resolve() if whistle_dir else Path.cwd().resolve()
@@ -115,12 +122,16 @@ def configure_whistle(
             src_dir = s_cand.resolve()
             break
 
+    saved_cfg = read_saved_config() or {}
+    eff_profile = _normalize_profile(profile) or _resolve_profile(
+        data_dir, saved_cfg, prefer_saved=False
+    )
+
     resolved_models: Path | None = Path(models_dir).expanduser().resolve() if models_dir else None
     if resolved_models is None:
-        for m_cand in (data_dir / "models" / "hf", app_root / "models" / "hf"):
-            if m_cand.is_dir():
-                resolved_models = m_cand.resolve()
-                break
+        inferred = _infer_models_dir(data_dir, profile=eff_profile)
+        if inferred is not None:
+            resolved_models = inferred.resolve()
 
     cfg_file = write_saved_config(
         {
@@ -130,12 +141,14 @@ def configure_whistle(
             "runtime_kind": runtime_kind,
             "runner_exe": str(runner_exe),
             "pythonpath": str(src_dir) if src_dir else "",
+            "profile": eff_profile,
         }
     )
     print(f"config written  : {cfg_file}")
     print(f"library db      : {resolved_db} (exists: {resolved_db.is_file()})")
     print(f"runtime runner  : {runner_exe} ({runtime_kind})")
     print(f"models dir      : {resolved_models or '(auto/HF_HOME)'}")
+    print(f"ai profile      : {eff_profile}")
     return cfg_file
 
 

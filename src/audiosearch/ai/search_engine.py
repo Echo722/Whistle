@@ -2,22 +2,34 @@
 
 from __future__ import annotations
 
+import functools
+import math
+import re
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 
-from audiosearch.ai.indexer import decode_audio_windows_mono, resolve_hf_cache_root
+from audiosearch.ai.indexer import (
+    WINDOW_SECONDS,
+    decode_audio_windows_mono,
+    plan_audio_windows,
+    resolve_hf_cache_root,
+)
 from audiosearch.ai.query_rules import AiQueryPlan, analyze_ai_query
 from audiosearch.ai.vector_store import AudioWindowMatch, LibraryVectorIndex
 from audiosearch.inference.clap2_encoder import Clap2Encoder, Clap2EncoderConfig
+from audiosearch.inference.coordinator import InferenceCoordinator
 from audiosearch.inference.qwen3_encoder import Qwen3TextEncoder, Qwen3TextEncoderConfig
-from audiosearch.library.store import FileRecord, LibraryStore, QueryFilter
+from audiosearch.library.store import FileRecord, LibraryStore, QueryFilter, safe_path_exists
+
+_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 
 DEFAULT_TEXT_MIN_SCORE = 0.24
 DEFAULT_AUDIO_MIN_SCORE = 0.16
@@ -59,13 +71,21 @@ class AiSearchResponse:
 
 
 def _fmt_window_clock(seconds: float) -> str:
-    sec = max(0.0, float(seconds))
+    raw = float(seconds)
+    if not math.isfinite(raw):
+        return "0:00"
+    sec = max(0.0, raw)
     mins, rem = divmod(sec, 60.0)
     return f"{int(mins)}:{int(rem):02d}"
 
 
 def _semantic_relevance_pct(score: float) -> int:
     return min(99, max(12, int(round(score * 98.0))))
+
+
+@functools.lru_cache(maxsize=256)
+def _compile_ascii_exclusion_re(term: str) -> re.Pattern[str]:
+    return re.compile(rf"(?<![A-Za-z0-9]){re.escape(term)}(?![A-Za-z0-9])")
 
 
 def _matches_exclusions(rec: FileRecord, exclusions: tuple[str, ...]) -> bool:
@@ -82,7 +102,16 @@ def _matches_exclusions(rec: FileRecord, exclusions: tuple[str, ...]) -> bool:
         )
         if part
     ).casefold()
-    return any(term in haystack for term in exclusions)
+    for term in exclusions:
+        if not term:
+            continue
+        if _CJK_RE.search(term):
+            if term in haystack:
+                return True
+        else:
+            if _compile_ascii_exclusion_re(term).search(haystack) is not None:
+                return True
+    return False
 
 
 def _same_folder_or_package(rec: FileRecord, seed: FileRecord) -> bool:
@@ -104,10 +133,15 @@ class AiSearchEngine:
         hf_cache_root: str | Path | None = None,
         text_encoder: Any | None = None,
         audio_encoder: Any | None = None,
+        coordinator: InferenceCoordinator | None = None,
     ) -> None:
         self.store = store
         self.index = index
-        self.hf_cache_root = resolve_hf_cache_root(store.db_path, hf_cache_root)
+        prof_name = getattr(getattr(index, "profile", None), "name", None)
+        self.hf_cache_root = resolve_hf_cache_root(
+            store.db_path, hf_cache_root, profile=prof_name
+        )
+        self._coordinator = coordinator
         self._lock = threading.RLock()
         self._injected_text = text_encoder is not None
         self._injected_audio = audio_encoder is not None
@@ -119,8 +153,34 @@ class AiSearchEngine:
         self._audio_prompt_cache: OrderedDict[str, np.ndarray] = OrderedDict()
         self._query_cache_max = 32
 
+    @contextmanager
+    def inference_slot(self) -> Iterator[None]:
+        """Acquire foreground-priority coordinator slot (if present) and engine lock."""
+        if self._coordinator is not None:
+            with self._coordinator.foreground_slot(), self._lock:
+                yield
+        else:
+            with self._lock:
+                yield
+
     def _get_text_encoder(self):
-        with self._lock:
+        with self.inference_slot():
+            if not self._injected_text and self._coordinator is not None:
+                prof = self.index.profile
+                self._text_encoder = self._coordinator.acquire_text_encoder(
+                    model_id=prof.text_model_id,
+                    mrl_dim=prof.text_dim,
+                    cache_root=self.hf_cache_root,
+                    factory=lambda: Qwen3TextEncoder(
+                        Qwen3TextEncoderConfig(
+                            model_id=prof.text_model_id,
+                            mrl_dim=prof.text_dim,
+                            cache_root=self.hf_cache_root,
+                        )
+                    ),
+                )
+                self._text_loaded = True
+                return self._text_encoder
             if self._text_encoder is None:
                 prof = self.index.profile
                 self._text_encoder = Qwen3TextEncoder(
@@ -136,7 +196,23 @@ class AiSearchEngine:
             return self._text_encoder
 
     def _get_audio_encoder(self):
-        with self._lock:
+        with self.inference_slot():
+            if not self._injected_audio and self._coordinator is not None:
+                prof = self.index.profile
+                self._audio_encoder = self._coordinator.acquire_audio_encoder(
+                    model_id=prof.audio_model_id,
+                    cache_root=self.hf_cache_root,
+                    factory=lambda: Clap2Encoder(
+                        Clap2EncoderConfig(
+                            model_id=prof.audio_model_id,
+                            revision="latest",
+                            precision="auto",
+                            cache_root=self.hf_cache_root,
+                        )
+                    ),
+                )
+                self._audio_loaded = True
+                return self._audio_encoder
             if self._audio_encoder is None:
                 prof = self.index.profile
                 self._audio_encoder = Clap2Encoder(
@@ -158,8 +234,13 @@ class AiSearchEngine:
         key: str,
         encode_fn: Any,
     ) -> np.ndarray:
-        """Encode ``key`` once under ``self._lock`` and cache in bounded LRU."""
+        """Encode ``key`` once under foreground inference slot and cache in bounded LRU."""
         with self._lock:
+            cached = cache.get(key)
+            if cached is not None:
+                cache.move_to_end(key)
+                return cached
+        with self.inference_slot():
             cached = cache.get(key)
             if cached is not None:
                 cache.move_to_end(key)
@@ -185,10 +266,31 @@ class AiSearchEngine:
         )
 
     def _encode_seed_audio(self, path: Path, win: tuple[float, float]) -> np.ndarray:
-        segs, sr = decode_audio_windows_mono(path, [win])
-        with self._lock:
+        span = float(win[1]) - float(win[0])
+        if span > WINDOW_SECONDS:
+            rel_wins = plan_audio_windows(span)
+            sub_wins = [
+                (round(win[0] + a, 4), round(min(win[1], win[0] + b), 4))
+                for a, b in rel_wins
+            ]
+        else:
+            sub_wins = [win]
+        segs, sr = decode_audio_windows_mono(path, sub_wins)
+        if not segs:
+            raise ValueError(f"No readable audio frames in {path.name}")
+        with self.inference_slot():
             a_enc = self._get_audio_encoder()
-            return np.asarray(a_enc.encode_audio_items([(segs[0], sr)], batch_size=1)[0], dtype=np.float32)
+            vecs = np.asarray(
+                a_enc.encode_audio_items(
+                    [(s, sr) for s in segs], batch_size=min(len(segs), 16)
+                ),
+                dtype=np.float32,
+            )
+        if vecs.ndim == 2 and vecs.shape[0] > 1:
+            mean_v = np.mean(vecs, axis=0)
+            norm = float(np.linalg.norm(mean_v))
+            return (mean_v / norm if norm > 1e-12 else mean_v).astype(np.float32)
+        return np.asarray(vecs[0], dtype=np.float32)
 
     def warmup(
         self,
@@ -232,7 +334,7 @@ class AiSearchEngine:
 
         if include_text and not _cancelled():
             try:
-                with self._lock:
+                with self.inference_slot():
                     if not _cancelled():
                         enc = self._get_text_encoder()
                         if not _cancelled():
@@ -243,7 +345,7 @@ class AiSearchEngine:
 
         if include_audio and not _cancelled():
             try:
-                with self._lock:
+                with self.inference_slot():
                     if not _cancelled():
                         enc = self._get_audio_encoder()
                         if not _cancelled():
@@ -266,12 +368,12 @@ class AiSearchEngine:
             self._text_query_cache.clear()
             self._audio_prompt_cache.clear()
             if not self._injected_text and self._text_encoder is not None:
-                if hasattr(self._text_encoder, "close"):
+                if self._coordinator is None and hasattr(self._text_encoder, "close"):
                     self._text_encoder.close()
                 self._text_encoder = None
                 self._text_loaded = False
             if not self._injected_audio and self._audio_encoder is not None:
-                if hasattr(self._audio_encoder, "close"):
+                if self._coordinator is None and hasattr(self._audio_encoder, "close"):
                     self._audio_encoder.close()
                 self._audio_encoder = None
                 self._audio_loaded = False
@@ -428,6 +530,7 @@ class AiSearchEngine:
                 and folder_id is None
                 and not folder_rel_path
                 and (filters is None or filters.is_default())
+                and not self.store.has_hidden_files()
             ):
                 scoped_ids: set[int] | None = set(allowed_file_ids)
             else:
@@ -715,8 +818,15 @@ class AiSearchEngine:
                 elapsed_ms=0.0,
                 note="未找到参考音频记录。",
             )
-        s0 = max(0.0, float(start_sec))
-        s1 = max(s0 + 0.05, float(end_sec))
+        s0 = float(start_sec)
+        s1 = float(end_sec)
+        if not (math.isfinite(s0) and math.isfinite(s1)):
+            raise ValueError("Selection range start_sec and end_sec must be finite numbers")
+        if s0 < 0.0:
+            s0 = 0.0
+        if s1 <= s0:
+            raise ValueError(f"Selection range requires start_sec < end_sec, got ({s0}, {s1})")
+        s1 = max(s0 + 0.05, s1)
         return self._find_similar_common(
             seed=seed,
             seed_range=(s0, s1),
@@ -790,7 +900,7 @@ class AiSearchEngine:
             seed_vec = self.index.get_file_audio_vector(seed.id)
 
         if seed_vec is None:
-            if not seed.is_available or not seed.full_path.exists():
+            if not seed.is_available or not safe_path_exists(seed.full_path):
                 return AiSearchResponse(
                     mode="similar",
                     query_text=seed_label,
@@ -804,34 +914,59 @@ class AiSearchEngine:
                     seed_range=seed_range,
                     note="参考音频离线或文件不存在，无法编码特征。",
                 )
-            win = seed_range if seed_range is not None else (0.0, min(10.0, max(0.25, seed.duration_sec)))
-            seed_vec = self._encode_seed_audio(seed.full_path, win)
+            win = (
+                seed_range
+                if seed_range is not None
+                else (0.0, min(10.0, max(0.25, seed.duration_sec)))
+            )
+            try:
+                seed_vec = self._encode_seed_audio(seed.full_path, win)
+            except Exception as exc:
+                return AiSearchResponse(
+                    mode="similar",
+                    query_text=seed_label,
+                    hits=(),
+                    records=(),
+                    total_indexed_text=cov.text_files,
+                    total_indexed_audio=cov.audio_files,
+                    elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+                    seed_file_id=seed.id,
+                    seed_label=seed_label,
+                    seed_range=seed_range,
+                    note=f"参考音频无法解码有效音频帧：{exc}",
+                )
 
         eff_limit = max(1, min(int(limit), 5000))
         fetch_k = min(15000, max(eff_limit * 3, 1000))
+        exclude_ids: set[int] = {seed.id}
+        if exclude_same_folder_or_package and hasattr(
+            self.store, "same_folder_or_package_file_ids"
+        ):
+            exclude_ids.update(self.store.same_folder_or_package_file_ids(seed))
+
         sim_stats: dict[str, int] = {}
         matches = self._search_audio_index(
             seed_vec,
             top_k=fetch_k,
             min_score=min_score,
             allowed_file_ids=scoped_ids,
-            exclude_file_ids={seed.id},
+            exclude_file_ids=exclude_ids,
             stats_out=sim_stats,
         )
         records_map = self.store.get_files_by_ids([m.file_id for m in matches])
 
         hits: list[AiSearchHit] = []
         records: list[FileRecord] = []
-        has_extra_valid = False
+        valid_candidates = 0
         for match in matches:
             rec = records_map.get(match.file_id)
             if rec is None:
                 continue
             if exclude_same_folder_or_package and _same_folder_or_package(rec, seed):
                 continue
+            valid_candidates += 1
             if len(hits) >= eff_limit:
-                has_extra_valid = True
-                break
+                continue
             pct = min(99, max(1, int(round(match.score * 100.0))))
             is_long = rec.duration_sec > 10.0
             hit_start = match.start_sec if is_long else None
@@ -853,6 +988,7 @@ class AiSearchEngine:
             )
             records.append(rec)
 
+        has_extra_valid = valid_candidates > eff_limit
         return AiSearchResponse(
             mode="similar",
             query_text=seed_label,
@@ -865,7 +1001,7 @@ class AiSearchEngine:
             seed_label=seed_label,
             seed_range=seed_range,
             note=f"参考：{seed_label} · 已索引声波 {cov.audio_files:,} 条",
-            total_candidates=len(matches),
+            total_candidates=valid_candidates,
             has_more=has_extra_valid or len(matches) >= fetch_k,
             result_limit=eff_limit,
         )
@@ -905,15 +1041,19 @@ class AiSearchEngine:
         # Pure exclusion inside a similar pool ("-loop" / "不要人声"): strip excluded items.
         if not plan.positive_text_query and not plan.audio_prompt:
             base_hits = {h.file_id: h for h in base_resp.hits}
+            live_recs = self.store.get_files_by_ids([r.id for r in base_resp.records])
             kept_records: list[FileRecord] = []
             kept_hits: list[AiSearchHit] = []
             for rec in base_resp.records:
-                if _matches_exclusions(rec, plan.hard_exclusions):
+                fresh = live_recs.get(rec.id)
+                if fresh is None or fresh.is_hidden:
+                    continue
+                if _matches_exclusions(fresh, plan.hard_exclusions):
                     continue
                 b_hit = base_hits.get(rec.id)
                 if b_hit is None:
                     continue
-                kept_records.append(rec)
+                kept_records.append(fresh)
                 kept_hits.append(
                     AiSearchHit(
                         file_id=b_hit.file_id,

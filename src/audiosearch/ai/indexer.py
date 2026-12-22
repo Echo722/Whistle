@@ -9,15 +9,27 @@ import time
 from collections import deque
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 
-from audiosearch.ai.vector_store import LibraryVectorIndex, vector_dir_for_db
-from audiosearch.inference.clap2_encoder import Clap2Encoder, Clap2EncoderConfig
-from audiosearch.inference.qwen3_encoder import Qwen3TextEncoder, Qwen3TextEncoderConfig
+from audiosearch.ai.vector_store import LibraryVectorIndex, resolve_profile, vector_dir_for_db
+from audiosearch.inference.clap2_encoder import (
+    DEFAULT_CLAP2_MODEL,
+    SMALL_CLAP2_MODEL,
+    Clap2Encoder,
+    Clap2EncoderConfig,
+    is_valid_snapshot_dir,
+)
+from audiosearch.inference.coordinator import InferenceCoordinator
+from audiosearch.inference.qwen3_encoder import (
+    DEFAULT_QWEN3_MODEL,
+    Qwen3TextEncoder,
+    Qwen3TextEncoderConfig,
+)
 from audiosearch.library.store import FileRecord, LibraryStore
 
 WINDOW_SECONDS = 10.0
@@ -26,24 +38,55 @@ MAX_WINDOWS_PER_FILE = 24
 MIN_CLAP2_AUDIO_SEC = 0.25
 
 
-def _has_whistle_model_snapshot(cache_root: Path) -> bool:
-    """Return True when ``cache_root`` contains a Whistle text or audio model snapshot."""
-    hub = cache_root / "hub"
-    return (
-        (hub / "models--Qwen--Qwen3-Embedding-0.6B" / "snapshots").is_dir()
-        or (hub / "models--laion--clap2-large-audioxl-s1B" / "snapshots").is_dir()
+def _model_repo_dir(cache_root: Path, model_id: str) -> Path:
+    return cache_root / "hub" / ("models--" + model_id.replace("/", "--"))
+
+
+def _has_valid_model_snapshot(cache_root: Path, model_id: str) -> bool:
+    """Return True when ``cache_root`` holds a real non-empty snapshot for ``model_id``."""
+    repo_dir = _model_repo_dir(cache_root, model_id)
+    snapshots = repo_dir / "snapshots"
+    refs_main = repo_dir / "refs" / "main"
+    try:
+        if refs_main.is_file():
+            ref_rev = refs_main.read_text(encoding="utf-8").strip()
+            if ref_rev and is_valid_snapshot_dir(snapshots / ref_rev):
+                return True
+        if snapshots.is_dir():
+            return any(is_valid_snapshot_dir(p) for p in snapshots.iterdir())
+    except OSError:
+        return False
+    return False
+
+
+def _has_any_snapshot_dir(cache_root: Path, model_ids: tuple[str, ...]) -> bool:
+    return any((_model_repo_dir(cache_root, m) / "snapshots").is_dir() for m in model_ids)
+
+
+def _has_whistle_model_snapshot(cache_root: Path, *, profile: str | None = None) -> bool:
+    """Return True when ``cache_root`` contains a valid Whistle text or audio model snapshot."""
+    audio_models = (
+        (resolve_profile(profile).audio_model_id,)
+        if profile is not None
+        else (DEFAULT_CLAP2_MODEL, SMALL_CLAP2_MODEL)
+    )
+    return any(
+        _has_valid_model_snapshot(cache_root, mid)
+        for mid in (DEFAULT_QWEN3_MODEL, *audio_models)
     )
 
 
 def resolve_hf_cache_root(
     db_path: str | Path | None = None,
     cache_root: str | Path | None = None,
+    *,
+    profile: str | None = None,
 ) -> Path | None:
-    """Find local HF cache (explicit -> AUDIOSEARCH_MODELS_DIR -> snapshot -> hub -> HF_HOME)."""
+    """Find local HF cache (explicit -> AUDIOSEARCH_MODELS_DIR -> valid snapshots -> hub)."""
     import sys
 
     if cache_root is not None:
-        return Path(cache_root)
+        return Path(cache_root).expanduser()
     env_models = os.environ.get("AUDIOSEARCH_MODELS_DIR", "").strip()
     if env_models:
         base = Path(env_models).expanduser()
@@ -53,25 +96,52 @@ def resolve_hf_cache_root(
             return base / "hf"
         return base
 
+    frozen = bool(getattr(sys, "frozen", False))
     candidates: list[Path] = []
     if db_path is not None:
         candidates.append(Path(db_path).resolve().parent / "models" / "hf")
-    if getattr(sys, "frozen", False):
+    if frozen:
         exe_dir = Path(sys.executable).resolve().parent
         candidates.append(exe_dir / "models" / "hf")
         candidates.append(exe_dir / "data" / "models" / "hf")
-    candidates.append(Path(".local") / "models" / "hf")
+    else:
+        candidates.append(Path(".local") / "models" / "hf")
 
     env_hf = os.environ.get("HF_HOME", "").strip()
-    snapshot_candidates = [*candidates, *([Path(env_hf)] if env_hf else [])]
+    hf_home_path = Path(env_hf).expanduser() if env_hf else None
+    snapshot_candidates = [*candidates, *([hf_home_path] if hf_home_path is not None else [])]
+
+    all_models = (DEFAULT_QWEN3_MODEL, DEFAULT_CLAP2_MODEL, SMALL_CLAP2_MODEL)
+    target_audio_models = (
+        (resolve_profile(profile).audio_model_id,)
+        if profile is not None
+        else (DEFAULT_CLAP2_MODEL, SMALL_CLAP2_MODEL)
+    )
+
+    # Tier 1: both text and target audio towers have valid non-empty snapshots.
     for cand in snapshot_candidates:
-        if _has_whistle_model_snapshot(cand):
+        if _has_valid_model_snapshot(cand, DEFAULT_QWEN3_MODEL) and any(
+            _has_valid_model_snapshot(cand, m) for m in target_audio_models
+        ):
             return cand
+    # Tier 2: any valid non-empty Whistle model snapshot (preferring target profile).
+    for cand in snapshot_candidates:
+        if _has_whistle_model_snapshot(cand, profile=profile):
+            return cand
+    if profile is not None:
+        for cand in snapshot_candidates:
+            if _has_whistle_model_snapshot(cand, profile=None):
+                return cand
+    # Tier 3: legacy empty Whistle snapshots/ directory (never overrides real snapshots).
+    for cand in snapshot_candidates:
+        if _has_any_snapshot_dir(cand, all_models):
+            return cand
+    # Tier 4: existing local hub/ directory.
     for cand in candidates:
         if (cand / "hub").is_dir():
             return cand
-    if env_hf:
-        return Path(env_hf)
+    if hf_home_path is not None:
+        return hf_home_path
     return None
 
 
@@ -144,17 +214,22 @@ def _read_windows_from_handle(
     sr = int(handle.samplerate)
     total_frames = int(len(handle))
     if sr <= 0 or total_frames <= 0:
+        if isinstance(windows, list):
+            windows[:] = []
         return [], sr
     min_samples = max(160, int(round(MIN_CLAP2_AUDIO_SEC * sr)))
     segments: list[np.ndarray] = []
-    for s0, s1 in windows:
+    valid_windows: list[tuple[float, float]] = []
+    for idx, (s0, s1) in enumerate(windows):
         f0 = max(0, min(int(round(s0 * sr)), total_frames - 1))
         f1 = max(f0 + 1, min(int(round(s1 * sr)), total_frames))
         handle.seek(f0)
         frames = handle.read(f1 - f0, dtype="float32", always_2d=True)
         if frames.size == 0:
-            mono = np.zeros(min_samples, dtype=np.float32)
-        elif frames.shape[1] == 1:
+            if idx == 0:
+                raise RuntimeError("Empty audio read at first window")
+            continue
+        if frames.shape[1] == 1:
             mono = frames[:, 0]
         else:
             mono = frames.mean(axis=1)
@@ -164,6 +239,9 @@ def _read_windows_from_handle(
             padded[: mono.shape[0]] = mono
             mono = padded
         segments.append(mono)
+        valid_windows.append((s0, s1))
+    if isinstance(windows, list) and len(valid_windows) != len(windows):
+        windows[:] = valid_windows
     return segments, sr
 
 
@@ -177,6 +255,8 @@ def _decode_windows_streaming_partial(
     with open_audio_file(path) as handle:
         sr = int(handle.samplerate)
         if sr <= 0:
+            if isinstance(windows, list):
+                windows[:] = []
             return [], sr
         chunks: list[np.ndarray] = []
         while True:
@@ -196,8 +276,14 @@ def _decode_windows_streaming_partial(
     total_frames = int(full_mono.shape[0])
     min_samples = max(160, int(round(MIN_CLAP2_AUDIO_SEC * sr)))
     segments: list[np.ndarray] = []
-    for s0, s1 in windows:
-        f0 = max(0, min(int(round(s0 * sr)), total_frames - 1))
+    valid_windows: list[tuple[float, float]] = []
+    for idx, (s0, s1) in enumerate(windows):
+        raw_f0 = int(round(s0 * sr))
+        if raw_f0 >= total_frames:
+            if idx == 0:
+                raise RuntimeError(f"First window starts past EOF in {path}")
+            continue
+        f0 = max(0, raw_f0)
         f1 = max(f0 + 1, min(int(round(s1 * sr)), total_frames))
         mono = np.ascontiguousarray(full_mono[f0:f1], dtype=np.float32)
         if mono.shape[0] < min_samples:
@@ -205,6 +291,9 @@ def _decode_windows_streaming_partial(
             padded[: mono.shape[0]] = mono
             mono = padded
         segments.append(mono)
+        valid_windows.append((s0, s1))
+    if isinstance(windows, list) and len(valid_windows) != len(windows):
+        windows[:] = valid_windows
     return segments, sr
 
 
@@ -259,6 +348,7 @@ class IndexReport:
     elapsed_seconds: float
     pruned_text: int = 0
     pruned_audio: int = 0
+    skipped_audio: int = 0
 
 
 class VectorIndexer:
@@ -273,13 +363,21 @@ class VectorIndexer:
         hf_cache_root: str | Path | None = None,
         text_encoder: Any | None = None,
         audio_encoder: Any | None = None,
+        coordinator: InferenceCoordinator | None = None,
     ) -> None:
         self.db_path = Path(db_path)
         self.profile = profile
-        self.vector_dir = Path(vector_dir) if vector_dir is not None else vector_dir_for_db(self.db_path, profile)
-        self.hf_cache_root = resolve_hf_cache_root(self.db_path, hf_cache_root)
+        self.vector_dir = (
+            Path(vector_dir)
+            if vector_dir is not None
+            else vector_dir_for_db(self.db_path, profile)
+        )
+        self.hf_cache_root = resolve_hf_cache_root(
+            self.db_path, hf_cache_root, profile=profile
+        )
         self._injected_text = text_encoder
         self._injected_audio = audio_encoder
+        self._coordinator = coordinator
 
         self._pause_event = threading.Event()
         self._pause_event.set()  # set == running
@@ -310,6 +408,18 @@ class VectorIndexer:
                 return True
         return self._cancel_event.is_set()
 
+    def _bg_slot(self):
+        if self._coordinator is None:
+            return nullcontext()
+        return self._coordinator.background_slot(cancel_check=self._cancel_event.is_set)
+
+    def _yield_if_fg_waiting(self) -> bool:
+        if self._cancel_event.is_set():
+            return True
+        if self._coordinator is None:
+            return False
+        return self._coordinator.wait_for_foreground(cancel_check=self._cancel_event.is_set)
+
     def run(
         self,
         *,
@@ -323,15 +433,17 @@ class VectorIndexer:
         prefetch_workers: int | None = None,
         on_progress: Callable[[IndexProgress], None] | None = None,
     ) -> IndexReport:
+        if limit is not None and int(limit) < 0:
+            raise ValueError(f"limit must be >= 0, got {limit}")
         started = time.perf_counter()
-        store = LibraryStore(self.db_path)
-        index = LibraryVectorIndex(self.vector_dir, profile=self.profile)
-        prof = index.profile
+        store: LibraryStore | None = None
+        index: LibraryVectorIndex | None = None
 
         encoded_text = 0
         encoded_audio = 0
         reused_text = 0
         reused_audio = 0
+        skipped_audio = 0
         windows_added = 0
         failed = 0
         pruned_text = 0
@@ -339,20 +451,28 @@ class VectorIndexer:
         status = "done"
 
         try:
+            store = LibraryStore(self.db_path)
+            index = LibraryVectorIndex(self.vector_dir, profile=self.profile)
+            prof = index.profile
+
             if root_id is None and not folder_rel_path and limit is None:
                 pruned_text, pruned_audio = index.prune_missing_file_ids(store.all_file_ids())
 
             all_records: list[FileRecord] = []
-            for chunk in store.iter_files_for_indexing(
-                root_id=root_id,
-                folder_rel_path=folder_rel_path,
-                online_only=True,
-                batch_size=500,
-            ):
-                all_records.extend(chunk)
-                if limit is not None and len(all_records) >= limit:
-                    all_records = all_records[:limit]
-                    break
+            if limit != 0:
+                for chunk in store.iter_files_for_indexing(
+                    root_id=root_id,
+                    folder_rel_path=folder_rel_path,
+                    online_only=True,
+                    batch_size=500,
+                ):
+                    if self._cancel_event.is_set():
+                        status = "cancelled"
+                        break
+                    all_records.extend(chunk)
+                    if limit is not None and len(all_records) >= limit:
+                        all_records = all_records[:limit]
+                        break
 
             total_files = len(all_records)
             text_done = 0
@@ -379,7 +499,7 @@ class VectorIndexer:
                 )
 
             # -- Phase 1: Text Embeddings (Qwen3-0.6B MRL 512d) -------------
-            if not audio_only and total_files > 0:
+            if status != "cancelled" and not audio_only and total_files > 0:
                 existing_text = index.indexed_text_map()
                 text_todo: list[tuple[FileRecord, str, str]] = []
                 for rec in all_records:
@@ -393,198 +513,349 @@ class VectorIndexer:
                 text_done = reused_text
 
                 if text_todo:
-                    t_phase = time.perf_counter()
-                    encoder = self._injected_text or Qwen3TextEncoder(
-                        Qwen3TextEncoderConfig(
-                            model_id=prof.text_model_id,
-                            mrl_dim=prof.text_dim,
-                            batch_size=text_batch_size,
-                            cache_root=self.hf_cache_root,
-                        )
-                    )
-                    emit("text", "indexing", "正在加载文本向量模型…", t_phase, 0)
-                    encoder.load()
-                    try:
-                        for start in range(0, len(text_todo), text_batch_size):
-                            if self._wait_if_paused(
-                                lambda: emit("text", "paused", "AI 建库已暂停（文本阶段）", t_phase, encoded_text)
-                            ):
+                    if self._wait_if_paused(
+                        lambda: emit("text", "paused", "AI 建库已暂停（文本阶段）", started, 0)
+                    ):
+                        status = "cancelled"
+                    else:
+                        t_phase = time.perf_counter()
+                        encoder: Any = None
+                        owns_text_encoder = False
+                        try:
+                            emit("text", "indexing", "正在加载文本向量模型…", t_phase, 0)
+                            if self._yield_if_fg_waiting():
                                 status = "cancelled"
-                                break
-                            batch = text_todo[start : start + text_batch_size]
-                            vecs = encoder.encode_documents(
-                                [item[1] for item in batch], batch_size=text_batch_size
-                            )
-                            index.append_text_batch(
-                                [(item[0].id, item[0].mtime_ns, item[2]) for item in batch],
-                                vecs,
-                            )
-                            encoded_text += len(batch)
-                            text_done += len(batch)
-                            emit(
-                                "text",
-                                "indexing",
-                                f"文本建库 {text_done}/{total_files}",
-                                t_phase,
-                                encoded_text,
-                            )
-                    finally:
-                        if self._injected_text is None and hasattr(encoder, "close"):
-                            encoder.close()
+                            else:
+                                with self._bg_slot():
+                                    if self._cancel_event.is_set():
+                                        status = "cancelled"
+                                    elif self._injected_text is not None:
+                                        encoder = self._injected_text
+                                        encoder.load()
+                                    elif self._coordinator is not None:
+                                        encoder = self._coordinator.acquire_text_encoder(
+                                            model_id=prof.text_model_id,
+                                            mrl_dim=prof.text_dim,
+                                            cache_root=self.hf_cache_root,
+                                            factory=lambda: Qwen3TextEncoder(
+                                                Qwen3TextEncoderConfig(
+                                                    model_id=prof.text_model_id,
+                                                    mrl_dim=prof.text_dim,
+                                                    batch_size=text_batch_size,
+                                                    cache_root=self.hf_cache_root,
+                                                )
+                                            ),
+                                        )
+                                    else:
+                                        owns_text_encoder = True
+                                        encoder = Qwen3TextEncoder(
+                                            Qwen3TextEncoderConfig(
+                                                model_id=prof.text_model_id,
+                                                mrl_dim=prof.text_dim,
+                                                batch_size=text_batch_size,
+                                                cache_root=self.hf_cache_root,
+                                            )
+                                        )
+                                        encoder.load()
+
+                            if status != "cancelled" and encoder is not None:
+                                for start in range(0, len(text_todo), text_batch_size):
+                                    cur_encoded_text = encoded_text
+                                    if self._wait_if_paused(
+                                        lambda cnt=cur_encoded_text: emit(
+                                            "text",
+                                            "paused",
+                                            "AI 建库已暂停（文本阶段）",
+                                            t_phase,
+                                            cnt,
+                                        )
+                                    ):
+                                        status = "cancelled"
+                                        break
+                                    if self._yield_if_fg_waiting():
+                                        status = "cancelled"
+                                        break
+                                    batch = text_todo[start : start + text_batch_size]
+                                    with self._bg_slot():
+                                        if self._cancel_event.is_set():
+                                            status = "cancelled"
+                                            break
+                                        vecs = encoder.encode_documents(
+                                            [item[1] for item in batch],
+                                            batch_size=text_batch_size,
+                                        )
+                                        index.append_text_batch(
+                                            [
+                                                (item[0].id, item[0].mtime_ns, item[2])
+                                                for item in batch
+                                            ],
+                                            vecs,
+                                        )
+                                    encoded_text += len(batch)
+                                    text_done += len(batch)
+                                    emit(
+                                        "text",
+                                        "indexing",
+                                        f"文本建库 {text_done}/{total_files}",
+                                        t_phase,
+                                        encoded_text,
+                                    )
+                        except InterruptedError:
+                            status = "cancelled"
+                        finally:
+                            if (
+                                owns_text_encoder
+                                and encoder is not None
+                                and hasattr(encoder, "close")
+                            ):
+                                encoder.close()
                 else:
                     emit("text", "indexing", f"文本索引已全部复用 ({reused_text}/{total_files})", started, 0)
 
             if self._cancel_event.is_set():
                 status = "cancelled"
 
-            # -- Phase 2: Audio Embeddings (CLAP2-Large BF16) ---------------
+            # -- Phase 2: Audio Embeddings (CLAP2-Large/Small BF16) ---------
             if status != "cancelled" and not text_only and total_files > 0:
                 existing_audio = index.indexed_audio_map()
                 audio_todo: list[FileRecord] = []
                 for rec in all_records:
-                    if rec.sample_rate <= 0 or rec.channels <= 0:
+                    if rec.sample_rate <= 0 or rec.channels <= 0 or rec.duration_sec <= 0:
+                        skipped_audio += 1
                         continue
                     prev_mtime = existing_audio.get(rec.id)
                     if prev_mtime is not None and prev_mtime == rec.mtime_ns:
                         reused_audio += 1
                     else:
                         audio_todo.append(rec)
-                audio_done = reused_audio
+                audio_done = reused_audio + skipped_audio
 
                 if audio_todo:
-                    t_phase = time.perf_counter()
-                    a_encoder = self._injected_audio or Clap2Encoder(
-                        Clap2EncoderConfig(
-                            model_id=prof.audio_model_id,
-                            revision="latest",
-                            precision="auto",
-                            batch_size=audio_window_batch_size,
-                            cache_root=self.hf_cache_root,
-                        )
-                    )
-                    emit("audio", "indexing", f"正在加载音频模型 {prof.audio_model_id}…", t_phase, 0)
-                    a_encoder.load()
-                    workers = max(
-                        1,
-                        int(prefetch_workers)
-                        if prefetch_workers
-                        else min(8, max(2, (os.cpu_count() or 4) - 4)),
-                    )
-                    use_prepared = hasattr(a_encoder, "prepare_audio_item") and hasattr(
-                        a_encoder, "encode_prepared"
-                    )
-                    prev_threads: int | None = None
-                    if use_prepared:
+                    if self._wait_if_paused(
+                        lambda: emit("audio", "paused", "AI 建库已暂停（声波阶段）", started, 0)
+                    ):
+                        status = "cancelled"
+                    else:
+                        t_phase = time.perf_counter()
+                        a_encoder: Any = None
+                        owns_audio_encoder = False
+                        prev_threads: int | None = None
+                        executor: ThreadPoolExecutor | None = None
                         try:
-                            import torch
-
-                            prev_threads = torch.get_num_threads()
-                            torch.set_num_threads(max(1, (os.cpu_count() or 4) // workers))
-                        except ImportError:
-                            prev_threads = None
-                    executor = ThreadPoolExecutor(
-                        max_workers=workers, thread_name_prefix="ai-audio-prefetch"
-                    )
-
-                    def load_one(rec: FileRecord) -> tuple[Any, ...]:
-                        """Worker: decode + (optionally) CPU front end, off the GPU thread."""
-                        wins = plan_audio_windows(rec.duration_sec)
-                        if not wins:
-                            return rec, None, None
-                        try:
-                            segs, sr = decode_audio_windows_mono(rec.full_path, wins)
-                            if not segs or len(segs) != len(wins):
-                                return rec, None, None
-                            if use_prepared:
-                                items: list[Any] = [a_encoder.prepare_audio_item(w, sr) for w in segs]
-                            else:
-                                items = [(w, sr) for w in segs]
-                        except Exception:
-                            return rec, None, None
-                        return rec, wins, items
-
-                    try:
-                        pending_files: list[tuple[int, int]] = []
-                        pending_spans: list[tuple[int, int, float, float]] = []
-                        pending_items: list[Any] = []
-                        last_flush = [time.perf_counter()]
-
-                        def flush_audio() -> None:
-                            nonlocal encoded_audio, audio_done, windows_added
-                            if not pending_spans:
-                                return
-                            if use_prepared:
-                                vecs = a_encoder.encode_prepared(
-                                    pending_items, batch_size=audio_window_batch_size
-                                )
-                            else:
-                                vecs = a_encoder.encode_audio_items(
-                                    pending_items, batch_size=audio_window_batch_size
-                                )
-                            last_flush[0] = time.perf_counter()
-                            index.append_audio_batch(pending_files, pending_spans, vecs)
-                            encoded_audio += len(pending_files)
-                            audio_done += len(pending_files)
-                            windows_added += len(pending_spans)
-                            pending_files.clear()
-                            pending_spans.clear()
-                            pending_items.clear()
                             emit(
                                 "audio",
                                 "indexing",
-                                f"声波建库 {audio_done}/{total_files}",
+                                f"正在加载音频模型 {prof.audio_model_id}…",
                                 t_phase,
-                                encoded_audio,
+                                0,
                             )
-
-                        todo_iter = iter(audio_todo)
-                        inflight: deque[Future[tuple[Any, ...]]] = deque()
-                        max_inflight = workers * 4
-
-                        def submit_more() -> None:
-                            while len(inflight) < max_inflight:
-                                nxt = next(todo_iter, None)
-                                if nxt is None:
-                                    return
-                                inflight.append(executor.submit(load_one, nxt))
-
-                        submit_more()
-                        while inflight:
-                            if self._wait_if_paused(
-                                lambda: emit("audio", "paused", "AI 建库已暂停（声波阶段）", t_phase, encoded_audio)
-                            ):
+                            if self._yield_if_fg_waiting():
                                 status = "cancelled"
-                                break
-                            rec, wins, items = inflight.popleft().result()
-                            submit_more()
-                            if wins is None or items is None:
-                                failed += 1
-                                continue
-                            pending_files.append((rec.id, rec.mtime_ns))
-                            for (s0, s1), item in zip(wins, items, strict=True):
-                                pending_spans.append((rec.id, rec.mtime_ns, s0, s1))
-                                pending_items.append(item)
+                            else:
+                                with self._bg_slot():
+                                    if self._cancel_event.is_set():
+                                        status = "cancelled"
+                                    elif self._injected_audio is not None:
+                                        a_encoder = self._injected_audio
+                                        a_encoder.load()
+                                    elif self._coordinator is not None:
+                                        a_encoder = self._coordinator.acquire_audio_encoder(
+                                            model_id=prof.audio_model_id,
+                                            cache_root=self.hf_cache_root,
+                                            factory=lambda: Clap2Encoder(
+                                                Clap2EncoderConfig(
+                                                    model_id=prof.audio_model_id,
+                                                    revision="latest",
+                                                    precision="auto",
+                                                    batch_size=audio_window_batch_size,
+                                                    cache_root=self.hf_cache_root,
+                                                )
+                                            ),
+                                        )
+                                    else:
+                                        owns_audio_encoder = True
+                                        a_encoder = Clap2Encoder(
+                                            Clap2EncoderConfig(
+                                                model_id=prof.audio_model_id,
+                                                revision="latest",
+                                                precision="auto",
+                                                batch_size=audio_window_batch_size,
+                                                cache_root=self.hf_cache_root,
+                                            )
+                                        )
+                                        a_encoder.load()
+
+                            if status != "cancelled" and a_encoder is not None:
+                                workers = max(
+                                    1,
+                                    int(prefetch_workers)
+                                    if prefetch_workers
+                                    else min(8, max(2, (os.cpu_count() or 4) - 4)),
+                                )
+                                use_prepared = hasattr(
+                                    a_encoder, "prepare_audio_item"
+                                ) and hasattr(a_encoder, "encode_prepared")
+                                if use_prepared:
+                                    try:
+                                        import torch
+
+                                        prev_threads = torch.get_num_threads()
+                                        torch.set_num_threads(
+                                            max(1, (os.cpu_count() or 4) // workers)
+                                        )
+                                    except ImportError:
+                                        prev_threads = None
+                                executor = ThreadPoolExecutor(
+                                    max_workers=workers,
+                                    thread_name_prefix="ai-audio-prefetch",
+                                )
+
+                                def load_one(rec: FileRecord) -> tuple[Any, ...]:
+                                    """Worker: decode + CPU front end, off the GPU thread."""
+                                    if self._cancel_event.is_set():
+                                        return rec, None, None
+                                    wins = plan_audio_windows(rec.duration_sec)
+                                    if not wins:
+                                        return rec, None, None
+                                    try:
+                                        if self._cancel_event.is_set():
+                                            return rec, None, None
+                                        segs, sr = decode_audio_windows_mono(rec.full_path, wins)
+                                        if not segs or len(segs) != len(wins):
+                                            return rec, None, None
+                                        if use_prepared:
+                                            items: list[Any] = []
+                                            for w in segs:
+                                                if self._cancel_event.is_set():
+                                                    return rec, None, None
+                                                items.append(a_encoder.prepare_audio_item(w, sr))
+                                        else:
+                                            items = [(w, sr) for w in segs]
+                                    except Exception:
+                                        return rec, None, None
+                                    return rec, wins, items
+
+                                pending_files: list[tuple[int, int]] = []
+                                pending_spans: list[tuple[int, int, float, float]] = []
+                                pending_items: list[Any] = []
+                                last_flush = [time.perf_counter()]
+
+                                def flush_audio() -> bool:
+                                    nonlocal encoded_audio, audio_done, windows_added, status
+                                    if not pending_spans:
+                                        return True
+                                    if self._yield_if_fg_waiting():
+                                        status = "cancelled"
+                                        return False
+                                    with self._bg_slot():
+                                        if self._cancel_event.is_set():
+                                            status = "cancelled"
+                                            return False
+                                        if use_prepared:
+                                            vecs = a_encoder.encode_prepared(
+                                                pending_items,
+                                                batch_size=audio_window_batch_size,
+                                            )
+                                        else:
+                                            vecs = a_encoder.encode_audio_items(
+                                                pending_items,
+                                                batch_size=audio_window_batch_size,
+                                            )
+                                        last_flush[0] = time.perf_counter()
+                                        assert index is not None
+                                        index.append_audio_batch(
+                                            pending_files, pending_spans, vecs
+                                        )
+                                    encoded_audio += len(pending_files)
+                                    audio_done += len(pending_files)
+                                    windows_added += len(pending_spans)
+                                    pending_files.clear()
+                                    pending_spans.clear()
+                                    pending_items.clear()
+                                    emit(
+                                        "audio",
+                                        "indexing",
+                                        f"声波建库 {audio_done}/{total_files}",
+                                        t_phase,
+                                        encoded_audio,
+                                    )
+                                    return True
+
+                                todo_iter = iter(audio_todo)
+                                inflight: deque[Future[tuple[Any, ...]]] = deque()
+                                max_inflight = workers * 4
+
+                                def submit_more() -> None:
+                                    assert executor is not None
+                                    while len(inflight) < max_inflight:
+                                        if self._cancel_event.is_set():
+                                            return
+                                        nxt = next(todo_iter, None)
+                                        if nxt is None:
+                                            return
+                                        inflight.append(executor.submit(load_one, nxt))
+
+                                submit_more()
+                                while inflight:
+                                    cur_encoded_audio = encoded_audio
+                                    if self._wait_if_paused(
+                                        lambda cnt=cur_encoded_audio: emit(
+                                            "audio",
+                                            "paused",
+                                            "AI 建库已暂停（声波阶段）",
+                                            t_phase,
+                                            cnt,
+                                        )
+                                    ):
+                                        status = "cancelled"
+                                        break
+                                    rec, wins, items = inflight.popleft().result()
+                                    if self._cancel_event.is_set():
+                                        status = "cancelled"
+                                        break
+                                    submit_more()
+                                    if wins is None or items is None:
+                                        failed += 1
+                                        continue
+                                    pending_files.append((rec.id, rec.mtime_ns))
+                                    for (s0, s1), item in zip(wins, items, strict=True):
+                                        pending_spans.append((rec.id, rec.mtime_ns, s0, s1))
+                                        pending_items.append(item)
+                                    if (
+                                        len(pending_items) >= audio_window_batch_size
+                                        or time.perf_counter() - last_flush[0] >= 2.0
+                                    ):
+                                        if not flush_audio():
+                                            break
+
+                                if status != "cancelled":
+                                    flush_audio()
+                        except InterruptedError:
+                            status = "cancelled"
+                        finally:
+                            if executor is not None:
+                                executor.shutdown(wait=True, cancel_futures=True)
+                            if prev_threads is not None:
+                                try:
+                                    import torch
+
+                                    torch.set_num_threads(prev_threads)
+                                except ImportError:
+                                    pass
                             if (
-                                len(pending_items) >= audio_window_batch_size
-                                or time.perf_counter() - last_flush[0] >= 2.0
+                                owns_audio_encoder
+                                and a_encoder is not None
+                                and hasattr(a_encoder, "close")
                             ):
-                                flush_audio()
-
-                        if status != "cancelled":
-                            flush_audio()
-                    finally:
-                        executor.shutdown(wait=False, cancel_futures=True)
-                        if prev_threads is not None:
-                            try:
-                                import torch
-
-                                torch.set_num_threads(prev_threads)
-                            except ImportError:
-                                pass
-                        if self._injected_audio is None and hasattr(a_encoder, "close"):
-                            a_encoder.close()
+                                a_encoder.close()
                 else:
-                    emit("audio", "indexing", f"声波索引已全部复用 ({reused_audio}/{total_files})", started, 0)
+                    msg = (
+                        f"声波索引已完成 ({audio_done}/{total_files}，"
+                        f"跳过 {skipped_audio} 个无音轨/空音频)"
+                        if skipped_audio > 0
+                        else f"声波索引已全部复用 ({reused_audio}/{total_files})"
+                    )
+                    emit("audio", "indexing", msg, started, 0)
 
             elapsed = time.perf_counter() - started
             if on_progress is not None:
@@ -616,10 +887,13 @@ class VectorIndexer:
                 elapsed_seconds=round(elapsed, 3),
                 pruned_text=pruned_text,
                 pruned_audio=pruned_audio,
+                skipped_audio=skipped_audio,
             )
         finally:
-            index.close()
-            store.close()
+            if index is not None:
+                index.close()
+            if store is not None:
+                store.close()
 
 
 __all__ = [

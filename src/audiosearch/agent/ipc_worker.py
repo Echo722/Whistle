@@ -358,6 +358,16 @@ class WhistleIpcServer:
                     self._stop_event.wait(POLL_INTERVAL_SEC)
         finally:
             self._remove_own_heartbeat()
+            if hasattr(self.service, "close_current_thread"):
+                try:
+                    self.service.close_current_thread()
+                except Exception:
+                    pass
+            elif hasattr(self.service.store, "close_current_thread"):
+                try:
+                    self.service.store.close_current_thread()
+                except Exception:
+                    pass
 
     def start_background(
         self,
@@ -399,12 +409,29 @@ class WhistleIpcServer:
         self._remove_own_heartbeat()
 
 
+def _read_desktop_settings_profile(data_dir: Path) -> str | None:
+    for fname in ("browser-settings.json", "settings.json"):
+        cand = data_dir / fname
+        if not cand.is_file():
+            continue
+        try:
+            raw = json.loads(cand.read_text(encoding="utf-8-sig"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if isinstance(raw, dict):
+            prof = str(raw.get("ai_profile") or "").strip().lower()
+            if prof in {"large", "small"}:
+                return prof
+    return None
+
+
 def write_global_cli_config(
     *,
     db_path: Path,
     models_dir: Path | None = None,
     runner_exe: Path | None = None,
     runtime_kind: str | None = None,
+    profile: str | None = None,
     appdata_dir: Path | None = None,
 ) -> Path | None:
     """Persist ``%APPDATA%/whistle-cli/config.json`` so CLI locates Whistle from any folder."""
@@ -442,10 +469,19 @@ def write_global_cli_config(
         else:
             runner_exe = Path(sys.executable).resolve()
 
+    eff_profile = (profile or "").strip().lower()
+    if eff_profile not in {"large", "small"}:
+        eff_profile = (
+            _read_desktop_settings_profile(data_dir)
+            or str(existing.get("profile") or "").strip().lower()
+        )
+    if eff_profile not in {"large", "small"}:
+        eff_profile = "large"
+
     if models_dir is None:
         from audiosearch.ai.indexer import resolve_hf_cache_root
 
-        models_dir = resolve_hf_cache_root(resolved_db)
+        models_dir = resolve_hf_cache_root(resolved_db, profile=eff_profile)
 
     payload: dict[str, Any] = {
         **existing,
@@ -454,6 +490,7 @@ def write_global_cli_config(
         "models_dir": str(models_dir) if models_dir is not None else "",
         "runtime_kind": kind,
         "runner_exe": str(runner_exe),
+        "profile": eff_profile,
     }
     if kind == "frozen":
         payload["pythonpath"] = ""

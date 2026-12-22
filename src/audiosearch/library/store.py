@@ -1885,6 +1885,36 @@ class LibraryStore:
         rows = self._conn().execute(f"SELECT f.id {body}", params).fetchall()
         return {int(r["id"]) for r in rows}
 
+    def same_folder_or_package_file_ids(self, seed: FileRecord) -> set[int]:
+        """Return file IDs sharing ``seed``'s folder or non-empty package name."""
+        conn = self._conn()
+        params: list[Any] = [int(seed.root_id)]
+        if seed.folder_id is None:
+            folder_cond = "(root_id = ? AND folder_id IS NULL)"
+        else:
+            folder_cond = "(root_id = ? AND folder_id = ?)"
+            params.append(int(seed.folder_id))
+        seed_pkg = (seed.package or "").strip()
+        if seed_pkg:
+            sql = (
+                f"SELECT id FROM files WHERE {folder_cond} "
+                "OR package = ? COLLATE NOCASE"
+            )
+            params.append(seed_pkg)
+            rows = conn.execute(sql, params).fetchall()
+            out = {int(r["id"]) for r in rows}
+            if any(not ch.isascii() and ch.upper() != ch.lower() for ch in seed_pkg):
+                target_cf = seed_pkg.casefold()
+                pkg_rows = conn.execute(
+                    "SELECT id, package FROM files WHERE package != ''"
+                ).fetchall()
+                for r in pkg_rows:
+                    if str(r["package"]).strip().casefold() == target_cf:
+                        out.add(int(r["id"]))
+            return out
+        rows = conn.execute(f"SELECT id FROM files WHERE {folder_cond}", params).fetchall()
+        return {int(r["id"]) for r in rows}
+
     def iter_files_for_indexing(
         self,
         *,
