@@ -43,6 +43,25 @@ from audiosearch.library.search_syntax import (
 )
 
 
+def _join_balanced_or(clauses: list[str]) -> str:
+    """Combine SQL boolean expressions with ``OR`` in a balanced binary tree (O(log N) depth)."""
+    if not clauses:
+        return "0 = 1"
+    if len(clauses) == 1:
+        return clauses[0]
+    mid = len(clauses) // 2
+    left = _join_balanced_or(clauses[:mid])
+    right = _join_balanced_or(clauses[mid:])
+    return f"({left} OR {right})"
+
+
+def _strip_casefolded_prefix(norm_orig: str, prefix_cf: str) -> str:
+    """Slice ``norm_orig`` past ``prefix_cf`` using segment count (safe for Unicode casefold)."""
+    slash_count = prefix_cf.count("/")
+    parts = norm_orig.split("/", slash_count)
+    return parts[slash_count].strip("/") if len(parts) > slash_count else ""
+
+
 def safe_path_exists(path: str | Path) -> bool:
     """Check filesystem existence safely without raising WinError / OSError on offline drives."""
     try:
@@ -244,9 +263,13 @@ class LibraryStore:
         self._lock = threading.Lock()
         self._conns: list[tuple[int, sqlite3.Connection]] = []
         self._index_version = 0
-        conn = self._conn()
-        ensure_schema(conn)
-        self._nat_index_ready = is_natural_sort_indexed(conn)
+        try:
+            conn = self._conn()
+            ensure_schema(conn)
+            self._nat_index_ready = is_natural_sort_indexed(conn)
+        except BaseException:
+            self.close()
+            raise
 
     @property
     def is_natural_sort_ready(self) -> bool:
@@ -455,32 +478,34 @@ class LibraryStore:
     def refresh_roots_online(
         self, *, cancel_event: threading.Event | None = None
     ) -> list[RootRecord]:
-        conn = self._conn()
         roots = self.list_roots()
-        changed = False
+        updates: list[tuple[int, bool]] = []
         for root in roots:
             if cancel_event is not None and cancel_event.is_set():
                 return roots
             online_now = safe_path_exists(root.path)
             if online_now != root.is_online:
-                changed = True
+                updates.append((root.id, online_now))
+        if cancel_event is not None and cancel_event.is_set():
+            return roots
+        if not updates:
+            return roots
+        conn = self._conn()
+        with conn:
+            for root_id, online_now in updates:
                 if online_now:
                     conn.execute(
                         "UPDATE roots SET is_online = 1, status = 'idle', "
                         "needs_availability_sync = 1 WHERE id = ?",
-                        (root.id,),
+                        (root_id,),
                     )
                 else:
                     conn.execute(
                         "UPDATE roots SET is_online = 0, status = 'offline' WHERE id = ?",
-                        (root.id,),
+                        (root_id,),
                     )
-        if cancel_event is not None and cancel_event.is_set():
-            return roots
-        if changed:
-            conn.commit()
-            self.bump_index_version()
-        return self.list_roots() if changed else roots
+        self.bump_index_version()
+        return self.list_roots()
 
     def mark_root_availability_sync(self, root_id: int, pending: bool) -> None:
         conn = self._conn()
@@ -559,14 +584,31 @@ class LibraryStore:
             if after_root is None or not after_root.is_online:
                 return bool(after_root is not None and before != after_root.is_online)
             conn = self._conn()
-            return self._sync_root_files_availability(
+            synced = self._sync_root_files_availability(
                 conn, after_root, folder_prefix="", cancel_event=cancel_event
             )
+            return bool(synced or before != after_root.is_online)
 
+        root_changed = False
         conn = self._conn()
-        return self._sync_root_files_availability(
+        if root_online_now and not root.is_online:
+            with conn:
+                conn.execute(
+                    "UPDATE roots SET is_online = 1, status = 'idle', "
+                    "needs_availability_sync = 1 WHERE id = ?",
+                    (root.id,),
+                )
+            self.bump_index_version()
+            root_changed = True
+            refreshed = self.get_root(root_id)
+            if refreshed is None:
+                return True
+            root = refreshed
+
+        synced = self._sync_root_files_availability(
             conn, root, folder_prefix=rp, cancel_event=cancel_event
         )
+        return bool(synced or root_changed)
 
     def refresh_root_folders_online(
         self,
@@ -793,22 +835,59 @@ class LibraryStore:
             if new_rel == old_rel:
                 self.refresh_root_folders_online(root_id)
                 return (int(root_id), int(folder_id), old_rel, str(target))
-            if new_rel.startswith(old_prefix):
+            is_self_descendant = (
+                new_rel.casefold().startswith(old_prefix.casefold())
+                if os.name == "nt"
+                else new_rel.startswith(old_prefix)
+            )
+            if is_self_descendant:
                 raise ValueError("不能将目录重定位到其自身子目录下")
 
-            conflict = conn.execute(
-                "SELECT id FROM folders WHERE root_id = ? AND rel_path = ?",
-                (int(root_id), new_rel),
-            ).fetchone()
-            if conflict is not None and int(conflict["id"]) != int(folder_id):
-                raise ValueError(f"目标路径下已存在索引目录：{new_rel}")
+            existing_folders = conn.execute(
+                "SELECT id, rel_path FROM folders WHERE root_id = ? AND id != ?",
+                (int(root_id), int(folder_id)),
+            ).fetchall()
+            new_rel_cmp = new_rel.casefold() if os.name == "nt" else new_rel
+            for ef in existing_folders:
+                ef_rel = str(ef["rel_path"]).strip("/")
+                ef_cmp = ef_rel.casefold() if os.name == "nt" else ef_rel
+                if ef_cmp == new_rel_cmp:
+                    raise ValueError(f"目标路径下已存在索引目录：{new_rel}")
 
             descendants = conn.execute(
                 "SELECT id, rel_path FROM folders "
                 "WHERE root_id = ? AND rel_path >= ? AND rel_path < ? AND id != ?",
                 (int(root_id), old_prefix, old_upper, int(folder_id)),
             ).fetchall()
+            moving_folder_ids = {int(folder_id)} | {int(d["id"]) for d in descendants}
+            existing_other_folders = {
+                (
+                    str(ef["rel_path"]).strip("/").casefold()
+                    if os.name == "nt"
+                    else str(ef["rel_path"]).strip("/")
+                )
+                for ef in existing_folders
+                if int(ef["id"]) not in moving_folder_ids
+            }
+            for desc in descendants:
+                child_rel = f"{new_rel}/{str(desc['rel_path'])[len(old_prefix):]}"
+                child_cmp = child_rel.casefold() if os.name == "nt" else child_rel
+                if child_cmp in existing_other_folders:
+                    raise ValueError(f"目标路径下已存在索引目录：{child_rel}")
+
+            new_prefix = f"{new_rel}/"
+            new_upper = f"{new_rel}0"
+            file_conflict = conn.execute(
+                "SELECT rel_path FROM files "
+                "WHERE root_id = ? AND rel_path >= ? AND rel_path < ? "
+                "AND NOT (rel_path >= ? AND rel_path < ?) LIMIT 1",
+                (int(root_id), new_prefix, new_upper, old_prefix, old_upper),
+            ).fetchone()
+            if file_conflict is not None:
+                raise ValueError(f"目标路径下已存在索引文件：{file_conflict['rel_path']}")
+
             cut = len(old_prefix) + 1
+            new_name = Path(new_rel).name
             with conn:
                 # Ensure intermediate ancestor folders exist under root_id.
                 parts = [p for p in new_rel.split("/")[:-1] if p]
@@ -833,7 +912,7 @@ class LibraryStore:
 
                 conn.execute(
                     "UPDATE folders SET rel_path = ?, name = ?, parent_id = ? WHERE id = ?",
-                    (new_rel, Path(new_rel).name, parent_id, int(folder_id)),
+                    (new_rel, new_name, parent_id, int(folder_id)),
                 )
                 for desc in descendants:
                     child_rel = f"{new_rel}/{str(desc['rel_path'])[len(old_prefix):]}"
@@ -847,31 +926,73 @@ class LibraryStore:
                     "WHERE root_id = ? AND rel_path >= ? AND rel_path < ?",
                     (f"{new_rel}/", cut, f"{new_rel}/", cut, int(root_id), old_prefix, old_upper),
                 )
-                conn.execute(
-                    "UPDATE collection_folders SET folder_rel_path = ?, "
-                    "label = CASE WHEN label = ? THEN ? ELSE label END "
+                cf_exact = conn.execute(
+                    "SELECT id, collection_id, label FROM collection_folders "
                     "WHERE root_id = ? AND (folder_id = ? OR folder_rel_path = ?)",
-                    (new_rel, old_name, Path(new_rel).name, int(root_id), int(folder_id), old_rel),
-                )
+                    (int(root_id), int(folder_id), old_rel),
+                ).fetchall()
+                for cfe in cf_exact:
+                    exists_dest = conn.execute(
+                        "SELECT id FROM collection_folders "
+                        "WHERE collection_id = ? AND root_id = ? AND folder_rel_path = ? "
+                        "AND id != ?",
+                        (int(cfe["collection_id"]), int(root_id), new_rel, int(cfe["id"])),
+                    ).fetchone()
+                    if exists_dest is not None:
+                        conn.execute(
+                            "DELETE FROM collection_folders WHERE id = ?", (int(cfe["id"]),)
+                        )
+                        conn.execute(
+                            "UPDATE collection_folders SET folder_id = ? "
+                            "WHERE id = ? AND folder_id IS NULL",
+                            (int(folder_id), int(exists_dest["id"])),
+                        )
+                    else:
+                        new_lbl = new_name if str(cfe["label"]) == old_name else str(cfe["label"])
+                        conn.execute(
+                            "UPDATE collection_folders "
+                            "SET folder_rel_path = ?, folder_id = ?, label = ? WHERE id = ?",
+                            (new_rel, int(folder_id), new_lbl, int(cfe["id"])),
+                        )
                 cf_desc = conn.execute(
-                    "SELECT id, folder_rel_path FROM collection_folders "
+                    "SELECT id, collection_id, folder_rel_path FROM collection_folders "
                     "WHERE root_id = ? AND folder_rel_path >= ? AND folder_rel_path < ?",
                     (int(root_id), old_prefix, old_upper),
                 ).fetchall()
                 for cfd in cf_desc:
-                    conn.execute(
-                        "UPDATE collection_folders SET folder_rel_path = ? WHERE id = ?",
-                        (f"{new_rel}/{str(cfd['folder_rel_path'])[len(old_prefix):]}", int(cfd["id"])),
-                    )
+                    new_sub = f"{new_rel}/{str(cfd['folder_rel_path'])[len(old_prefix):]}"
+                    exists_dest = conn.execute(
+                        "SELECT id FROM collection_folders "
+                        "WHERE collection_id = ? AND root_id = ? AND folder_rel_path = ? "
+                        "AND id != ?",
+                        (int(cfd["collection_id"]), int(root_id), new_sub, int(cfd["id"])),
+                    ).fetchone()
+                    if exists_dest is not None:
+                        conn.execute(
+                            "DELETE FROM collection_folders WHERE id = ?", (int(cfd["id"]),)
+                        )
+                    else:
+                        conn.execute(
+                            "UPDATE collection_folders SET folder_rel_path = ? WHERE id = ?",
+                            (new_sub, int(cfd["id"])),
+                        )
                 self._recompute_root_counts(conn, int(root_id))
             self.refresh_root_folders_online(root_id)
             self.bump_index_version()
             return (int(root_id), int(folder_id), new_rel, str(target))
 
-        # Scenario B: moved outside original root -> bind/create destination root and migrate records cleanly.
-        dest_root = self.add_root(target)
-        dest_root_id = int(dest_root.id)
-        if dest_root_id == int(root_id):
+        # Scenario B: moved outside original root -> pre-check conflicts & migrate atomically.
+        resolved_target = str(target)
+        existing_dest = conn.execute(
+            "SELECT * FROM roots WHERE path = ?", (resolved_target,)
+        ).fetchone()
+        if existing_dest is None and os.name == "nt":
+            tgt_cf = resolved_target.casefold()
+            for r_row in conn.execute("SELECT * FROM roots").fetchall():
+                if str(r_row["path"]).casefold() == tgt_cf:
+                    existing_dest = r_row
+                    break
+        if existing_dest is not None and int(existing_dest["id"]) == int(root_id):
             raise ValueError("目标根目录与当前根目录相同")
 
         cut = len(old_prefix) + 1
@@ -880,7 +1001,62 @@ class LibraryStore:
             "WHERE root_id = ? AND rel_path >= ? AND rel_path < ? AND id != ?",
             (int(root_id), old_prefix, old_upper, int(folder_id)),
         ).fetchall()
+
+        if existing_dest is not None:
+            dest_check_id = int(existing_dest["id"])
+            dest_folders = {
+                (
+                    str(r["rel_path"]).strip("/").casefold()
+                    if os.name == "nt"
+                    else str(r["rel_path"]).strip("/")
+                )
+                for r in conn.execute(
+                    "SELECT rel_path FROM folders WHERE root_id = ?", (dest_check_id,)
+                ).fetchall()
+            }
+            for desc in descendants:
+                new_sub = str(desc["rel_path"])[len(old_prefix):]
+                cmp_sub = new_sub.casefold() if os.name == "nt" else new_sub
+                if cmp_sub in dest_folders:
+                    raise ValueError(f"目标根目录下已存在同名索引目录：{new_sub}")
+
+            src_files = conn.execute(
+                "SELECT DISTINCT rel_path FROM files "
+                "WHERE root_id = ? AND (folder_id = ? OR (rel_path >= ? AND rel_path < ?))",
+                (int(root_id), int(folder_id), old_prefix, old_upper),
+            ).fetchall()
+            dest_files = {
+                (str(r["rel_path"]).casefold() if os.name == "nt" else str(r["rel_path"]))
+                for r in conn.execute(
+                    "SELECT rel_path FROM files WHERE root_id = ?", (dest_check_id,)
+                ).fetchall()
+            }
+            for sf in src_files:
+                new_file_rel = str(sf["rel_path"])[len(old_prefix):]
+                cmp_file = new_file_rel.casefold() if os.name == "nt" else new_file_rel
+                if cmp_file in dest_files:
+                    raise ValueError(f"目标根目录下已存在同名索引文件：{new_file_rel}")
+
         with conn:
+            if existing_dest is None:
+                dest_label = target.name or resolved_target
+                max_row = conn.execute("SELECT COALESCE(MAX(sort_order), 0) FROM roots").fetchone()
+                max_ord = 0 if max_row is None else int(max_row[0])
+                next_ord = (max_ord + 1) if max_ord > 0 else 0
+                cur = conn.execute(
+                    "INSERT INTO roots(path, label, is_online, status, sort_order) "
+                    "VALUES (?, ?, 1, 'idle', ?)",
+                    (resolved_target, dest_label, next_ord),
+                )
+                dest_root_id = int(cur.lastrowid)
+            else:
+                dest_root_id = int(existing_dest["id"])
+                dest_label = str(existing_dest["label"])
+                conn.execute(
+                    "UPDATE roots SET is_online = 1, status = 'idle' WHERE id = ?",
+                    (dest_root_id,),
+                )
+
             # Update collection_folders BEFORE deleting folder_id so ON DELETE CASCADE won't drop mounts.
             cf_exact = conn.execute(
                 "SELECT id, collection_id, label FROM collection_folders "
@@ -896,7 +1072,7 @@ class LibraryStore:
                 if exists_dest is not None:
                     conn.execute("DELETE FROM collection_folders WHERE id = ?", (int(cfe["id"]),))
                 else:
-                    new_lbl = dest_root.label if str(cfe["label"]) == old_name else str(cfe["label"])
+                    new_lbl = dest_label if str(cfe["label"]) == old_name else str(cfe["label"])
                     conn.execute(
                         "UPDATE collection_folders SET root_id = ?, folder_id = NULL, "
                         "folder_rel_path = '', label = ? WHERE id = ?",
@@ -919,7 +1095,8 @@ class LibraryStore:
                     conn.execute("DELETE FROM collection_folders WHERE id = ?", (int(cfd["id"]),))
                 else:
                     conn.execute(
-                        "UPDATE collection_folders SET root_id = ?, folder_rel_path = ? WHERE id = ?",
+                        "UPDATE collection_folders SET root_id = ?, folder_rel_path = ? "
+                        "WHERE id = ?",
                         (dest_root_id, new_sub, int(cfd["id"])),
                     )
 
@@ -1058,10 +1235,15 @@ class LibraryStore:
 
     # -- queries -----------------------------------------------------------
     def total_file_count(self) -> int:
-        row = self._conn().execute("SELECT COALESCE(SUM(file_count), 0) AS c FROM roots").fetchone()
-        if row is not None and int(row["c"]) > 0:
+        conn = self._conn()
+        row = conn.execute(
+            "SELECT COALESCE(SUM(file_count), 0) AS c, "
+            "SUM(CASE WHEN status NOT IN ('idle', 'offline') THEN 1 ELSE 0 END) AS busy "
+            "FROM roots"
+        ).fetchone()
+        if row is not None and int(row["busy"] or 0) == 0 and int(row["c"]) > 0:
             return int(row["c"])
-        row = self._conn().execute("SELECT COUNT(*) AS c FROM files").fetchone()
+        row = conn.execute("SELECT COUNT(*) AS c FROM files").fetchone()
         return 0 if row is None else int(row["c"])
 
     def all_file_ids(self) -> set[int]:
@@ -1137,11 +1319,13 @@ class LibraryStore:
                     typed_params.append(rid)
             where_parts.append(f"f.id IN ({' UNION '.join(union_parts)})")
         else:
-            coll_clauses = [
-                "EXISTS (SELECT 1 FROM collection_files cf "
-                "WHERE cf.collection_id = ? AND cf.file_id = f.id)"
-            ]
-            typed_params.append(cid)
+            coll_clauses: list[str] = []
+            if has_direct:
+                coll_clauses.append(
+                    "EXISTS (SELECT 1 FROM collection_files cf "
+                    "WHERE cf.collection_id = ? AND cf.file_id = f.id)"
+                )
+                typed_params.append(cid)
             for rid, _fid, rp in pruned_mounts:
                 if rp:
                     coll_clauses.append(
@@ -1151,7 +1335,7 @@ class LibraryStore:
                 else:
                     coll_clauses.append("f.root_id = ?")
                     typed_params.append(rid)
-            where_parts.append(f"({' OR '.join(coll_clauses)})")
+            where_parts.append(_join_balanced_or(coll_clauses))
 
     def _resolve_absolute_path_query(
         self, query: str
@@ -1174,7 +1358,7 @@ class LibraryStore:
                 return False, ["f.root_id = ?"], [root.id]
             prefix_cf = root_cf if root_cf.endswith("/") else f"{root_cf}/"
             if norm_cf.startswith(prefix_cf):
-                rel_orig = norm_orig[len(prefix_cf) :].strip("/")
+                rel_orig = _strip_casefolded_prefix(norm_orig, prefix_cf)
                 if not rel_orig:
                     return False, ["f.root_id = ?"], [root.id]
                 rel_cf = rel_orig.casefold()
@@ -1411,7 +1595,7 @@ class LibraryStore:
                 if root_id is None:
                     return self.total_file_count()
                 root = self.get_root(root_id)
-                if root is not None and (root.file_count > 0 or root.status in ("idle", "offline")):
+                if root is not None and root.status in ("idle", "offline") and root.file_count > 0:
                     return root.file_count
         body, params = self._build_query_parts(
             query=query,
@@ -3003,20 +3187,29 @@ class LibraryStore:
     def duplicate_summary(self, mode: str | None = None) -> tuple[int, int, int, int]:
         """Return ``(groups, total_files, redundant_files, reclaimable_bytes)``."""
         conn = self._conn()
-        where = "WHERE dg.mode = ?" if mode else ""
+        mode_clause = "dg.mode = ? AND " if mode else ""
         params: list[Any] = [mode] if mode else []
         rows = conn.execute(
             f"""
-            SELECT dg.id,
-                   COUNT(dm.file_id) AS visible_count,
-                   COALESCE(SUM(CASE WHEN dm.is_primary = 0 THEN 1 ELSE 0 END), 0) AS redundant_count,
-                   COALESCE(SUM(CASE WHEN dm.is_primary = 0 THEN f.size_bytes ELSE 0 END), 0) AS reclaim_bytes
-            FROM duplicate_groups dg
-            JOIN duplicate_members dm ON dm.group_id = dg.id
-            JOIN files f ON f.id = dm.file_id
-            LEFT JOIN hidden_files hf ON hf.file_id = f.id
-            {where} {'AND' if where else 'WHERE'} hf.file_id IS NULL
-            GROUP BY dg.id
+            WITH visible AS (
+                SELECT dg.id AS group_id,
+                       f.size_bytes,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY dg.id
+                           ORDER BY dm.is_primary DESC, dm.file_id ASC
+                       ) AS rn
+                FROM duplicate_groups dg
+                JOIN duplicate_members dm ON dm.group_id = dg.id
+                JOIN files f ON f.id = dm.file_id
+                LEFT JOIN hidden_files hf ON hf.file_id = f.id
+                WHERE {mode_clause}hf.file_id IS NULL
+            )
+            SELECT group_id,
+                   COUNT(*) AS visible_count,
+                   SUM(CASE WHEN rn > 1 THEN 1 ELSE 0 END) AS redundant_count,
+                   COALESCE(SUM(CASE WHEN rn > 1 THEN size_bytes ELSE 0 END), 0) AS reclaim_bytes
+            FROM visible
+            GROUP BY group_id
             HAVING visible_count >= 2
             """,
             params,
@@ -3036,83 +3229,155 @@ class LibraryStore:
     ) -> list[Any]:
         from audiosearch.library.duplicates import DuplicateRowRecord
 
+        if int(limit) <= 0:
+            return []
+
         conn = self._conn()
         hidden_clause = "" if include_hidden else "AND hf.file_id IS NULL"
-        rows = conn.execute(
+        group_rows = conn.execute(
             f"""
-            SELECT dg.id AS group_id, dg.file_count AS group_size, dg.total_bytes AS group_bytes,
-                   dm.is_primary, f.*, r.path AS root_path, r.is_online AS root_online,
-                   COALESCE(um.favorite, 0) AS is_favorite,
-                   COALESCE(um.note, '') AS user_note,
-                   CASE WHEN hf.file_id IS NOT NULL THEN 1 ELSE 0 END AS is_hidden,
-                   EXISTS(SELECT 1 FROM metadata_fields mf WHERE mf.file_id = f.id AND mf.dirty = 1) AS is_dirty
+            SELECT dg.id AS group_id,
+                   COUNT(dm.file_id) AS eff_group_size,
+                   COALESCE(SUM(f.size_bytes), 0) AS eff_total_bytes
             FROM duplicate_groups dg
             JOIN duplicate_members dm ON dm.group_id = dg.id
             JOIN files f ON f.id = dm.file_id
-            JOIN roots r ON r.id = f.root_id
-            LEFT JOIN user_meta um ON um.file_id = f.id
             LEFT JOIN hidden_files hf ON hf.file_id = f.id
             WHERE dg.mode = ? {hidden_clause}
-            ORDER BY dg.file_count DESC, dg.total_bytes DESC, dg.id ASC, dm.is_primary DESC, f.id ASC
-            LIMIT ?
+            GROUP BY dg.id
+            HAVING COUNT(dm.file_id) >= 2
+            ORDER BY eff_group_size DESC, eff_total_bytes DESC, dg.id ASC
             """,
-            (mode, int(limit)),
+            (mode,),
         ).fetchall()
-        if not rows:
+        if not group_rows:
             return []
 
-        # Filter out groups left with <2 visible rows when hidden items are filtered.
-        group_counts: dict[int, int] = {}
-        for r in rows:
-            gid = int(r["group_id"])
-            group_counts[gid] = group_counts.get(gid, 0) + 1
-        valid_rows = [r for r in rows if include_hidden or group_counts[int(r["group_id"])] >= 2]
-        if not valid_rows:
+        selected_groups: list[tuple[int, int, int]] = []
+        acc_rows = 0
+        max_rows = int(limit)
+        for g in group_rows:
+            gid = int(g["group_id"])
+            gsize = int(g["eff_group_size"])
+            gbytes = int(g["eff_total_bytes"])
+            if selected_groups and acc_rows + gsize > max_rows:
+                break
+            selected_groups.append((gid, gsize, gbytes))
+            acc_rows += gsize
+
+        selected_gids = [gid for gid, _, _ in selected_groups]
+        raw_rows: list[sqlite3.Row] = []
+        for i in range(0, len(selected_gids), 500):
+            chunk = selected_gids[i : i + 500]
+            ph = ",".join("?" for _ in chunk)
+            fetched = conn.execute(
+                f"""
+                SELECT dm.group_id AS group_id,
+                       dm.is_primary, f.*, r.path AS root_path, r.is_online AS root_online,
+                       COALESCE(um.favorite, 0) AS is_favorite,
+                       COALESCE(um.note, '') AS user_note,
+                       CASE WHEN hf.file_id IS NOT NULL THEN 1 ELSE 0 END AS is_hidden,
+                       EXISTS(
+                           SELECT 1 FROM metadata_fields mf
+                           WHERE mf.file_id = f.id AND mf.dirty = 1
+                       ) AS is_dirty
+                FROM duplicate_members dm
+                JOIN files f ON f.id = dm.file_id
+                JOIN roots r ON r.id = f.root_id
+                LEFT JOIN user_meta um ON um.file_id = f.id
+                LEFT JOIN hidden_files hf ON hf.file_id = f.id
+                WHERE dm.group_id IN ({ph}) {hidden_clause}
+                ORDER BY dm.is_primary DESC, f.id ASC
+                """,
+                chunk,
+            ).fetchall()
+            raw_rows.extend(fetched)
+        if not raw_rows:
             return []
+
+        by_group: dict[int, list[sqlite3.Row]] = {}
+        for r in raw_rows:
+            by_group.setdefault(int(r["group_id"]), []).append(r)
 
         entries = self.get_cached_thumbnail_entries(
-            [(int(r["id"]), int(r["mtime_ns"])) for r in valid_rows]
+            [(int(r["id"]), int(r["mtime_ns"])) for r in raw_rows]
         )
-        group_order: dict[int, int] = {}
         out: list[DuplicateRowRecord] = []
-        for r in valid_rows:
-            gid = int(r["group_id"])
-            if gid not in group_order:
-                group_order[gid] = len(group_order) + 1
-            fid = int(r["id"])
-            thumb_blob, spec_blob = entries.get(fid, (None, None))
-            rec = _row_to_file(r, thumb_blob=thumb_blob, spectral_thumb_blob=spec_blob)
-            out.append(
-                DuplicateRowRecord(
-                    group_id=gid,
-                    group_index=group_order[gid],
-                    group_size=group_counts[gid],
-                    total_bytes=int(r["group_bytes"]),
-                    is_primary=bool(r["is_primary"]),
-                    file=rec,
+        for group_idx, (gid, gsize, gbytes) in enumerate(selected_groups, start=1):
+            members = by_group.get(gid, [])
+            if len(members) < 2:
+                continue
+            members.sort(key=lambda r: (-int(r["is_primary"]), int(r["id"])))
+            has_primary = any(bool(r["is_primary"]) for r in members)
+            for m_idx, r in enumerate(members):
+                fid = int(r["id"])
+                thumb_blob, spec_blob = entries.get(fid, (None, None))
+                rec = _row_to_file(r, thumb_blob=thumb_blob, spectral_thumb_blob=spec_blob)
+                eff_primary = (
+                    bool(r["is_primary"])
+                    if (include_hidden or has_primary)
+                    else (m_idx == 0)
                 )
-            )
+                out.append(
+                    DuplicateRowRecord(
+                        group_id=gid,
+                        group_index=group_idx,
+                        group_size=gsize,
+                        total_bytes=gbytes,
+                        is_primary=eff_primary,
+                        file=rec,
+                    )
+                )
         return out
 
-    def set_duplicate_primary(self, group_id: int, file_id: int) -> None:
+    def set_duplicate_primary(self, group_id: int, file_id: int) -> bool:
+        gid = int(group_id)
+        fid = int(file_id)
         conn = self._conn()
         with conn:
-            conn.execute("UPDATE duplicate_members SET is_primary = 0 WHERE group_id = ?", (int(group_id),))
+            valid = conn.execute(
+                """
+                SELECT 1
+                FROM duplicate_members dm
+                LEFT JOIN hidden_files hf ON hf.file_id = dm.file_id
+                WHERE dm.group_id = ? AND dm.file_id = ? AND hf.file_id IS NULL
+                """,
+                (gid, fid),
+            ).fetchone()
+            if valid is None:
+                return False
+            conn.execute(
+                "UPDATE duplicate_members SET is_primary = 0 WHERE group_id = ?",
+                (gid,),
+            )
             conn.execute(
                 "UPDATE duplicate_members SET is_primary = 1 WHERE group_id = ? AND file_id = ?",
-                (int(group_id), int(file_id)),
+                (gid, fid),
             )
+        return True
 
     def hide_all_non_primary_duplicates(self, mode: str) -> int:
         rows = (
             self._conn()
             .execute(
                 """
-                SELECT dm.file_id
-                FROM duplicate_members dm
-                JOIN duplicate_groups dg ON dg.id = dm.group_id
-                LEFT JOIN hidden_files hf ON hf.file_id = dm.file_id
-                WHERE dg.mode = ? AND dm.is_primary = 0 AND hf.file_id IS NULL
+                WITH visible AS (
+                    SELECT dg.id AS group_id,
+                           dm.file_id,
+                           COUNT(*) OVER (PARTITION BY dg.id) AS visible_count,
+                           ROW_NUMBER() OVER (
+                               PARTITION BY dg.id
+                               ORDER BY dm.is_primary DESC, dm.file_id ASC
+                           ) AS rn
+                    FROM duplicate_members dm
+                    JOIN duplicate_groups dg ON dg.id = dm.group_id
+                    JOIN files f ON f.id = dm.file_id
+                    LEFT JOIN hidden_files hf ON hf.file_id = dm.file_id
+                    WHERE dg.mode = ? AND hf.file_id IS NULL
+                )
+                SELECT DISTINCT file_id
+                FROM visible
+                WHERE visible_count >= 2 AND rn > 1
                 """,
                 (mode,),
             )

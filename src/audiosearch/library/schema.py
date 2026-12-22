@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import os
 import sqlite3
 import threading
 from pathlib import Path
+from urllib.parse import quote
 
 from audiosearch.library.natural_sort import (
     natural_path_sort_key,
@@ -229,33 +231,142 @@ CREATE INDEX IF NOT EXISTS idx_metadata_fields_dirty ON metadata_fields(file_id)
 """
 
 
+_FILES_FTS_DDL = """
+CREATE VIRTUAL TABLE IF NOT EXISTS files_fts USING fts5(
+    filename,
+    rel_path,
+    package,
+    description,
+    embedded_text,
+    content='files',
+    content_rowid='id',
+    tokenize='trigram'
+)
+"""
+
+_FILES_AI_TRIGGER_DDL = """
+CREATE TRIGGER IF NOT EXISTS files_ai AFTER INSERT ON files BEGIN
+    INSERT INTO files_fts(rowid, filename, rel_path, package, description, embedded_text)
+    VALUES (new.id, new.filename, new.rel_path, new.package, new.description, new.embedded_text);
+END
+"""
+
+_FILES_AD_TRIGGER_DDL = """
+CREATE TRIGGER IF NOT EXISTS files_ad AFTER DELETE ON files BEGIN
+    INSERT INTO files_fts(files_fts, rowid, filename, rel_path, package, description, embedded_text)
+    VALUES (
+        'delete', old.id, old.filename, old.rel_path,
+        old.package, old.description, old.embedded_text
+    );
+END
+"""
+
+_FILES_AU_TRIGGER_DDL = """
+CREATE TRIGGER IF NOT EXISTS files_au
+AFTER UPDATE OF filename, rel_path, package, description, embedded_text ON files BEGIN
+    INSERT INTO files_fts(files_fts, rowid, filename, rel_path, package, description, embedded_text)
+    VALUES (
+        'delete', old.id, old.filename, old.rel_path,
+        old.package, old.description, old.embedded_text
+    );
+    INSERT INTO files_fts(rowid, filename, rel_path, package, description, embedded_text)
+    VALUES (new.id, new.filename, new.rel_path, new.package, new.description, new.embedded_text);
+END
+"""
+
+
+def _sqlite_readonly_uri(path: Path) -> str:
+    """Build a percent-encoded SQLite read-only ``file:`` URI (local, UNC, and POSIX)."""
+    raw = str(path)
+    if raw.startswith(("\\\\?\\UNC\\", "//?/UNC/")):
+        unc_body = raw[8:].replace("\\", "/").lstrip("/")
+        return f"file:////{quote(unc_body, safe='/')}?mode=ro"
+    if raw.startswith(("\\\\?\\", "//?/")):
+        raw = raw[4:]
+    if raw.startswith(("\\\\", "//")):
+        unc_body = raw.replace("\\", "/").lstrip("/")
+        return f"file:////{quote(unc_body, safe='/')}?mode=ro"
+    if len(raw) >= 2 and raw[1] == ":":
+        abs_raw = os.path.abspath(raw) if os.name == "nt" else raw
+        posix = abs_raw.replace("\\", "/")
+        encoded = posix[:2] + quote(posix[2:], safe="/")
+        return f"file:///{encoded}?mode=ro"
+    abs_path = os.path.abspath(raw)
+    posix = abs_path.replace("\\", "/")
+    if posix.startswith("//"):
+        return f"file:////{quote(posix.lstrip('/'), safe='/')}?mode=ro"
+    if posix.startswith("/"):
+        return f"file://{quote(posix, safe='/')}?mode=ro"
+    if len(posix) >= 2 and posix[1] == ":":
+        encoded = posix[:2] + quote(posix[2:], safe="/")
+        return f"file:///{encoded}?mode=ro"
+    return f"file:{quote(posix, safe='/')}?mode=ro"
+
+
+def _rebuild_files_fts_atomic(conn: sqlite3.Connection) -> None:
+    """Atomically recreate trigram ``files_fts``, triggers, and rebuild the FTS index."""
+    nested = conn.in_transaction
+    if nested:
+        conn.execute("SAVEPOINT fts_trigram_migrate")
+    else:
+        conn.execute("BEGIN IMMEDIATE")
+    try:
+        conn.execute("DROP TRIGGER IF EXISTS files_ai")
+        conn.execute("DROP TRIGGER IF EXISTS files_ad")
+        conn.execute("DROP TRIGGER IF EXISTS files_au")
+        conn.execute("DROP TABLE IF EXISTS files_fts")
+        conn.execute(_FILES_FTS_DDL)
+        conn.execute(_FILES_AI_TRIGGER_DDL)
+        conn.execute(_FILES_AD_TRIGGER_DDL)
+        conn.execute(_FILES_AU_TRIGGER_DDL)
+        conn.execute("INSERT INTO files_fts(files_fts) VALUES ('rebuild')")
+        if nested:
+            conn.execute("RELEASE SAVEPOINT fts_trigram_migrate")
+        else:
+            conn.commit()
+    except BaseException:
+        if nested:
+            try:
+                conn.execute("ROLLBACK TO SAVEPOINT fts_trigram_migrate")
+                conn.execute("RELEASE SAVEPOINT fts_trigram_migrate")
+            except sqlite3.Error:
+                pass
+        else:
+            conn.rollback()
+        raise
+
+
 def open_connection(db_path: Path, *, read_only: bool = False) -> sqlite3.Connection:
     """Open a configured SQLite connection with WAL and memory pragmas."""
     path = Path(db_path)
     if read_only:
-        uri = f"file:{path.as_posix()}?mode=ro"
+        uri = _sqlite_readonly_uri(path)
         conn = sqlite3.connect(uri, uri=True, check_same_thread=False)
     else:
         path.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(str(path), check_same_thread=False)
-    conn.row_factory = sqlite3.Row
-    conn.create_function("nat_key", 1, natural_sort_key, deterministic=True)
-    conn.create_function("nat_path_key", 1, natural_path_sort_key, deterministic=True)
-    conn.execute("PRAGMA foreign_keys = ON")
-    conn.execute("PRAGMA busy_timeout = 5000")
-    conn.execute("PRAGMA cache_size = -65536")
-    conn.execute("PRAGMA temp_store = MEMORY")
     try:
-        conn.execute("PRAGMA mmap_size = 268435456")
-    except sqlite3.Error:
-        pass
-    if not read_only:
-        conn.execute("PRAGMA journal_mode = WAL")
-        conn.execute("PRAGMA synchronous = NORMAL")
+        conn.row_factory = sqlite3.Row
+        conn.create_function("nat_key", 1, natural_sort_key, deterministic=True)
+        conn.create_function("nat_path_key", 1, natural_path_sort_key, deterministic=True)
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute("PRAGMA busy_timeout = 5000")
+        conn.execute("PRAGMA cache_size = -65536")
+        conn.execute("PRAGMA temp_store = MEMORY")
         try:
-            conn.execute("PRAGMA journal_size_limit = 67108864")
+            conn.execute("PRAGMA mmap_size = 268435456")
         except sqlite3.Error:
             pass
+        if not read_only:
+            conn.execute("PRAGMA journal_mode = WAL")
+            conn.execute("PRAGMA synchronous = NORMAL")
+            try:
+                conn.execute("PRAGMA journal_size_limit = 67108864")
+            except sqlite3.Error:
+                pass
+    except BaseException:
+        conn.close()
+        raise
     return conn
 
 
@@ -264,19 +375,18 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
     row = conn.execute(
         "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'files_fts'"
     ).fetchone()
-    rebuild_trigram = row is not None and "trigram" not in str(row["sql"] or "").lower()
+    files_exists = (
+        conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'files'"
+        ).fetchone()
+        is not None
+    )
+    rebuild_trigram = (
+        row is not None and "trigram" not in str(row["sql"] or "").lower()
+    ) or (row is None and files_exists)
     if rebuild_trigram:
-        conn.executescript(
-            """
-            DROP TRIGGER IF EXISTS files_ai;
-            DROP TRIGGER IF EXISTS files_ad;
-            DROP TRIGGER IF EXISTS files_au;
-            DROP TABLE IF EXISTS files_fts;
-            """
-        )
+        _rebuild_files_fts_atomic(conn)
     conn.executescript(SCHEMA_SQL)
-    if rebuild_trigram:
-        conn.execute("INSERT INTO files_fts(files_fts) VALUES ('rebuild')")
     user_version = int(conn.execute("PRAGMA user_version").fetchone()[0])
     if user_version < 2:
         conn.execute("DELETE FROM waveform_thumbs")

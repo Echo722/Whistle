@@ -114,6 +114,8 @@ class DuplicateScanner:
         *,
         on_progress: Callable[[DuplicateProgress], None] | None = None,
     ) -> DuplicateScanReport:
+        self._cancel_event.clear()
+        self._pause_event.set()
         started = time.perf_counter()
         store = LibraryStore(self.db_path)
         try:
@@ -136,29 +138,48 @@ class DuplicateScanner:
                 )
 
             now = time.time()
+            persisted_groups = 0
             total_files = 0
             redundant_files = 0
             reclaimable_bytes = 0
             conn = store._conn()
             with conn:
                 conn.execute("DELETE FROM duplicate_groups WHERE mode = ?", (mode,))
+                all_member_ids = list({int(m["id"]) for _, members in groups for m in members})
+                existing_ids: set[int] = set()
+                for i in range(0, len(all_member_ids), 500):
+                    chunk = all_member_ids[i : i + 500]
+                    ph = ",".join("?" for _ in chunk)
+                    existing_ids.update(
+                        int(r[0])
+                        for r in conn.execute(
+                            f"SELECT id FROM files WHERE id IN ({ph})", chunk
+                        ).fetchall()
+                    )
                 for group_key, members in groups:
-                    if len(members) < 2:
+                    live_members = [m for m in members if int(m["id"]) in existing_ids]
+                    if len(live_members) < 2:
                         continue
-                    g_bytes = sum(int(m["size_bytes"]) for m in members)
+                    g_bytes = sum(int(m["size_bytes"]) for m in live_members)
                     cur = conn.execute(
-                        "INSERT INTO duplicate_groups(mode, group_key, file_count, total_bytes, created_at) "
+                        "INSERT INTO duplicate_groups"
+                        "(mode, group_key, file_count, total_bytes, created_at) "
                         "VALUES (?, ?, ?, ?, ?)",
-                        (mode, group_key, len(members), g_bytes, now),
+                        (mode, group_key, len(live_members), g_bytes, now),
                     )
                     gid = int(cur.lastrowid)
                     conn.executemany(
-                        "INSERT INTO duplicate_members(group_id, file_id, is_primary) VALUES (?, ?, ?)",
-                        [(gid, int(m["id"]), 1 if i == 0 else 0) for i, m in enumerate(members)],
+                        "INSERT INTO duplicate_members(group_id, file_id, is_primary) "
+                        "VALUES (?, ?, ?)",
+                        [
+                            (gid, int(m["id"]), 1 if idx == 0 else 0)
+                            for idx, m in enumerate(live_members)
+                        ],
                     )
-                    total_files += len(members)
-                    redundant_files += len(members) - 1
-                    reclaimable_bytes += sum(int(m["size_bytes"]) for m in members[1:])
+                    persisted_groups += 1
+                    total_files += len(live_members)
+                    redundant_files += len(live_members) - 1
+                    reclaimable_bytes += sum(int(m["size_bytes"]) for m in live_members[1:])
 
             elapsed = round(time.perf_counter() - started, 3)
             if on_progress is not None:
@@ -168,14 +189,17 @@ class DuplicateScanner:
                         stage="done",
                         scanned=total_files,
                         total=total_files,
-                        groups_found=len(groups),
-                        message=f"扫描完成：发现 {len(groups):,} 组（{redundant_files:,} 条冗余）",
+                        groups_found=persisted_groups,
+                        message=(
+                            f"扫描完成：发现 {persisted_groups:,} 组"
+                            f"（{redundant_files:,} 条冗余）"
+                        ),
                     )
                 )
             return DuplicateScanReport(
                 mode=mode,
                 status="done",
-                groups_found=len(groups),
+                groups_found=persisted_groups,
                 total_files=total_files,
                 redundant_files=redundant_files,
                 reclaimable_bytes=reclaimable_bytes,
@@ -199,7 +223,21 @@ class DuplicateScanner:
         candidate_sizes = [int(r["size_bytes"]) for r in size_rows]
         total_candidates = sum(int(r["c"]) for r in size_rows)
         scanned = 0
+        last_reported = 0
         out_groups: list[tuple[str, list[dict[str, object]]]] = []
+
+        def _notify_paused() -> None:
+            if on_progress is not None:
+                on_progress(
+                    DuplicateProgress(
+                        mode="exact",
+                        stage="paused",
+                        scanned=scanned,
+                        total=total_candidates,
+                        groups_found=len(out_groups),
+                        message="查重已暂停",
+                    )
+                )
 
         if on_progress is not None:
             on_progress(
@@ -220,7 +258,8 @@ class DuplicateScanner:
                 "SELECT f.id, f.root_id, f.rel_path, f.filename, f.ext, f.size_bytes, "
                 "f.description, f.is_available, r.path AS root_path, r.is_online AS root_online "
                 "FROM files f JOIN roots r ON r.id = f.root_id "
-                f"WHERE f.is_available = 1 AND r.is_online = 1 AND f.size_bytes IN ({placeholders})",
+                "WHERE f.is_available = 1 AND r.is_online = 1 "
+                f"AND f.size_bytes IN ({placeholders})",
                 chunk,
             ).fetchall()
             by_size: dict[int, list[dict[str, object]]] = {}
@@ -228,29 +267,48 @@ class DuplicateScanner:
                 by_size.setdefault(int(r["size_bytes"]), []).append(dict(r))
 
             for size_bytes, bucket in by_size.items():
-                if self._wait_if_paused():
-                    return [], "cancelled"
                 sample_map: dict[str, list[dict[str, object]]] = {}
                 for item in bucket:
+                    if self._wait_if_paused(_notify_paused if on_progress is not None else None):
+                        return [], "cancelled"
                     scanned += 1
                     full_path = Path(str(item["root_path"])) / Path(str(item["rel_path"]))
-                    if not full_path.exists():
-                        continue
+                    sh: str | None = None
                     try:
-                        sh = _fast_sample_hash(full_path, size_bytes)
+                        if full_path.is_file():
+                            sh = _fast_sample_hash(full_path, size_bytes)
                     except OSError:
-                        continue
-                    sample_map.setdefault(sh, []).append(item)
+                        sh = None
+                    if sh is not None:
+                        sample_map.setdefault(sh, []).append(item)
+                    if on_progress is not None and (
+                        scanned - last_reported >= 50 or scanned == total_candidates
+                    ):
+                        last_reported = scanned
+                        on_progress(
+                            DuplicateProgress(
+                                mode="exact",
+                                stage="hashing",
+                                scanned=scanned,
+                                total=total_candidates,
+                                groups_found=len(out_groups),
+                                message=f"正在比对指纹 {scanned:,}/{total_candidates:,}",
+                            )
+                        )
 
                 for _sh, scands in sample_map.items():
                     if len(scands) < 2:
                         continue
                     full_map: dict[str, list[dict[str, object]]] = {}
                     for item in scands:
-                        if self._wait_if_paused():
+                        if self._wait_if_paused(
+                            _notify_paused if on_progress is not None else None
+                        ):
                             return [], "cancelled"
                         full_path = Path(str(item["root_path"])) / Path(str(item["rel_path"]))
                         try:
+                            if not full_path.is_file():
+                                continue
                             fh = _full_sha256(full_path)
                         except OSError:
                             continue
@@ -268,18 +326,6 @@ class DuplicateScanner:
                         )
                         out_groups.append((f"sha256:{fh[:16]}:{size_bytes}", exact_members))
 
-                if on_progress is not None and (scanned % 100 == 0 or scanned == total_candidates):
-                    on_progress(
-                        DuplicateProgress(
-                            mode="exact",
-                            stage="hashing",
-                            scanned=scanned,
-                            total=total_candidates,
-                            groups_found=len(out_groups),
-                            message=f"正在比对指纹 {scanned:,}/{total_candidates:,}",
-                        )
-                    )
-
         return out_groups, "done"
 
     def _scan_name_duration(
@@ -295,9 +341,27 @@ class DuplicateScanner:
             "FROM files f JOIN roots r ON r.id = f.root_id"
         ).fetchall()
         total = len(rows)
+        scanned = 0
+        out_groups: list[tuple[str, list[dict[str, object]]]] = []
+
+        def _notify_paused() -> None:
+            if on_progress is not None:
+                on_progress(
+                    DuplicateProgress(
+                        mode="name_duration",
+                        stage="paused",
+                        scanned=scanned,
+                        total=total,
+                        groups_found=len(out_groups),
+                        message="查重已暂停",
+                    )
+                )
+
+        pause_cb = _notify_paused if on_progress is not None else None
         by_stem: dict[str, list[dict[str, object]]] = {}
         for idx, r in enumerate(rows, start=1):
-            if idx % 2000 == 0 and self._wait_if_paused():
+            scanned = idx
+            if idx % 2000 == 0 and self._wait_if_paused(on_pause=pause_cb):
                 return [], "cancelled"
             stem = Path(str(r["filename"])).stem.casefold().strip()
             if not stem:
@@ -316,11 +380,10 @@ class DuplicateScanner:
                 )
             )
 
-        out_groups: list[tuple[str, list[dict[str, object]]]] = []
         for stem, bucket in by_stem.items():
             if len(bucket) < 2:
                 continue
-            if self._wait_if_paused():
+            if self._wait_if_paused(on_pause=pause_cb):
                 return [], "cancelled"
             bucket.sort(key=lambda m: float(m["duration_sec"]))
             clusters: list[list[dict[str, object]]] = []
