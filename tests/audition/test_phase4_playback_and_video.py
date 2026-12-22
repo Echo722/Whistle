@@ -944,7 +944,7 @@ def test_audition_controller_failed_sink_releases_handle_and_dedups_short_sfx(
     ctrl2.stateChanged.connect(states2.append)
     try:
         ctrl2.play_file(2, short_wav, 0.0)
-        _wait_qt(lambda: fake_sink.pull is not None)
+        _wait_qt(lambda: fake_sink.pull is not None and ctrl2.state == "playing")
         # Pull all frames immediately so playback finishes before/around Qt ready delivery.
         for _ in range(5):
             if fake_sink.pull is not None:
@@ -1518,3 +1518,712 @@ def test_peaks_nan_sanitization_deserialize_reopen_and_thumbnail_manager(
     finally:
         mgr.shutdown()
         store.close()
+
+
+# ---------------------------------------------------------------------------
+# 4. Phase 4 polish regressions (cross-track state, 96k->48k fallback, A->B lock)
+# ---------------------------------------------------------------------------
+
+
+def test_audition_controller_cross_track_state_signals_and_short_sfx_dedup(
+    tmp_path: Path,
+) -> None:
+    """Cross-track playing/finished signals emit per generation; same-track dedup holds."""
+    _ensure_qapp()
+    sr = 48000
+    t_long = np.arange(sr // 2, dtype=np.float64) / sr
+    tone_a = (0.3 * np.sin(2.0 * np.pi * 440.0 * t_long)).astype(np.float32)
+    tone_b = (0.3 * np.sin(2.0 * np.pi * 880.0 * t_long)).astype(np.float32)
+    track_101 = _write_pcm16_wav(tmp_path / "track_101.wav", tone_a, rate=sr)
+    track_202 = _write_pcm16_wav(tmp_path / "track_202.wav", tone_b, rate=sr)
+    short_101 = _write_pcm16_wav(
+        tmp_path / "short_101.wav", np.full(int(sr * 0.012), 0.3, dtype=np.float32), rate=sr
+    )
+    short_202 = _write_pcm16_wav(
+        tmp_path / "short_202.wav", np.full(int(sr * 0.012), 0.3, dtype=np.float32), rate=sr
+    )
+
+    ctrl = AuditionController(rate=sr)
+    fake_sink = _FakeSink()
+    ctrl._sink = fake_sink
+    ctrl._player._sink = fake_sink
+    events: list[tuple[int | None, str]] = []
+    ctrl.stateChanged.connect(lambda st: events.append((ctrl.current_file_id, st)))
+    try:
+        # 1. Playing 101 -> direct switch to 202 must emit (202, "playing").
+        ctrl.play_file(101, track_101, 0.0)
+        _wait_qt(lambda: (101, "playing") in events)
+        ctrl.play_file(202, track_202, 0.0)
+        _wait_qt(lambda: (202, "playing") in events)
+        assert events[:2] == [(101, "playing"), (202, "playing")]
+
+        # 2. Same-track playing -> paused -> playing still emits normally.
+        ctrl.toggle_pause_resume()
+        assert events[-1] == (202, "paused")
+        ctrl.toggle_pause_resume()
+        assert events[-1] == (202, "playing")
+
+        # 3. Same-generation duplicate ready/state emits stay strictly deduplicated.
+        count_before = len(events)
+        ctrl._on_ready(ctrl._active_gen, 0.0)
+        ctrl._emit_state("playing")
+        assert len(events) == count_before
+
+        # 4. Finished 101 followed by <20ms 202 finishing before _on_ready emits finished.
+        events.clear()
+        ctrl.play_file(101, short_101, 0.0)
+        _wait_qt(lambda: fake_sink.pull is not None and ctrl.state == "playing")
+        for _ in range(5):
+            if fake_sink.pull is not None:
+                fake_sink.pull(2048)
+        _wait_qt(lambda: (101, "finished") in events)
+        assert events.count((101, "finished")) == 1
+
+        ctrl.play_file(202, short_202, 0.0)
+        _wait_qt(lambda: fake_sink.pull is not None and ctrl.state == "playing")
+        for _ in range(5):
+            if fake_sink.pull is not None:
+                fake_sink.pull(2048)
+        _wait_qt(lambda: (202, "finished") in events)
+        assert events.count((202, "finished")) == 1
+    finally:
+        ctrl.close()
+
+
+def test_sink_rate_fallback_96k_to_48k_hot_rebuilds_resampler_without_pitch_drift(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """96 kHz preferred device falling back to 48 kHz default keeps exact pitch & duration."""
+    _ensure_qapp()
+    src_sr = 48000
+    dur_sec = 0.5
+    n_src = int(src_sr * dur_sec)
+    t = np.arange(n_src, dtype=np.float64) / src_sr
+    sine_440 = (0.5 * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.float32)
+    wav_path = _write_pcm16_wav(tmp_path / "sine_440_48k.wav", sine_440, rate=src_sr)
+
+    dev_default = {
+        "name": "Speakers (48k)",
+        "hostapi": 0,
+        "max_output_channels": 2,
+        "default_samplerate": 48000.0,
+    }
+    dev_96k = {
+        "name": "Focusrite (96k)",
+        "hostapi": 0,
+        "max_output_channels": 2,
+        "default_samplerate": 96000.0,
+    }
+    created_streams: list[object] = []
+
+    class _Fallback48kStream:
+        def __init__(self, **kw) -> None:
+            if kw.get("device") == 1:
+                raise RuntimeError("Focusrite exclusive/disconnected")
+            if int(round(float(kw["samplerate"]))) != 48000:
+                raise RuntimeError("48kHz only on default WASAPI mix")
+            self.samplerate = 48000.0
+            self.channels = int(kw["channels"])
+            self.callback = kw["callback"]
+            self.active = False
+            self.closed = False
+            created_streams.append(self)
+
+        def start(self) -> None:
+            self.active = True
+
+        def abort(self) -> None:
+            self.active = False
+
+        def close(self) -> None:
+            self.active = False
+            self.closed = True
+
+    def _query_devices(device=None, kind=None):
+        if kind == "output":
+            return dev_default
+        if device is None:
+            return [dev_default, dev_96k]
+        return [dev_default, dev_96k][int(device)]
+
+    fake_sd = types.SimpleNamespace(
+        OutputStream=_Fallback48kStream,
+        query_hostapis=lambda: [{"name": "Windows WASAPI", "default_output_device": 0}],
+        query_devices=_query_devices,
+        default=types.SimpleNamespace(hostapi=0),
+    )
+    monkeypatch.setitem(sys.modules, "sounddevice", fake_sd)
+
+    ctrl = AuditionController(device_name="Focusrite (96k)")
+    states: list[str] = []
+    ctrl.stateChanged.connect(states.append)
+    try:
+        assert ctrl.output_rate_hz == 96000
+        assert ctrl._player._target_rate == 96000
+        assert ctrl.device_fallback is False
+
+        ctrl.play_file(1, wav_path, 0.0)
+        _wait_qt(lambda: "playing" in states and len(created_streams) == 1)
+
+        assert ctrl.output_rate_hz == 48000
+        assert ctrl._rate == 48000
+        assert ctrl._player._target_rate == 48000
+        assert ctrl.device_fallback is True
+
+        # Pull entire clip through the 48 kHz stream callback until playback finishes.
+        stream = created_streams[0]
+        captured: list[np.ndarray] = []
+        deadline = time.monotonic() + 4.0
+        while time.monotonic() < deadline and ctrl.state != "finished":
+            out = np.zeros((1024, 2), dtype=np.float32)
+            stream.callback(out, 1024, None, None)
+            captured.append(out.copy())
+            _ensure_qapp().processEvents()
+            time.sleep(0.002)
+        _wait_qt(lambda: "finished" in states)
+
+        merged = np.concatenate(captured, axis=0)
+        nz = np.flatnonzero(np.max(np.abs(merged), axis=1) > 1e-4)
+        assert len(nz) > 0
+        active_sig = merged[nz[0] : nz[-1] + 1, 0]
+        # Exact duration at 48 kHz (~24000 frames), never half-speed (~48000 frames).
+        assert abs(active_sig.shape[0] - n_src) <= 64
+        freqs = np.fft.rfftfreq(active_sig.shape[0], 1.0 / 48000.0)
+        peak_hz = float(freqs[int(np.argmax(np.abs(np.fft.rfft(active_sig))))])
+        assert abs(peak_hz - 440.0) < 4.0
+
+        # Also verify non-48k source (44.1 kHz) rebuilds FractionalResampler(44100 -> 48000).
+        sr_441 = 44100
+        t441 = np.arange(int(sr_441 * dur_sec), dtype=np.float64) / sr_441
+        sine_441 = (0.5 * np.sin(2.0 * np.pi * 440.0 * t441)).astype(np.float32)
+        wav_441 = _write_pcm16_wav(tmp_path / "sine_440_44100.wav", sine_441, rate=sr_441)
+        before_streams = len(created_streams)
+        sink_441 = SoundDeviceSink(96000, device=1)
+        player_441 = StreamingPlayer(sink_441, 96000)
+        ready_441 = threading.Event()
+        fin_441 = threading.Event()
+        try:
+            player_441.load_and_play(
+                wav_441,
+                0.0,
+                on_ready=lambda _g, _s: ready_441.set(),
+                on_finished=lambda _g: fin_441.set(),
+            )
+            assert ready_441.wait(timeout=3.0)
+            assert player_441._target_rate == 48000
+            stream_441 = created_streams[before_streams]
+            cap_441: list[np.ndarray] = []
+            dl_441 = time.monotonic() + 4.0
+            while time.monotonic() < dl_441 and not fin_441.is_set():
+                buf_441 = np.zeros((1024, 2), dtype=np.float32)
+                stream_441.callback(buf_441, 1024, None, None)
+                cap_441.append(buf_441.copy())
+                time.sleep(0.002)
+            assert fin_441.wait(timeout=2.0)
+            merged_441 = np.concatenate(cap_441, axis=0)
+            nz_441 = np.flatnonzero(np.max(np.abs(merged_441), axis=1) > 1e-4)
+            sig_441 = merged_441[nz_441[0] : nz_441[-1] + 1, 0]
+            assert abs(sig_441.shape[0] - n_src) <= 128
+            f_441 = np.fft.rfftfreq(sig_441.shape[0], 1.0 / 48000.0)
+            peak_441 = float(f_441[int(np.argmax(np.abs(np.fft.rfft(sig_441))))])
+            assert abs(peak_441 - 440.0) < 4.0
+        finally:
+            player_441.close()
+
+        # Non-seekable stream during 96k->48k rebuild reopens cleanly from frame 0.
+        reopen_count = {"n": 0}
+        real_open = open_audio_file
+
+        class _NoSeekHandle:
+            def __init__(self, inner) -> None:
+                self._inner = inner
+                self.samplerate = inner.samplerate
+                self.frames = inner.frames
+                self.channels = inner.channels
+
+            def seek(self, _frame: int) -> int:
+                raise OSError("seek unsupported")
+
+            def read(self, frames: int = -1, dtype: str = "float32", always_2d: bool = True):
+                return self._inner.read(frames=frames, dtype=dtype, always_2d=always_2d)
+
+            def __enter__(self):
+                self._inner.__enter__()
+                return self
+
+            def __exit__(self, *args):
+                return self._inner.__exit__(*args)
+
+        def _counting_open(p):
+            reopen_count["n"] += 1
+            return _NoSeekHandle(real_open(p))
+
+        monkeypatch.setattr("audiosearch.audition.stream.open_audio_file", _counting_open)
+        sink_reopen = SoundDeviceSink(96000, device=1)
+        player_reopen = StreamingPlayer(sink_reopen, 96000)
+        ready_ev = threading.Event()
+        try:
+            player_reopen.load_and_play(
+                wav_path, 0.0, on_ready=lambda _g, _s: ready_ev.set()
+            )
+            assert ready_ev.wait(timeout=3.0)
+            assert reopen_count["n"] == 2
+            assert player_reopen._target_rate == 48000
+        finally:
+            player_reopen.close()
+        monkeypatch.setattr("audiosearch.audition.stream.open_audio_file", real_open)
+
+        # set_output_device() syncs _rate, player target rate & fallback if available() shifts.
+        def _vanish_on_available(self_sink):
+            self_sink.sample_rate_hz = 48000
+            self_sink.fallback_used = True
+            return True
+
+        monkeypatch.setattr(SoundDeviceSink, "available", _vanish_on_available)
+        matched, _name = ctrl.set_output_device("Focusrite (96k)")
+        assert matched is False
+        assert ctrl.output_rate_hz == 48000
+        assert ctrl._rate == 48000
+        assert ctrl._player._target_rate == 48000
+        assert ctrl.device_fallback is True
+    finally:
+        ctrl.close()
+
+
+def test_rapid_track_switch_wait_for_paths_releases_a_handle_without_stopping_b(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Rapid A->B switch + wait_for_paths([A]) releases A's Windows lock without stopping B."""
+    _ensure_qapp()
+    sr = 48000
+    wav_a = _write_pcm16_wav(
+        tmp_path / "slow_a.wav", np.full(sr, 0.25, dtype=np.float32), rate=sr
+    )
+    wav_b = _write_pcm16_wav(
+        tmp_path / "active_b.wav", np.full(sr, 0.5, dtype=np.float32), rate=sr
+    )
+
+    real_open = open_audio_file
+    a_opened = threading.Event()
+    a_exiting = threading.Event()
+    allow_a_close = threading.Event()
+
+    class _SlowCloseHandle:
+        def __init__(self, inner) -> None:
+            self._inner = inner
+            self.samplerate = inner.samplerate
+            self.frames = inner.frames
+            self.channels = inner.channels
+
+        def seek(self, frame: int) -> int:
+            return self._inner.seek(frame)
+
+        def read(self, frames: int = -1, dtype: str = "float32", always_2d: bool = True):
+            return self._inner.read(frames=frames, dtype=dtype, always_2d=always_2d)
+
+        def __enter__(self):
+            self._inner.__enter__()
+            a_opened.set()
+            return self
+
+        def __exit__(self, *args):
+            a_exiting.set()
+            allow_a_close.wait(timeout=3.0)
+            return self._inner.__exit__(*args)
+
+    def _wrapped_open(p):
+        inner = real_open(p)
+        if Path(p).name.casefold() == "slow_a.wav":
+            return _SlowCloseHandle(inner)
+        return inner
+
+    monkeypatch.setattr("audiosearch.audition.stream.open_audio_file", _wrapped_open)
+    ctrl = AuditionController(rate=sr)
+    fake_sink = _FakeSink()
+    ctrl._sink = fake_sink
+    ctrl._player._sink = fake_sink
+    states: list[tuple[int | None, str]] = []
+    ctrl.stateChanged.connect(lambda st: states.append((ctrl.current_file_id, st)))
+    try:
+        ctrl.play_file(1, wav_a, 0.0)
+        assert a_opened.wait(timeout=3.0)
+
+        # Rapidly switch from A to B while A is still slow-closing its file handle.
+        ctrl.play_file(2, wav_b, 0.0)
+        assert a_exiting.wait(timeout=3.0)
+        _wait_qt(lambda: (2, "playing") in states)
+
+        # Release A's close slightly after wait_for_paths starts blocking.
+        def _release_soon() -> None:
+            time.sleep(0.08)
+            allow_a_close.set()
+
+        releaser = threading.Thread(target=_release_soon, daemon=True)
+        releaser.start()
+        # Use swapped-case path on Windows to exercise casefold() path matching.
+        query_a = Path(str(wav_a).upper()) if os.name == "nt" else wav_a
+        assert ctrl.wait_for_paths([query_a], timeout=3.0) is True
+        releaser.join(timeout=1.0)
+
+        # File B must still be playing uninterrupted and pulling non-zero audio.
+        assert ctrl.current_file_id == 2
+        assert ctrl.state == "playing"
+        assert fake_sink.pull is not None
+        blk = fake_sink.pull(512)
+        assert float(np.max(np.abs(blk))) > 0.4
+
+        # Real Windows lock verification: renaming A succeeds immediately with zero WinError 32.
+        renamed_a = tmp_path / "slow_a_renamed.wav"
+        os.rename(wav_a, renamed_a)
+        assert renamed_a.exists()
+        # NUL-byte path in wait_for_paths must not raise ValueError.
+        assert ctrl.wait_for_paths(["invalid\x00path.wav"], timeout=0.2) is True
+    finally:
+        allow_a_close.set()
+        ctrl.close()
+
+
+def test_resume_rate_fallback_pause_while_loading_and_unplug_reopen(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """resume() handles 96k->48k fallback on both pause-while-loading and unplug reopen."""
+    _ensure_qapp()
+    src_sr = 48000
+    dur_sec = 0.5
+    n_src = int(src_sr * dur_sec)
+    t = np.arange(n_src, dtype=np.float64) / src_sr
+    sine_440 = (0.5 * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.float32)
+    wav_path = _write_pcm16_wav(tmp_path / "resume_440.wav", sine_440, rate=src_sr)
+
+    dev_default = {
+        "name": "Speakers (48k)",
+        "hostapi": 0,
+        "max_output_channels": 2,
+        "default_samplerate": 48000.0,
+    }
+    dev_96k = {
+        "name": "Focusrite (96k)",
+        "hostapi": 0,
+        "max_output_channels": 2,
+        "default_samplerate": 96000.0,
+    }
+    dev_state = {"dev1_online": False}
+    streams: list[object] = []
+
+    class _SwitchableStream:
+        def __init__(self, **kw) -> None:
+            dev = kw.get("device")
+            sr_req = int(round(float(kw["samplerate"])))
+            if dev == 1:
+                if not dev_state["dev1_online"] or sr_req != 96000:
+                    raise RuntimeError("Focusrite offline")
+            elif sr_req != 48000:
+                raise RuntimeError("default device only supports 48kHz")
+            self.samplerate = float(sr_req)
+            self.channels = int(kw["channels"])
+            self.callback = kw["callback"]
+            self.active = False
+            streams.append(self)
+
+        def start(self) -> None:
+            self.active = True
+
+        def abort(self) -> None:
+            self.active = False
+
+        def close(self) -> None:
+            self.active = False
+
+    def _query_devices(device=None, kind=None):
+        if kind == "output":
+            return dev_default
+        if device is None:
+            return [dev_default, dev_96k]
+        return [dev_default, dev_96k][int(device)]
+
+    fake_sd = types.SimpleNamespace(
+        OutputStream=_SwitchableStream,
+        query_hostapis=lambda: [{"name": "Windows WASAPI", "default_output_device": 0}],
+        query_devices=_query_devices,
+        default=types.SimpleNamespace(hostapi=0),
+    )
+    monkeypatch.setitem(sys.modules, "sounddevice", fake_sd)
+
+    # (a) Pause while loading -> first chunk buffered at 96k -> resume() falls back to 48k.
+    real_open = open_audio_file
+    entered = threading.Event()
+    release = threading.Event()
+
+    def _slow_first_open(p):
+        if not entered.is_set():
+            entered.set()
+            release.wait(timeout=3.0)
+        return real_open(p)
+
+    monkeypatch.setattr("audiosearch.audition.stream.open_audio_file", _slow_first_open)
+    ctrl_a = AuditionController(device_name="Focusrite (96k)")
+    states_a: list[str] = []
+    ctrl_a.stateChanged.connect(states_a.append)
+    try:
+        ctrl_a.play_file(1, wav_path, 0.0)
+        assert entered.wait(timeout=2.0)
+        ctrl_a.toggle_pause_resume()  # pause while loading
+        release.set()
+        _wait_qt(lambda: not ctrl_a._player._loading and ctrl_a._player.has_buffered_audio)
+        assert len(streams) == 0
+
+        ctrl_a.toggle_pause_resume()  # resume opens sink -> 96k->48k fallback & re-decode
+        _wait_qt(lambda: "playing" in states_a and ctrl_a.state == "playing")
+        assert ctrl_a.output_rate_hz == 48000
+        assert ctrl_a._player._target_rate == 48000
+        assert ctrl_a.device_fallback is True
+
+        st_a = streams[-1]
+        cap_a: list[np.ndarray] = []
+        dl = time.monotonic() + 4.0
+        while time.monotonic() < dl and ctrl_a.state != "finished":
+            buf = np.zeros((1024, 2), dtype=np.float32)
+            st_a.callback(buf, 1024, None, None)
+            cap_a.append(buf.copy())
+            _ensure_qapp().processEvents()
+            time.sleep(0.002)
+        _wait_qt(lambda: "finished" in states_a)
+        merged_a = np.concatenate(cap_a, axis=0)
+        nz_a = np.flatnonzero(np.max(np.abs(merged_a), axis=1) > 1e-4)
+        sig_a = merged_a[nz_a[0] : nz_a[-1] + 1, 0]
+        assert abs(sig_a.shape[0] - n_src) <= 96
+        freqs_a = np.fft.rfftfreq(sig_a.shape[0], 1.0 / 48000.0)
+        peak_a = float(freqs_a[int(np.argmax(np.abs(np.fft.rfft(sig_a))))])
+        assert abs(peak_a - 440.0) < 4.0
+    finally:
+        release.set()
+        ctrl_a.close()
+        monkeypatch.setattr("audiosearch.audition.stream.open_audio_file", real_open)
+
+    # (b) Playing at 96k -> pause mid-clip -> unplug 96k device -> resume() falls back to 48k.
+    dev_state["dev1_online"] = True
+    ctrl_b = AuditionController(device_name="Focusrite (96k)")
+    states_b: list[str] = []
+    ctrl_b.stateChanged.connect(states_b.append)
+    try:
+        ctrl_b.play_file(2, wav_path, 0.0)
+        _wait_qt(lambda: "playing" in states_b)
+        assert ctrl_b.output_rate_hz == 96000
+        st_96 = streams[-1]
+        # Advance ~0.2s (~19200 frames at 96 kHz), then pause.
+        for _ in range(19):
+            tmp_buf = np.zeros((1024, 2), dtype=np.float32)
+            st_96.callback(tmp_buf, 1024, None, None)
+            time.sleep(0.002)
+        ctrl_b.toggle_pause_resume()
+        assert ctrl_b.state == "paused"
+        paused_pos = ctrl_b.position_seconds
+        assert 0.12 <= paused_pos <= 0.30
+
+        # Simulate 96 kHz external interface unplugged while paused.
+        st_96.active = False
+        dev_state["dev1_online"] = False
+        states_b.clear()
+
+        ctrl_b.toggle_pause_resume()
+        _wait_qt(lambda: "playing" in states_b and ctrl_b.state == "playing")
+        assert ctrl_b.output_rate_hz == 48000
+        assert ctrl_b._player._target_rate == 48000
+        assert ctrl_b.device_fallback is True
+
+        st_48 = streams[-1]
+        cap_b: list[np.ndarray] = []
+        dl_b = time.monotonic() + 4.0
+        while time.monotonic() < dl_b and ctrl_b.state != "finished":
+            buf_b = np.zeros((1024, 2), dtype=np.float32)
+            st_48.callback(buf_b, 1024, None, None)
+            cap_b.append(buf_b.copy())
+            _ensure_qapp().processEvents()
+            time.sleep(0.002)
+        _wait_qt(lambda: "finished" in states_b)
+        merged_b = np.concatenate(cap_b, axis=0)
+        nz_b = np.flatnonzero(np.max(np.abs(merged_b), axis=1) > 1e-4)
+        sig_b = merged_b[nz_b[0] : nz_b[-1] + 1, 0]
+        expected_rem = int(round((dur_sec - paused_pos) * 48000))
+        assert abs(sig_b.shape[0] - expected_rem) <= 2048
+        freqs_b = np.fft.rfftfreq(sig_b.shape[0], 1.0 / 48000.0)
+        peak_b = float(freqs_b[int(np.argmax(np.abs(np.fft.rfft(sig_b))))])
+        assert abs(peak_b - 440.0) < 6.0
+    finally:
+        ctrl_b.close()
+
+
+def test_same_device_rate_switch_no_false_fallback_and_zero_early_callback_leak(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Online idx==0 rate switch keeps device_fallback=False; early callbacks leak 0.0."""
+    _ensure_qapp()
+    src_sr = 48000
+    dur_sec = 0.4
+    n_src = int(src_sr * dur_sec)
+    t = np.arange(n_src, dtype=np.float64) / src_sr
+    sine_440 = (0.5 * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.float32)
+    wav_path = _write_pcm16_wav(tmp_path / "same_dev_440.wav", sine_440, rate=src_sr)
+
+    dev_default = {
+        "name": "Speakers (48k)",
+        "hostapi": 0,
+        "max_output_channels": 2,
+        "default_samplerate": 48000.0,
+    }
+    dev_named = {
+        "name": "Focusrite (96k)",
+        "hostapi": 0,
+        "max_output_channels": 2,
+        "default_samplerate": 96000.0,
+    }
+
+    # 1. Online named device (idx==0) adapts 96k -> 48k without triggering device_fallback.
+    early_peaks: list[float] = []
+    opened_streams: list[object] = []
+
+    class _SameDev48kImmediateCbStream:
+        def __init__(self, **kw) -> None:
+            self.device = kw.get("device")
+            self.samplerate = 48000.0
+            self.channels = int(kw["channels"])
+            self.callback = kw["callback"]
+            self.active = False
+            opened_streams.append(self)
+
+        def start(self) -> None:
+            self.active = True
+            # Simulate PortAudio firing _stream_callback immediately inside stream.start()
+            # before start() returns and before actual_rate rebuild completes.
+            early_out = np.ones((1024, self.channels), dtype=np.float32)
+            self.callback(early_out, 1024, None, None)
+            early_peaks.append(float(np.max(np.abs(early_out))))
+
+        def abort(self) -> None:
+            self.active = False
+
+        def close(self) -> None:
+            self.active = False
+
+    def _query_devices(device=None, kind=None):
+        if kind == "output":
+            return dev_default
+        if device is None:
+            return [dev_default, dev_named]
+        return [dev_default, dev_named][int(device)]
+
+    fake_sd = types.SimpleNamespace(
+        OutputStream=_SameDev48kImmediateCbStream,
+        query_hostapis=lambda: [{"name": "Windows WASAPI", "default_output_device": 0}],
+        query_devices=_query_devices,
+        default=types.SimpleNamespace(hostapi=0),
+    )
+    monkeypatch.setitem(sys.modules, "sounddevice", fake_sd)
+
+    ctrl = AuditionController(device_name="Focusrite (96k)")
+    states: list[str] = []
+    ctrl.stateChanged.connect(states.append)
+    try:
+        ctrl.play_file(1, wav_path, 0.0)
+        _wait_qt(lambda: "playing" in states)
+
+        # Online device switched rate on idx==0 -> fallback_used & device_fallback stay False.
+        assert opened_streams[0].device == 1
+        assert ctrl.output_rate_hz == 48000
+        assert ctrl._rate == 48000
+        assert ctrl._player._target_rate == 48000
+        assert ctrl._sink.fallback_used is False
+        assert ctrl.device_fallback is False
+        # Zero wrong-rate audio leaked during cold-start stream.start() callback!
+        assert early_peaks == [0.0]
+
+        # 2. Also verify cold-start fallback (idx>0) leaks 0.0 even on callback right after open.
+        post_open_peaks: list[float] = []
+        fallback_streams: list[object] = []
+
+        class _FallbackImmediateCbStream:
+            def __init__(self, **kw) -> None:
+                if kw.get("device") == 1 or int(round(float(kw["samplerate"]))) != 48000:
+                    raise RuntimeError("fallback to 48k default")
+                self.samplerate = 48000.0
+                self.channels = int(kw["channels"])
+                self.callback = kw["callback"]
+                self.active = False
+                fallback_streams.append(self)
+
+            def start(self) -> None:
+                self.active = True
+                probe = np.ones((1024, self.channels), dtype=np.float32)
+                self.callback(probe, 1024, None, None)
+                post_open_peaks.append(float(np.max(np.abs(probe))))
+
+            def abort(self) -> None:
+                self.active = False
+
+            def close(self) -> None:
+                self.active = False
+
+        fake_sd.OutputStream = _FallbackImmediateCbStream
+        sink_fb = SoundDeviceSink(96000, device=1)
+        orig_sink_start = sink_fb.start
+
+        def _spy_start(pull, ch=2):
+            ok = orig_sink_start(pull, ch)
+            if ok and fallback_streams and len(post_open_peaks) == 1:
+                # Fire callback immediately AFTER SoundDeviceSink.start() returns,
+                # right before StreamingPlayer checks actual_rate != target_rate!
+                probe2 = np.ones((1024, 2), dtype=np.float32)
+                fallback_streams[0].callback(probe2, 1024, None, None)
+                post_open_peaks.append(float(np.max(np.abs(probe2))))
+            return ok
+
+        monkeypatch.setattr(sink_fb, "start", _spy_start)
+        player_fb = StreamingPlayer(sink_fb, 96000)
+        ready_fb = threading.Event()
+        fin_fb = threading.Event()
+        try:
+            player_fb.load_and_play(
+                wav_path,
+                0.0,
+                on_ready=lambda _g, _s: ready_fb.set(),
+                on_finished=lambda _g: fin_fb.set(),
+            )
+            assert ready_fb.wait(timeout=3.0)
+            # Both inside stream.start() AND right after sink.start() leaked 0.0!
+            assert post_open_peaks == [0.0, 0.0]
+            assert player_fb._target_rate == 48000
+            assert sink_fb.fallback_used is True
+
+            # Full post-ready playback has clean 440 Hz pitch & exact 48 kHz length.
+            cap_fb: list[np.ndarray] = []
+            dl_fb = time.monotonic() + 4.0
+            while time.monotonic() < dl_fb and not fin_fb.is_set():
+                buf = np.zeros((1024, 2), dtype=np.float32)
+                fallback_streams[0].callback(buf, 1024, None, None)
+                cap_fb.append(buf.copy())
+                time.sleep(0.002)
+            assert fin_fb.wait(timeout=2.0)
+            merged_fb = np.concatenate(cap_fb, axis=0)
+            nz_fb = np.flatnonzero(np.max(np.abs(merged_fb), axis=1) > 1e-4)
+            sig_fb = merged_fb[nz_fb[0] : nz_fb[-1] + 1, 0]
+            assert abs(sig_fb.shape[0] - n_src) <= 96
+            freqs_fb = np.fft.rfftfreq(sig_fb.shape[0], 1.0 / 48000.0)
+            peak_fb = float(freqs_fb[int(np.argmax(np.abs(np.fft.rfft(sig_fb))))])
+            assert abs(peak_fb - 440.0) < 5.0
+        finally:
+            player_fb.close()
+
+        # 3. set_output_device() with online rate change (fallback_used=False) keeps matched=True.
+        def _rate_only_available(self_sink):
+            self_sink.sample_rate_hz = 48000
+            self_sink.fallback_used = False
+            return True
+
+        monkeypatch.setattr(SoundDeviceSink, "available", _rate_only_available)
+        matched, _name = ctrl.set_output_device("Focusrite (96k)")
+        assert matched is True
+        assert ctrl.output_rate_hz == 48000
+        assert ctrl._player._target_rate == 48000
+        assert ctrl.device_fallback is False
+    finally:
+        ctrl.close()

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from pathlib import Path
 
 from PySide6.QtCore import QObject, QTimer, Signal, Slot
@@ -54,7 +55,7 @@ class AuditionController(QObject):
         self._file_id: int | None = None
         self._current_path: Path | None = None
         self._active_gen = 0
-        self._last_emitted_state: str | None = None
+        self._last_emitted_state: tuple[int, str] | None = None
 
         self._timer = QTimer(self)
         self._timer.setInterval(33)
@@ -62,7 +63,8 @@ class AuditionController(QObject):
 
     @property
     def output_rate_hz(self) -> int:
-        return self._rate
+        sink_rate = int(getattr(self._sink, "sample_rate_hz", 0) or 0)
+        return sink_rate if sink_rate > 0 else self._rate
 
     @property
     def requested_device_name(self) -> str:
@@ -74,7 +76,24 @@ class AuditionController(QObject):
 
     @property
     def device_fallback(self) -> bool:
-        return self._device_fallback
+        return self._device_fallback or bool(
+            getattr(self._sink, "fallback_used", False)
+        )
+
+    def _sink_reported_fallback(self, *, rate_changed: bool) -> bool:
+        if hasattr(self._sink, "fallback_used"):
+            return bool(self._sink.fallback_used)
+        return bool(rate_changed and self._requested_device_name)
+
+    def _sync_sink_rate(self, *, update_player: bool = False) -> None:
+        sink_rate = int(getattr(self._sink, "sample_rate_hz", 0) or 0)
+        rate_changed = sink_rate > 0 and sink_rate != self._rate
+        if rate_changed:
+            self._rate = sink_rate
+            if update_player:
+                self._player.set_target_rate(sink_rate)
+        if self._sink_reported_fallback(rate_changed=rate_changed):
+            self._device_fallback = True
 
     def list_output_devices(self) -> list[OutputDeviceInfo]:
         return list_output_devices()
@@ -102,6 +121,14 @@ class AuditionController(QObject):
         self._player.set_target_rate(self._rate)
         self._sink.reconfigure(self._rate, device=dev_idx)
         self._sink.available()
+        sink_rate = int(getattr(self._sink, "sample_rate_hz", 0) or 0)
+        rate_changed = sink_rate > 0 and sink_rate != self._rate
+        if rate_changed:
+            self._rate = sink_rate
+            self._player.set_target_rate(self._rate)
+        if self._sink_reported_fallback(rate_changed=rate_changed):
+            self._device_fallback = True
+            matched = False
         return matched, active_name
 
     @property
@@ -139,6 +166,11 @@ class AuditionController(QObject):
     def device_available(self) -> bool:
         return self._sink.available()
 
+    def wait_for_paths(
+        self, paths: Iterable[Path | str], timeout: float = 2.0
+    ) -> bool:
+        return self._player.wait_for_paths(paths, timeout=timeout)
+
     def set_volume_db(self, db: float) -> None:
         gain = 0.0 if db <= -48.0 else 10.0 ** (db / 20.0)
         self._player.set_volume_gain(gain)
@@ -174,8 +206,9 @@ class AuditionController(QObject):
             pass
 
     def _emit_state(self, state: str) -> None:
-        if state != self._last_emitted_state:
-            self._last_emitted_state = state
+        key = (self._active_gen, state)
+        if key != self._last_emitted_state:
+            self._last_emitted_state = key
             self.stateChanged.emit(state)
 
     def play_file(
@@ -191,6 +224,7 @@ class AuditionController(QObject):
         self._file_id = file_id
         self._current_path = path
         self._timer.stop()
+        self._last_emitted_state = None
         self._active_gen = self._player.load_and_play(
             path,
             start_seconds,
@@ -214,12 +248,15 @@ class AuditionController(QObject):
         if state == "paused" and (
             self._player.has_buffered_audio or self._player.is_paused_while_loading
         ):
+            prev_gen = self._active_gen
             resumed = self._player.resume(
                 on_ready=self._emit_ready,
                 on_error=self._emit_failed,
                 on_finished=self._emit_finished,
             )
             self._active_gen = self._player.generation
+            if self._active_gen != prev_gen:
+                self._last_emitted_state = None
             if not resumed or self._sink.device_error:
                 err = self._sink.device_error
                 self._timer.stop()
@@ -229,6 +266,7 @@ class AuditionController(QObject):
                 if err:
                     self.failed.emit(err)
                 return
+            self._sync_sink_rate(update_player=False)
             if self._player.state == "playing":
                 self._timer.start()
                 self._emit_state("playing")
@@ -245,6 +283,7 @@ class AuditionController(QObject):
         self._player.stop()
         self._active_gen = self._player.generation
         self._timer.stop()
+        self._last_emitted_state = None
         if self._file_id is not None:
             self.positionChanged.emit(self._file_id, 0.0)
         self._emit_state(self._player.state)
@@ -252,6 +291,7 @@ class AuditionController(QObject):
     def close(self) -> None:
         self._closed = True
         self._timer.stop()
+        self._last_emitted_state = None
         self._player.close()
 
     @Slot(int, float)
@@ -266,6 +306,7 @@ class AuditionController(QObject):
             self._emit_state("paused")
             self.failed.emit(err)
             return
+        self._sync_sink_rate(update_player=False)
         cur_state = self._player.state
         if cur_state == "playing":
             self._timer.start()
@@ -294,6 +335,7 @@ class AuditionController(QObject):
     def _on_finished(self, gen: int) -> None:
         if self._closed or gen != self._active_gen:
             return
+        self._sync_sink_rate(update_player=False)
         self._timer.stop()
         self._sink.stop()
         self._emit_state("finished")
@@ -302,6 +344,7 @@ class AuditionController(QObject):
         if self._file_id is None:
             self._timer.stop()
             return
+        self._sync_sink_rate(update_player=False)
         pos = self._player.position_seconds
         cur_state = self._player.state
         self.positionChanged.emit(self._file_id, pos)

@@ -1346,3 +1346,135 @@ def test_mw4_prepare_files_for_disk_write_releases_video_silent_and_peak_handles
         assert renamed_vid.exists()
     finally:
         win.close()
+
+
+def test_real_audition_switch_updates_playing_row_and_prepare_write_keeps_b_playing(
+    tmp_path, monkeypatch
+):
+    import threading
+    import time
+
+    from audiosearch.audioio.decode import open_audio_file
+    from audiosearch.browser.audition_controller import AuditionController
+
+    class _MemSink:
+        def __init__(self, rate: int = 48000) -> None:
+            self.sample_rate_hz = rate
+            self.device_error: str | None = None
+            self.fallback_used = False
+            self.pull = None
+
+        def available(self) -> bool:
+            return True
+
+        def start(self, pull, _channel_count: int = 2) -> bool:
+            self.pull = pull
+            return True
+
+        def stop(self) -> None:
+            self.pull = None
+
+        def close(self) -> None:
+            self.pull = None
+
+    create_app([])
+    sfx = tmp_path / "switch_lock"
+    wav_a = sfx / "clip_101.wav"
+    wav_b = sfx / "clip_202.wav"
+    _make_wav(wav_a, frames=48000)
+    _make_wav(wav_b, frames=48000)
+
+    db_path = tmp_path / "phase4_polish.sqlite3"
+    store = LibraryStore(db_path)
+    root = store.add_root(sfx)
+    LibraryScanner(db_path).scan_root(root.id)
+    recs = {r.filename: r for r in store.query_page(offset=0, limit=10)}
+    id_a = recs["clip_101.wav"].id
+    id_b = recs["clip_202.wav"].id
+    store.close()
+
+    real_open = open_audio_file
+    a_opened = threading.Event()
+    a_exiting = threading.Event()
+    allow_a_close = threading.Event()
+
+    class _SlowCloseWav:
+        def __init__(self, inner) -> None:
+            self._inner = inner
+            self.samplerate = inner.samplerate
+            self.frames = inner.frames
+            self.channels = inner.channels
+
+        def seek(self, frame: int) -> int:
+            return self._inner.seek(frame)
+
+        def read(self, frames: int = -1, dtype: str = "float32", always_2d: bool = True):
+            return self._inner.read(frames=frames, dtype=dtype, always_2d=always_2d)
+
+        def __enter__(self):
+            self._inner.__enter__()
+            a_opened.set()
+            return self
+
+        def __exit__(self, *args):
+            a_exiting.set()
+            allow_a_close.wait(timeout=3.0)
+            return self._inner.__exit__(*args)
+
+    def _wrapped_open(p):
+        inner = real_open(p)
+        if Path(p).name.casefold() == "clip_101.wav":
+            return _SlowCloseWav(inner)
+        return inner
+
+    monkeypatch.setattr("audiosearch.audition.stream.open_audio_file", _wrapped_open)
+    ctrl = AuditionController(rate=48000)
+    mem_sink = _MemSink(48000)
+    ctrl._sink = mem_sink
+    ctrl._player._sink = mem_sink
+    win = BrowserWindow(db_path, audition=ctrl)
+    win.show()
+    _wait_until(lambda: win.table_model.rowCount() == 2)
+    try:
+        row_a = next(
+            r
+            for r in range(win.table_model.rowCount())
+            if (rec := win.table_model.record_at(r)) is not None and rec.id == id_a
+        )
+        row_b = next(
+            r
+            for r in range(win.table_model.rowCount())
+            if (rec := win.table_model.record_at(r)) is not None and rec.id == id_b
+        )
+
+        # 1. Play 101 -> table_model playing row highlights 101.
+        win._on_audition_row(row_a)
+        assert a_opened.wait(timeout=3.0)
+        _wait_until(lambda: win.table_model._playing_file_id == id_a, timeout_ms=3000)
+
+        # 2. Switch directly to 202 while 101 is playing -> playing row MUST update to 202.
+        win._on_audition_row(row_b)
+        assert a_exiting.wait(timeout=3.0)
+        _wait_until(lambda: win.table_model._playing_file_id == id_b, timeout_ms=3000)
+        assert ctrl.state == "playing"
+
+        # 3. _prepare_files_for_disk_write([id_a]) waits for A without interrupting B.
+        def _release_a() -> None:
+            time.sleep(0.08)
+            allow_a_close.set()
+
+        releaser = threading.Thread(target=_release_a, daemon=True)
+        releaser.start()
+        win._prepare_files_for_disk_write([id_a])
+        releaser.join(timeout=1.0)
+
+        assert ctrl.state == "playing"
+        assert ctrl.current_file_id == id_b
+        assert win.table_model._playing_file_id == id_b
+
+        renamed_a = sfx / "clip_101_renamed.wav"
+        os.rename(wav_a, renamed_a)
+        assert renamed_a.exists()
+    finally:
+        allow_a_close.set()
+        win.close()

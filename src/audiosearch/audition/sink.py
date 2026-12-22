@@ -247,11 +247,13 @@ class SoundDeviceSink:
         self.channel_count = max(1, min(channel_count, 2))
         self.device_error: str | None = None
         self.last_warning: str | None = None
+        self.fallback_used: bool = False
         self._device = device
         self._lock = threading.Lock()
         self._stream = None
         self._pull: Callable[[int], np.ndarray] | None = None
         self._config_gen = 0
+        self._opening = 0
         self._closed = False
         self._active_channels = self.channel_count
 
@@ -261,16 +263,33 @@ class SoundDeviceSink:
         try:
             import sounddevice as sd
 
-            devices = sd.query_devices()
+            devices = list(sd.query_devices())
         except Exception as exc:  # missing dependency, absent PortAudio
             self.device_error = f"音频输出不可用：{exc}"
             return False
-        for device in devices:
-            if int(device.get("max_output_channels", 0)) > 0:
-                self.device_error = None
-                return True
-        self.device_error = "没有可用的音频输出设备"
-        return False
+        has_output = any(int(d.get("max_output_channels", 0)) > 0 for d in devices)
+        if not has_output:
+            self.device_error = "没有可用的音频输出设备"
+            return False
+        self.device_error = None
+        if self._device is not None:
+            dev_ok = (
+                0 <= self._device < len(devices)
+                and int(devices[self._device].get("max_output_channels", 0)) > 0
+            )
+            if not dev_ok:
+                try:
+                    default_info = sd.query_devices(kind="output")
+                    if isinstance(default_info, dict):
+                        def_rate = int(
+                            round(float(default_info.get("default_samplerate") or 0))
+                        )
+                        if def_rate > 0:
+                            self.sample_rate_hz = def_rate
+                except Exception:
+                    pass
+                self.fallback_used = True
+        return True
 
     # ---------------------------------------------------------------- transport
     def start(self, pull: Callable[[int], np.ndarray], _channel_count: int = 2) -> bool:
@@ -294,6 +313,7 @@ class SoundDeviceSink:
             device = self._device
             rate = self.sample_rate_hz
             channels = self.channel_count
+            self._opening += 1
         _close_stream(dead)
 
         try:
@@ -302,6 +322,7 @@ class SoundDeviceSink:
             )
         except Exception as exc:
             with self._lock:
+                self._opening = max(0, self._opening - 1)
                 if self._config_gen == gen:
                     self._pull = None
                     self._stream = None
@@ -310,6 +331,7 @@ class SoundDeviceSink:
 
         stale = None
         with self._lock:
+            self._opening = max(0, self._opening - 1)
             if self._closed or self._config_gen != gen or self._pull is not pull:
                 stale = stream
                 ok = False
@@ -318,6 +340,7 @@ class SoundDeviceSink:
                 self.sample_rate_hz = opened_rate
                 self._active_channels = opened_ch
                 self.device_error = None
+                self.fallback_used = bool(warning and "回退默认设备" in warning)
                 if warning:
                     self.last_warning = warning
                 ok = True
@@ -350,6 +373,7 @@ class SoundDeviceSink:
             self._device = device
             self.device_error = None
             self.last_warning = None
+            self.fallback_used = False
         _close_stream(stream)
 
     def __del__(self) -> None:
@@ -392,7 +416,7 @@ class SoundDeviceSink:
                 pref_ch = min(requested_channels, max_out)
             ch_options = [pref_ch] if pref_ch == 1 else [pref_ch, 1]
             rate_options = [sample_rate_hz]
-            if idx > 0 and dev_rate > 0 and dev_rate != sample_rate_hz:
+            if dev_rate > 0 and dev_rate != sample_rate_hz:
                 rate_options.append(dev_rate)
 
             for try_rate in rate_options:
@@ -409,12 +433,23 @@ class SoundDeviceSink:
                             callback=self._stream_callback,
                         )
                         stream.start()
-                        warn = (
-                            f"指定输出设备打开失败，已回退默认设备（{try_rate} Hz / {try_ch}ch）"
-                            if idx > 0
-                            else None
+                        opened_rate = (
+                            int(round(float(getattr(stream, "samplerate", 0) or 0)))
+                            or try_rate
                         )
-                        return stream, try_rate, try_ch, warn
+                        if idx > 0:
+                            warn = (
+                                "指定输出设备打开失败，已回退默认设备"
+                                f"（{opened_rate} Hz / {try_ch}ch）"
+                            )
+                        elif opened_rate != sample_rate_hz:
+                            warn = (
+                                f"输出设备不支持 {sample_rate_hz} Hz，已切换至 "
+                                f"{opened_rate} Hz（{try_ch}ch）"
+                            )
+                        else:
+                            warn = None
+                        return stream, opened_rate, try_ch, warn
                     except Exception as exc:
                         _close_stream(stream)
                         last_exc = exc
@@ -424,7 +459,7 @@ class SoundDeviceSink:
     def _stream_callback(self, outdata, frames, _time, status) -> None:  # noqa: ANN001 - PortAudio API
         try:
             pull = self._pull
-            if pull is None:
+            if pull is None or self._opening > 0:
                 outdata.fill(0.0)
                 return
             eof = self._fill_outdata(pull, outdata, frames, status)
