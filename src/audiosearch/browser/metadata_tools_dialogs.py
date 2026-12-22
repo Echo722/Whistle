@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -44,7 +43,6 @@ from audiosearch.library.metadata_csv import (
     export_metadata_csv,
     preview_metadata_csv_import,
 )
-from audiosearch.library.metadata_fields import FIELD_SPEC_MAP
 from audiosearch.library.store import LibraryStore
 
 
@@ -303,8 +301,9 @@ class BatchRenameDialog(QDialog):
             return
         item = self.batches_table.item(row, 0)
         batch = item.data(Qt.ItemDataRole.UserRole) if item is not None else None
-        if batch is None or batch.status == "reverted":
+        if batch is None or batch.status != "committed":
             self.status_label.setText("所选改名批次已撤销或不可撤销。")
+            QMessageBox.information(self, "撤销改名批次", "所选改名批次已撤销或不可撤销。")
             return
         if self._before_disk_rename is not None:
             self._before_disk_rename([])

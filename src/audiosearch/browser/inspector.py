@@ -843,6 +843,14 @@ class InspectorPanel(QFrame):
             self._pixmap_cache.move_to_end(key)
         return pix
 
+    def release_media_handles(self, timeout: float = 2.0) -> bool:
+        """Synchronously release open video/cover handles before disk write or rename."""
+        self._cover_gen += 1
+        self._cover_worker.invalidate(self._cover_gen)
+        self._video_gen = 0
+        self.set_video_playing(False)
+        return self._video_worker.release_handle(timeout=timeout)
+
     def begin_shutdown(self) -> list[threading.Thread]:
         """Cancel pending cover/video work and return worker threads without blocking."""
         self._closed = True

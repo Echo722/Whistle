@@ -1224,3 +1224,125 @@ def test_file_table_model_prefers_injected_thumbnail_over_stale_record_blob(tmp_
     finally:
         mgr.shutdown()
         store.close()
+
+
+def test_r2_mw1_write_back_on_clean_selection_never_escalates_to_all_dirty(tmp_path):
+    create_app([])
+    sfx = tmp_path / "sfx"
+    _make_wav(sfx / "dirty_one.wav")
+    _make_wav(sfx / "clean_two.wav")
+
+    db_path = tmp_path / "r2_mw1.sqlite3"
+    store = LibraryStore(db_path)
+    root = store.add_root(sfx)
+    LibraryScanner(db_path).scan_root(root.id)
+    recs = {r.filename: r for r in store.query_page(offset=0, limit=10)}
+    dirty_id = recs["dirty_one.wav"].id
+    clean_id = recs["clean_two.wav"].id
+    store.update_file_metadata(dirty_id, {"description": "Pending edit"})
+    store.close()
+
+    win = BrowserWindow(db_path, audition=FakeAuditionController())
+    opened_args: list[list[int] | None] = []
+    win._open_write_back_dialog = lambda ids: opened_args.append(ids)  # type: ignore[method-assign]
+    try:
+        win._on_write_back_requested([clean_id])
+        assert opened_args == []
+        assert "无待写回修改" in win.statusBar().currentMessage()
+
+        win._on_write_back_requested([clean_id, dirty_id])
+        assert opened_args == [[dirty_id]]
+    finally:
+        win.close()
+
+
+def test_mw4_prepare_files_for_disk_write_releases_video_silent_and_peak_handles(
+    tmp_path, monkeypatch
+):
+    import threading
+
+    import av
+
+    create_app([])
+    sfx = tmp_path / "media"
+    sfx.mkdir(parents=True)
+    vid_path = sfx / "silent_clip.mp4"
+    container = av.open(str(vid_path), mode="w")
+    try:
+        vstream = container.add_stream("mpeg4", rate=15)
+        vstream.width = 160
+        vstream.height = 90
+        vstream.pix_fmt = "yuv420p"
+        for idx in range(15):
+            rgb = np.full((90, 160, 3), (idx * 15) % 255, dtype=np.uint8)
+            frame = av.VideoFrame.from_ndarray(rgb, format="rgb24")
+            for pkt in vstream.encode(frame):
+                container.mux(pkt)
+        for pkt in vstream.encode():
+            container.mux(pkt)
+    finally:
+        container.close()
+
+    wav_path = sfx / "tone.wav"
+    _make_wav(wav_path)
+
+    db_path = tmp_path / "mw4.sqlite3"
+    store = LibraryStore(db_path)
+    root = store.add_root(sfx)
+    LibraryScanner(db_path).scan_root(root.id)
+    recs = {r.filename: r for r in store.query_page(offset=0, limit=10)}
+    vid_id = recs["silent_clip.mp4"].id
+    wav_id = recs["tone.wav"].id
+    store.close()
+
+    fake = FakeAuditionController()
+    win = BrowserWindow(db_path, audition=fake)
+    win.show()
+    _wait_until(lambda: win.table_model.rowCount() == 2)
+
+    peak_started = threading.Event()
+    peak_cancelled = threading.Event()
+
+    def _blocking_peaks(path, *, cancel_event=None, **_kwargs):
+        peak_started.set()
+        if cancel_event is not None:
+            cancel_event.wait(timeout=3.0)
+            if cancel_event.is_set():
+                peak_cancelled.set()
+                raise main_window_mod.PeakCancelledError("cancelled")
+        raise RuntimeError("peak was not cancelled")
+
+    try:
+        vid_row = next(
+            r
+            for r in range(win.table_model.rowCount())
+            if (rec := win.table_model.record_at(r)) is not None and rec.id == vid_id
+        )
+        win._on_audition_row(vid_row)
+        _wait_until(lambda: win.inspector._video_worker._container_open is True, timeout_ms=3000)
+        assert win._silent_video_state == "playing"
+        assert win._silent_video_timer.isActive() is True
+
+        # Start an in-flight peak decode job on the WAV file.
+        monkeypatch.setattr(main_window_mod, "compute_file_peaks", _blocking_peaks)
+        wav_rec = win.store.get_file(wav_id)
+        assert wav_rec is not None
+        win._peak_gen += 1
+        win._peak_worker.submit(win._peak_gen, wav_id, wav_path, wav_rec.mtime_ns)
+        assert peak_started.wait(timeout=2.0)
+
+        # Prepare files for disk write/rename: stop playback, video, PyAV & peak worker.
+        win._prepare_files_for_disk_write([vid_id, wav_id])
+
+        assert fake.stop_calls >= 1
+        assert win._silent_video_state == "empty"
+        assert win._silent_video_timer.isActive() is False
+        assert win.inspector._video_worker._container_open is False
+        assert peak_cancelled.is_set() is True
+
+        # Real Windows lock verification: renaming the previously open MP4 succeeds immediately!
+        renamed_vid = sfx / "silent_clip_renamed.mp4"
+        os.rename(vid_path, renamed_vid)
+        assert renamed_vid.exists()
+    finally:
+        win.close()

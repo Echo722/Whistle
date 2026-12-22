@@ -34,9 +34,8 @@ from PySide6.QtWidgets import (
 
 from audiosearch.library.metadata_fields import (
     BATCH_OPS,
-    EDITABLE_FIELDS,
     EDITABLE_FIELD_KEYS,
-    FIELD_SPEC_MAP,
+    EDITABLE_FIELDS,
     apply_field_transform,
 )
 from audiosearch.library.metadata_writer import (
@@ -602,7 +601,13 @@ class WriteBackDialog(QDialog):
 
         batches = self.store.list_write_batches(limit=30)
         self.batches_table.setRowCount(len(batches))
-        status_map = {"committed": "已写入", "reverted": "已撤销", "failed": "失败", "pending": "进行中"}
+        status_map = {
+            "committed": "已写入",
+            "partial_reverted": "部分撤销",
+            "reverted": "已撤销",
+            "failed": "失败",
+            "pending": "进行中",
+        }
         for b_idx, b in enumerate(batches):
             id_item = QTableWidgetItem(b.batch_id)
             id_item.setData(Qt.ItemDataRole.UserRole, b)
@@ -666,7 +671,7 @@ class WriteBackDialog(QDialog):
             return
         item = self.batches_table.item(row, 0)
         batch = item.data(Qt.ItemDataRole.UserRole) if item is not None else None
-        if batch is None or batch.status == "reverted":
+        if batch is None or batch.status not in ("committed", "partial_reverted"):
             QMessageBox.information(self, "撤销批次", "所选批次已撤销或不可撤销。")
             return
         if self._before_disk_write is not None:

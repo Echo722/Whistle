@@ -1118,6 +1118,7 @@ class _PeakWorker:
         self._pending: tuple[int, int, Path, int, float, float | None, bool] | None = None
         self._latest_gen = 0
         self._active_cancel: threading.Event | None = None
+        self._active_file_id: int | None = None
         self._stop = False
         self._thread: threading.Thread | None = None
 
@@ -1157,6 +1158,35 @@ class _PeakWorker:
             self._ensure_thread_locked()
             self._cond.notify()
 
+    def cancel_and_wait(
+        self, file_ids: list[int] | None = None, timeout: float = 2.0
+    ) -> bool:
+        """Cancel queued/in-flight peak decoding for ``file_ids`` (or all) and wait for release."""
+        target_set = {int(fid) for fid in file_ids} if file_ids else None
+        deadline = time.monotonic() + max(0.05, float(timeout))
+        with self._cond:
+            if self._pending is not None:
+                pend_fid = self._pending[1]
+                if target_set is None or pend_fid in target_set:
+                    self._pending = None
+            if self._active_file_id is not None and (
+                target_set is None or self._active_file_id in target_set
+            ):
+                if self._active_cancel is not None:
+                    self._active_cancel.set()
+            if self._thread is None or not self._thread.is_alive():
+                return True
+            while (
+                self._active_file_id is not None
+                and (target_set is None or self._active_file_id in target_set)
+                and not self._stop
+            ):
+                rem = deadline - time.monotonic()
+                if rem <= 0.0:
+                    return False
+                self._cond.wait(timeout=rem)
+            return True
+
     def begin_shutdown(self) -> threading.Thread | None:
         with self._cond:
             self._stop = True
@@ -1181,6 +1211,7 @@ class _PeakWorker:
                         continue
                     cancel_ev = threading.Event()
                     self._active_cancel = cancel_ev
+                    self._active_file_id = int(file_id)
 
                 is_overview = s0 <= 1e-4 and s1 is None
                 data: PeakData | None = None
@@ -1220,6 +1251,8 @@ class _PeakWorker:
                 with self._cond:
                     if self._active_cancel is cancel_ev:
                         self._active_cancel = None
+                        self._active_file_id = None
+                        self._cond.notify_all()
                     stale = self._stop or gen < self._latest_gen or cancel_ev.is_set()
 
                 if stale:
@@ -1235,6 +1268,10 @@ class _PeakWorker:
                     except RuntimeError:
                         return
         finally:
+            with self._cond:
+                self._active_cancel = None
+                self._active_file_id = None
+                self._cond.notify_all()
             self._store.close_current_thread()
 
 
@@ -6655,15 +6692,38 @@ class BrowserWindow(QMainWindow):
             self.statusBar().showMessage("选中文件名中未检测到可识别的 UCS 规范前缀", 3500)
 
     def _prepare_files_for_disk_write(self, file_ids: list[int]) -> None:
-        if self._current_file is not None and (not file_ids or self._current_file.id in file_ids):
+        target_set = {int(fid) for fid in file_ids} if file_ids else set()
+        audition_fid = getattr(self.audition, "current_file_id", None)
+        affects_playback = (
+            not target_set
+            or (self._current_file is not None and self._current_file.id in target_set)
+            or (audition_fid is not None and int(audition_fid) in target_set)
+        )
+        if affects_playback:
             self.audition.stop()
+            self._stop_silent_video(reset_pos=True, clear_state=True)
+        inspector_fid = getattr(self.inspector, "_current_file_id", None)
+        if (
+            not target_set
+            or affects_playback
+            or (inspector_fid is not None and int(inspector_fid) in target_set)
+        ):
+            self.inspector.release_media_handles()
+        self._peak_worker.cancel_and_wait(file_ids or None)
+        self.thumbnail_manager.wait_for_files(file_ids or None)
 
     @Slot(list)
     def _on_write_back_requested(self, file_ids: list[int]) -> None:
         ids = [int(x) for x in file_ids]
+        if not ids:
+            self.statusBar().showMessage("所选文件无待写回修改", 3500)
+            return
         dirty_set = set(self.store.dirty_file_ids())
         filtered = [fid for fid in ids if fid in dirty_set]
-        self._open_write_back_dialog(filtered if filtered else None)
+        if not filtered:
+            self.statusBar().showMessage("所选文件无待写回修改", 3500)
+            return
+        self._open_write_back_dialog(filtered)
 
     def _open_write_back_dialog(self, file_ids: list[int] | None) -> None:
         dlg = WriteBackDialog(

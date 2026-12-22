@@ -55,6 +55,7 @@ import os
 import re
 import struct
 import xml.etree.ElementTree as ElementTree
+import xml.parsers.expat as expat
 from dataclasses import dataclass, replace
 from datetime import date, time
 from enum import StrEnum
@@ -509,27 +510,38 @@ def _parse_metadata_chunk(
     chunk_id: bytes, body: bytes, notes: list[str]
 ) -> tuple[list[EmbeddedValue], str | None]:
     if chunk_id == b"bext":
-        return _parse_bext(body, notes), None
+        return _parse_bext(body, notes)
     if chunk_id == b"LIST":
         return _parse_list(body, notes)
     return _parse_ixml(body, notes)
 
 
 # --------------------------------------------------------------------------- bext
-def _parse_bext(body: bytes, notes: list[str]) -> list[EmbeddedValue]:
+def _parse_bext(body: bytes, notes: list[str]) -> tuple[list[EmbeddedValue], str | None]:
+    problem: str | None = None
     if len(body) < BEXT_FIXED_BYTES:
         notes.append(f"bext: 只有 {len(body)} 字节，短于规范固定长度 {BEXT_FIXED_BYTES}")
+        problem = "bext 长度短于规范固定长度"
     values: list[EmbeddedValue] = []
 
     description = _field_text(body[0:256], notes, "bext.Description")
     if description:
-        values.append(EmbeddedValue("description", description, "embedded:bext", ROLE_DESCRIPTION))
+        values.append(
+            EmbeddedValue("description", description, "embedded:bext:Description", ROLE_DESCRIPTION)
+        )
 
-    for name, start, length, label in (
-        ("bext_originator", 256, 32, "bext.Originator"),
-        ("bext_originator_reference", 288, 32, "bext.OriginatorReference"),
+    for name, source_key, start, length, label in (
+        ("bext_originator", "embedded:bext:Originator", 256, 32, "bext.Originator"),
+        (
+            "bext_originator_reference",
+            "embedded:bext:OriginatorReference",
+            288,
+            32,
+            "bext.OriginatorReference",
+        ),
         (
             "bext_coding_history",
+            "embedded:bext:CodingHistory",
             BEXT_FIXED_BYTES,
             len(body) - BEXT_FIXED_BYTES,
             "bext.CodingHistory",
@@ -537,7 +549,7 @@ def _parse_bext(body: bytes, notes: list[str]) -> list[EmbeddedValue]:
     ):
         text = _field_text(_slice(body, start, length), notes, label)
         if text:
-            values.append(EmbeddedValue(name, text, "embedded:bext", ROLE_VALUE))
+            values.append(EmbeddedValue(name, text, source_key, ROLE_VALUE))
 
     text_date = _field_text(_slice(body, 320, 10), notes, "bext.OriginationDate", ascii_only=True)
     if text_date:
@@ -545,7 +557,12 @@ def _parse_bext(body: bytes, notes: list[str]) -> list[EmbeddedValue]:
         # broken writer, not a date this catalog may show.
         if _ISO_DATE.match(text_date) and _is_date(text_date):
             values.append(
-                EmbeddedValue("bext_origination_date", text_date, "embedded:bext", ROLE_VALUE)
+                EmbeddedValue(
+                    "bext_origination_date",
+                    text_date,
+                    "embedded:bext:OriginationDate",
+                    ROLE_VALUE,
+                )
             )
         else:
             notes.append(f"bext.OriginationDate 不是可用的 YYYY-MM-DD，已跳过：{text_date!r}")
@@ -554,7 +571,12 @@ def _parse_bext(body: bytes, notes: list[str]) -> list[EmbeddedValue]:
     if text_time:
         if _ISO_TIME.match(text_time) and _is_time(text_time):
             values.append(
-                EmbeddedValue("bext_origination_time", text_time, "embedded:bext", ROLE_VALUE)
+                EmbeddedValue(
+                    "bext_origination_time",
+                    text_time,
+                    "embedded:bext:OriginationTime",
+                    ROLE_VALUE,
+                )
             )
         else:
             notes.append(f"bext.OriginationTime 不是可用的 HH:MM:SS，已跳过：{text_time!r}")
@@ -566,22 +588,27 @@ def _parse_bext(body: bytes, notes: list[str]) -> list[EmbeddedValue]:
         if time_reference:
             values.append(
                 EmbeddedValue(
-                    "bext_time_reference", str(time_reference), "embedded:bext", ROLE_VALUE
+                    "bext_time_reference",
+                    str(time_reference),
+                    "embedded:bext:TimeReference",
+                    ROLE_VALUE,
                 )
             )
     version = struct.unpack("<H", body[346:348])[0] if len(body) >= 348 else None
     if version:
-        values.append(EmbeddedValue("bext_version", str(version), "embedded:bext", ROLE_VALUE))
+        values.append(
+            EmbeddedValue("bext_version", str(version), "embedded:bext:Version", ROLE_VALUE)
+        )
 
     umid = _slice(body, 348, 64)
     if umid.strip(b"\x00"):
-        values.append(EmbeddedValue("bext_umid", umid.hex(), "embedded:bext", ROLE_VALUE))
+        values.append(EmbeddedValue("bext_umid", umid.hex(), "embedded:bext:UMID", ROLE_VALUE))
 
     # The BWF loudness block (v1+) is deliberately not imported: it is a numeric
     # measurement, not text, so it cannot help retrieval, and writers that set
     # version 1 without measuring leave a block of zeros that would be published as a
     # real 0.00 dBFS reading. Not reading it is the honest default.
-    return values
+    return values, problem
 
 
 # ----------------------------------------------------------------------- LIST/INFO
@@ -626,26 +653,80 @@ def _parse_list(body: bytes, notes: list[str]) -> tuple[list[EmbeddedValue], str
 
 
 # ---------------------------------------------------------------------------- iXML
+class IxmlSecurityError(ValueError):
+    """Raised when an iXML document declares a DTD, entity, or notation."""
+
+
+class IxmlLimitError(ValueError):
+    """Raised when an iXML document exceeds byte or character bounds."""
+
+
+def parse_ixml_bytes_safe(
+    body: bytes,
+    *,
+    max_bytes: int = MAX_METADATA_CHUNK_BYTES,
+    max_chars: int = MAX_IXML_CHARS,
+) -> ElementTree.Element:
+    """Safely parse iXML bytes using expat with DTD/ENTITY expansion disabled."""
+    if len(body) > max_bytes:
+        raise IxmlLimitError(f"超过 {max_bytes} 字节上限")
+    raw = body.rstrip(b"\x00")
+    if raw[:3] == b"\xef\xbb\xbf":
+        raw = raw[3:]
+    text = raw.decode("utf-8")
+    if len(text) > max_chars:
+        raise IxmlLimitError(f"超过 {max_chars} 字符上限")
+
+    builder = ElementTree.TreeBuilder()
+    parser = expat.ParserCreate(namespace_separator="}")
+    parser.buffer_text = True
+
+    def _forbid_dtd(*_args: object) -> None:
+        raise IxmlSecurityError("iXML 含 DTD 或实体声明")
+
+    def _start(tag: str, attrs: dict[str, str]) -> None:
+        if "}" in tag:
+            tag = "{" + tag
+        if attrs:
+            attrs = {("{" + k if "}" in k else k): v for k, v in attrs.items()}
+        builder.start(tag, attrs)
+
+    def _end(tag: str) -> None:
+        if "}" in tag:
+            tag = "{" + tag
+        builder.end(tag)
+
+    parser.StartDoctypeDeclHandler = _forbid_dtd
+    parser.EntityDeclHandler = _forbid_dtd
+    parser.UnparsedEntityDeclHandler = _forbid_dtd
+    parser.ExternalEntityRefHandler = _forbid_dtd
+    parser.NotationDeclHandler = _forbid_dtd
+    parser.StartElementHandler = _start
+    parser.EndElementHandler = _end
+    parser.CharacterDataHandler = builder.data
+
+    try:
+        parser.Parse(text, True)
+    except expat.ExpatError as exc:
+        raise ElementTree.ParseError(str(exc)) from exc
+    root = builder.close()
+    if root is None:
+        raise ElementTree.ParseError("empty XML document")
+    return root
+
+
 def _parse_ixml(body: bytes, notes: list[str]) -> tuple[list[EmbeddedValue], str | None]:
-    if body[:3] == b"\xef\xbb\xbf":
-        body = body[3:]
-    head = body[:8192].upper()
-    if b"<!DOCTYPE" in head or b"<!ENTITY" in head:
-        # iXML has no DTD. Refusing outright is both cheaper and safer than relying on
-        # the parser's entity handling, and keeps "no external resource is ever read"
-        # true by construction.
+    try:
+        root = parse_ixml_bytes_safe(body)
+    except IxmlSecurityError:
         notes.append("iXML: 含 DOCTYPE/ENTITY 声明，已拒绝解析")
         return [], "iXML 含 DTD 或实体声明"
-    try:
-        text = body.decode("utf-8")
+    except IxmlLimitError as exc:
+        notes.append(f"iXML: {exc}，未解析")
+        return [], "iXML 超过大小上限"
     except UnicodeDecodeError:
         notes.append("iXML: 不是合法 UTF-8，未解析")
         return [], "iXML 编码不是 UTF-8"
-    if len(text) > MAX_IXML_CHARS:
-        notes.append(f"iXML: 超过 {MAX_IXML_CHARS} 字符上限，未解析")
-        return [], "iXML 超过字符上限"
-    try:
-        root = ElementTree.fromstring(text)
     except ElementTree.ParseError as exc:
         notes.append(f"iXML: XML 解析失败（{exc}）")
         return [], "iXML 不是合法 XML"
@@ -687,6 +768,7 @@ def _parse_ixml(body: bytes, notes: list[str]) -> tuple[list[EmbeddedValue], str
         )
 
     # Track names are production identifiers: stored, never promoted to a description.
+    track_idx = 0
     for element in root.iter():
         if _local_name(element.tag).upper() != "TRACK":
             continue
@@ -695,11 +777,12 @@ def _parse_ixml(body: bytes, notes: list[str]) -> tuple[list[EmbeddedValue], str
                 continue
             name = " ".join((child.text or "").split())
             if name:
+                track_idx += 1
                 values.append(
                     EmbeddedValue(
                         "ixml_track_name",
                         name[:MAX_FIELD_CHARS],
-                        "embedded:ixml:TRACK",
+                        f"embedded:ixml:TRACK:{track_idx}",
                         ROLE_VALUE,
                     )
                 )

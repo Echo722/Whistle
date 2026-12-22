@@ -80,7 +80,10 @@ def test_r5b_dialogs_rename_csv_and_ai_enrich_flow(tmp_path):
             parent=win,
         )
         ai_dlg.start_analysis()
-        _wait_until(lambda: ai_dlg.apply_btn.isEnabled() and ai_dlg.results_table.rowCount() == 2, timeout_ms=3000)
+        _wait_until(
+            lambda: ai_dlg.apply_btn.isEnabled() and ai_dlg.results_table.rowCount() == 2,
+            timeout_ms=3000,
+        )
         assert worker_threads and worker_threads[0] != threading.main_thread().ident
         ai_dlg.metadataSaved.connect(lambda changed: win._refresh_after_metadata_change(changed))
         ai_dlg._on_apply()
@@ -125,3 +128,69 @@ def test_r5b_dialogs_rename_csv_and_ai_enrich_flow(tmp_path):
         csv_dlg.close()
     finally:
         win.close()
+
+
+def test_batch_rename_dialog_undo_rejects_non_committed_without_calling_before_hook(
+    tmp_path, monkeypatch
+):
+    from PySide6.QtWidgets import QMessageBox
+
+    create_app([])
+    sfx = tmp_path / "sfx_non_committed"
+    _make_wav(sfx / "sample.wav")
+
+    db_path = tmp_path / "r5b_guard.sqlite3"
+    store = LibraryStore(db_path)
+    try:
+        root = store.add_root(sfx)
+        LibraryScanner(db_path).scan_root(root.id)
+        rec = store.query_page(offset=0, limit=10)[0]
+
+        store.create_rename_batch(
+            "ren_failed",
+            file_count=0,
+            template="{FXName}",
+            manifest_path=str(tmp_path / "missing.json"),
+            status="failed",
+        )
+        store.create_rename_batch(
+            "ren_pending",
+            file_count=0,
+            template="{FXName}",
+            manifest_path=str(tmp_path / "missing_p.json"),
+            status="pending",
+        )
+        store.create_rename_batch(
+            "ren_reverted",
+            file_count=1,
+            template="{FXName}",
+            manifest_path=str(tmp_path / "missing_r.json"),
+            status="reverted",
+        )
+
+        before_calls: list[list[int]] = []
+        popup_msgs: list[tuple[str, str]] = []
+
+        def _fake_info(_parent, title, text):
+            popup_msgs.append((str(title), str(text)))
+            return QMessageBox.StandardButton.Ok
+
+        monkeypatch.setattr(QMessageBox, "information", _fake_info)
+
+        dlg = BatchRenameDialog(
+            store,
+            [rec.id],
+            before_disk_rename=lambda ids: before_calls.append(list(ids)),
+        )
+        try:
+            assert dlg.batches_table.rowCount() == 3
+            for row in range(3):
+                dlg.batches_table.setCurrentCell(row, 0)
+                dlg._on_undo_selected()
+            assert before_calls == []
+            assert len(popup_msgs) == 3
+            assert all("不可撤销" in text for _title, text in popup_msgs)
+        finally:
+            dlg.close()
+    finally:
+        store.close()
