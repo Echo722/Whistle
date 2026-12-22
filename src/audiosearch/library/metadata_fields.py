@@ -153,6 +153,19 @@ def extract_canonical_from_raw(
         if existing is None or (dirty_int and not existing[2]):
             by_name[field_name] = (value, source, dirty_int)
 
+    embedded_fx_name = ""
+    for raw_key in _RAW_FALLBACK_ORDER["fx_name"]:
+        cand = by_name.get(raw_key)
+        if cand is not None and cand[0]:
+            embedded_fx_name = cand[0].strip()
+            break
+    direct_fx = by_name.get("fx_name")
+    if direct_fx is not None and (direct_fx[2] or direct_fx[1] != "embedded" or direct_fx[0]):
+        resolved_fx_name = direct_fx[0].strip()
+    else:
+        resolved_fx_name = embedded_fx_name
+    has_legacy_bext = "embedded:bext" in by_name and "embedded:bext:Description" not in by_name
+
     resolved: dict[str, tuple[str, str, bool]] = {}
     for key in EDITABLE_FIELD_KEYS:
         direct = by_name.get(key)
@@ -171,12 +184,17 @@ def extract_canonical_from_raw(
                 not val
                 and key == "description"
                 and "description" not in dirty_keys
-                and "fx_name" not in dirty_keys
                 and "embedded:bext:Description" not in by_name
                 and getattr(file_rec, "description", "")
             ):
-                val = str(file_rec.description)
-                src = "embedded"
+                rec_desc = str(file_rec.description)
+                rec_desc_clean = rec_desc.strip()
+                is_fx_name_shadow = not has_legacy_bext and rec_desc_clean in {
+                    fx for fx in (resolved_fx_name, embedded_fx_name) if fx
+                }
+                if not is_fx_name_shadow:
+                    val = rec_desc
+                    src = "embedded"
             elif (
                 not val
                 and key == "library"

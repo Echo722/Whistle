@@ -356,13 +356,20 @@ def _apev2_size_before(fh: BinaryIO, start: int, end: int) -> int:
     ape = fh.read(32)
     if len(ape) != 32 or ape[:8] != b"APETAGEX":
         return 0
-    ape_size = struct.unpack("<I", ape[12:16])[0]
-    ape_flags = struct.unpack("<I", ape[20:24])[0]
+    ape_ver, ape_size, _item_count, ape_flags = struct.unpack("<IIII", ape[8:24])
+    if ape_ver not in (1000, 2000) or ape_size < 32 or (ape_flags & (1 << 29)):
+        return 0
+    if ape[24:32] != b"\x00" * 8:
+        return 0
     has_header = bool(ape_flags & (1 << 31))
     total_ape = ape_size + (32 if has_header else 0)
-    if 32 <= total_ape <= end - start:
-        return total_ape
-    return 0
+    if not (32 <= total_ape <= end - start):
+        return 0
+    if has_header:
+        fh.seek(end - total_ape)
+        if fh.read(8) != b"APETAGEX":
+            return 0
+    return total_ape
 
 
 def _mpeg_frame_boundary_check(
@@ -427,6 +434,55 @@ def _mpeg_frame_boundary_check(
     return "unknown"
 
 
+def _inspect_mp3_tail(
+    fh: BinaryIO,
+    start: int,
+    size_total: int,
+    *,
+    has_id3v1: bool | None = None,
+) -> tuple[bool, int, int | None, bool]:
+    """Return ``(detected_v1, audio_end, v1_offset, has_apev2)``.
+
+    Supports ``[Audio][APEv2][ID3v1]``, ``[Audio][ID3v1][APEv2]``, and ``[Audio][APEv2]``.
+    """
+    trailing_ape_sz = _apev2_size_before(fh, start, size_total)
+    tail_end = size_total - trailing_ape_sz if trailing_ape_sz > 0 else size_total
+
+    if has_id3v1 is False:
+        detected_v1 = False
+    elif has_id3v1 is True:
+        detected_v1 = False
+        if tail_end - start >= 128:
+            fh.seek(tail_end - 128)
+            if fh.read(3) == b"TAG":
+                detected_v1 = True
+    else:
+        detected_v1 = False
+        if tail_end - start >= 128:
+            fh.seek(tail_end - 128)
+            block = fh.read(128)
+            if len(block) == 128 and block[:3] == b"TAG":
+                target = tail_end - 128
+                if _apev2_size_before(fh, start, target) > 0:
+                    detected_v1 = True
+                else:
+                    verdict = _mpeg_frame_boundary_check(fh, start, tail_end, target)
+                    if verdict == "straddles":
+                        detected_v1 = False
+                    elif verdict == "exact_end":
+                        detected_v1 = True
+                    else:
+                        detected_v1 = _is_plausible_id3v1(block)
+
+    v1_offset: int | None = (tail_end - 128) if detected_v1 else None
+    end = v1_offset if v1_offset is not None else tail_end
+    pre_ape_sz = _apev2_size_before(fh, start, end)
+    if pre_ape_sz > 0:
+        end -= pre_ape_sz
+    has_apev2 = (trailing_ape_sz > 0) or (pre_ape_sz > 0)
+    return detected_v1, end, v1_offset, has_apev2
+
+
 def _detect_mp3_tail(
     fh: BinaryIO,
     start: int,
@@ -435,36 +491,9 @@ def _detect_mp3_tail(
     has_id3v1: bool | None = None,
 ) -> tuple[bool, int]:
     """Return ``(detected_has_id3v1, audio_end)`` stripping real ID3v1 and APEv2 only."""
-    if has_id3v1 is False:
-        detected_v1 = False
-    elif has_id3v1 is True:
-        detected_v1 = False
-        if size_total - start >= 128:
-            fh.seek(size_total - 128)
-            if fh.read(3) == b"TAG":
-                detected_v1 = True
-    else:
-        detected_v1 = False
-        if size_total - start >= 128:
-            fh.seek(size_total - 128)
-            block = fh.read(128)
-            if len(block) == 128 and block[:3] == b"TAG":
-                target = size_total - 128
-                if _apev2_size_before(fh, start, target) > 0:
-                    detected_v1 = True
-                else:
-                    verdict = _mpeg_frame_boundary_check(fh, start, size_total, target)
-                    if verdict == "straddles":
-                        detected_v1 = False
-                    elif verdict == "exact_end":
-                        detected_v1 = True
-                    else:
-                        detected_v1 = _is_plausible_id3v1(block)
-
-    end = size_total - 128 if detected_v1 else size_total
-    ape_sz = _apev2_size_before(fh, start, end)
-    if ape_sz > 0:
-        end -= ape_sz
+    detected_v1, end, _v1_offset, _has_apev2 = _inspect_mp3_tail(
+        fh, start, size_total, has_id3v1=has_id3v1
+    )
     return detected_v1, end
 
 
@@ -1006,14 +1035,16 @@ def _serialize_mutagen_backup(path: Path, ext: str) -> dict[str, Any]:
         size_total = path.stat().st_size
         with path.open("rb") as fh:
             v2_end, v2_major = _mp3_id3v2_info(fh, size_total)
-            has_v1, _audio_end = _detect_mp3_tail(fh, v2_end, size_total)
+            has_v1, _audio_end, v1_offset, has_apev2 = _inspect_mp3_tail(
+                fh, v2_end, size_total
+            )
             v2_bytes: bytes | None = None
             if v2_end > 0:
                 fh.seek(0)
                 v2_bytes = fh.read(v2_end)
             v1_bytes: bytes | None = None
-            if has_v1:
-                fh.seek(size_total - 128)
+            if has_v1 and v1_offset is not None:
+                fh.seek(v1_offset)
                 v1_bytes = fh.read(128)
         return {
             "kind": "mp3_raw",
@@ -1022,7 +1053,7 @@ def _serialize_mutagen_backup(path: Path, ext: str) -> dict[str, Any]:
             "v2_b64": None if v2_bytes is None else base64.b64encode(v2_bytes).decode("ascii"),
             "had_v1": has_v1,
             "v1_b64": None if v1_bytes is None else base64.b64encode(v1_bytes).decode("ascii"),
-            "had_tags": (v2_end > 0) or has_v1,
+            "had_tags": (v2_end > 0) or has_v1 or has_apev2,
         }
 
     if ext_low in ("aif", "aiff"):
@@ -1231,7 +1262,7 @@ def _write_mp3_atomic(
     size_total = path.stat().st_size
     with path.open("rb") as fh:
         v2_end, v2_major = _mp3_id3v2_info(fh, size_total)
-        detected_v1, _audio_end = _detect_mp3_tail(
+        detected_v1, _audio_end, v1_offset, _has_apev2 = _inspect_mp3_tail(
             fh, v2_end, size_total, has_id3v1=mp3_has_id3v1
         )
         orig_v2_bytes = b""
@@ -1239,12 +1270,15 @@ def _write_mp3_atomic(
             fh.seek(0)
             orig_v2_bytes = fh.read(v2_end)
         orig_v1_bytes = b""
-        if detected_v1:
-            fh.seek(size_total - 128)
+        if detected_v1 and v1_offset is not None:
+            fh.seek(v1_offset)
             orig_v1_bytes = fh.read(128)
 
     pre_hash = hash_mp3_audio_frames(path, has_id3v1=detected_v1)
-    audio_copy_end = size_total - 128 if detected_v1 else size_total
+    audio_copy_end = v1_offset if (detected_v1 and v1_offset is not None) else size_total
+    trailing_start = (
+        v1_offset + 128 if (detected_v1 and v1_offset is not None) else size_total
+    )
     tmp_path = path.with_name(f".audiosearch_tmp_{uuid.uuid4().hex[:10]}_{path.name}")
 
     try:
@@ -1282,12 +1316,9 @@ def _write_mp3_atomic(
             target_v2 = 4 if v2_major == 4 else 3
             out_v2 = _serialize_id3v2_bytes(id3, target_v2)
             if detected_v1:
-                if not out_v2:
-                    out_v1 = _clear_id3v1_cleared_slots(
-                        orig_v1_bytes, canonical, modified_fields
-                    )
-                else:
-                    out_v1 = orig_v1_bytes
+                out_v1 = _clear_id3v1_cleared_slots(
+                    orig_v1_bytes, canonical, modified_fields
+                )
             else:
                 out_v1 = b""
             post_has_v1 = detected_v1
@@ -1305,6 +1336,15 @@ def _write_mp3_atomic(
                 rem -= len(buf)
             if out_v1:
                 dst.write(out_v1)
+            if detected_v1 and trailing_start < size_total:
+                src.seek(trailing_start)
+                rem_tail = size_total - trailing_start
+                while rem_tail > 0:
+                    buf = src.read(min(_COPY_BUF_BYTES, rem_tail))
+                    if not buf:
+                        raise ValueError("复制 MP3 尾部标签时文件意外结束")
+                    dst.write(buf)
+                    rem_tail -= len(buf)
             dst.flush()
             os.fsync(dst.fileno())
 
@@ -1420,15 +1460,17 @@ def _write_mutagen_atomic(
 
 # --------------------------------------------------------------------------- sync & disk baseline
 def _mp3_has_real_tags(path: Path) -> bool:
-    """Return True iff an MP3 has an ID3v2 header or a verified (non-audio) ID3v1 footer."""
+    """Return True iff an MP3 has ID3v2, verified (non-audio) ID3v1, or valid APEv2 tags."""
     try:
         size_total = path.stat().st_size
         with path.open("rb") as fh:
             v2_end, _v2_ver = _mp3_id3v2_info(fh, size_total)
             if v2_end > 0:
                 return True
-            has_v1, _audio_end = _detect_mp3_tail(fh, 0, size_total)
-            return has_v1
+            has_v1, _audio_end, _v1_offset, has_apev2 = _inspect_mp3_tail(
+                fh, 0, size_total
+            )
+            return has_v1 or has_apev2
     except OSError:
         return False
 

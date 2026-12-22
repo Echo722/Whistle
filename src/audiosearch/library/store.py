@@ -1946,6 +1946,49 @@ class LibraryStore:
             return {k: ("", "embedded", False) for k in EDITABLE_FIELD_KEYS}
         return extract_canonical_from_raw(rec, self.get_metadata_field_rows(int(file_id)))
 
+    @staticmethod
+    def _needs_legacy_bext_upgrade(raw_rows: list[tuple[str, str, str, int]]) -> bool:
+        raw_names = {r[0] for r in raw_rows}
+        return "embedded:bext" in raw_names and "embedded:bext:Description" not in raw_names
+
+    @staticmethod
+    def _apply_embedded_snapshot_conn(
+        conn: sqlite3.Connection,
+        file_id: int,
+        snap: tuple[str, str, list[tuple[str, str]]],
+        now: float,
+    ) -> None:
+        bext_json, ixml_json, emb_fields = snap
+        conn.execute(
+            "DELETE FROM metadata_fields "
+            "WHERE file_id = ? AND source = 'embedded' AND dirty = 0",
+            (file_id,),
+        )
+        if emb_fields:
+            conn.executemany(
+                """
+                INSERT INTO metadata_fields(
+                    file_id, field, value, source, dirty, updated_at
+                )
+                VALUES (?, ?, ?, 'embedded', 0, ?)
+                ON CONFLICT(file_id, field) DO UPDATE SET
+                    value = CASE
+                        WHEN metadata_fields.dirty = 0 THEN excluded.value
+                        ELSE metadata_fields.value
+                    END,
+                    source = CASE
+                        WHEN metadata_fields.dirty = 0 THEN 'embedded'
+                        ELSE metadata_fields.source
+                    END,
+                    updated_at = excluded.updated_at
+                """,
+                [(file_id, fname, fval, now) for fname, fval in emb_fields],
+            )
+        conn.execute(
+            "UPDATE files SET bext_json = ?, ixml_json = ? WHERE id = ?",
+            (bext_json, ixml_json, file_id),
+        )
+
     def _refresh_file_summary_conn(
         self,
         conn: sqlite3.Connection,
@@ -1953,6 +1996,7 @@ class LibraryStore:
         *,
         deleted_dirty_fields: set[str] | None = None,
         allow_legacy_bext_desc_fallback: bool = False,
+        legacy_desc_was_fx_name: bool = False,
     ) -> None:
         row = conn.execute(
             "SELECT f.*, r.path AS root_path, r.label AS root_label, r.is_online AS root_online "
@@ -1977,7 +2021,7 @@ class LibraryStore:
                 "embedded:bext" in raw_names
                 and "embedded:bext:Description" not in raw_names
                 and "description" not in touched_dirty
-                and "fx_name" not in touched_dirty
+                and not legacy_desc_was_fx_name
             ):
                 canonical["description"] = (rec.description, "embedded", False)
         rel_parts = str(row["rel_path"]).split("/")
@@ -2006,14 +2050,34 @@ class LibraryStore:
         for k, v in updates.items():
             if k not in FIELD_SPEC_MAP:
                 continue
-            clean_updates[k] = str(v).strip() if not FIELD_SPEC_MAP[k].multiline else str(v).strip()
+            clean_updates[k] = str(v).strip()
         if not clean_updates:
             return rec
 
-        before = extract_canonical_from_raw(rec, self.get_metadata_field_rows(fid))
+        raw_rows = self.get_metadata_field_rows(fid)
+        legacy_snap = (
+            self._read_disk_embedded_snapshot(rec)
+            if self._needs_legacy_bext_upgrade(raw_rows)
+            else None
+        )
         now = time.time()
         conn = self._conn()
         with conn:
+            if legacy_snap is not None:
+                self._apply_embedded_snapshot_conn(conn, fid, legacy_snap, now)
+                raw_rows = [
+                    (str(r["field"]), str(r["value"]), str(r["source"]), int(r["dirty"]))
+                    for r in conn.execute(
+                        "SELECT field, value, source, dirty FROM metadata_fields "
+                        "WHERE file_id = ?",
+                        (fid,),
+                    ).fetchall()
+                ]
+            before = extract_canonical_from_raw(rec, raw_rows)
+            old_fx_name = before.get("fx_name", ("", "embedded", False))[0].strip()
+            old_desc_was_fx_name = bool(
+                rec.description and old_fx_name and rec.description.strip() == old_fx_name
+            )
             for field_key, new_val in clean_updates.items():
                 cur_val = before.get(field_key, ("", "embedded", False))[0]
                 is_already_dirty = before.get(field_key, ("", "embedded", False))[2]
@@ -2031,7 +2095,12 @@ class LibraryStore:
                     """,
                     (fid, field_key, new_val, source, now),
                 )
-            self._refresh_file_summary_conn(conn, fid, allow_legacy_bext_desc_fallback=True)
+            self._refresh_file_summary_conn(
+                conn,
+                fid,
+                allow_legacy_bext_desc_fallback=(legacy_snap is None),
+                legacy_desc_was_fx_name=old_desc_was_fx_name,
+            )
         self.bump_index_version()
         return self.get_file(fid)
 
@@ -2053,17 +2122,49 @@ class LibraryStore:
         if not unique_ids:
             return 0
         # Validate transform syntax once upfront before touching DB.
-        apply_field_transform("", op, value, find=find, replace_with=replace_with, case_sensitive=case_sensitive)
+        apply_field_transform(
+            "",
+            op,
+            value,
+            find=find,
+            replace_with=replace_with,
+            case_sensitive=case_sensitive,
+        )
 
         now = time.time()
         changed = 0
         conn = self._conn()
         recs = self.get_files_by_ids(unique_ids)
+        legacy_snaps: dict[int, tuple[str, str, list[tuple[str, str]]]] = {}
+        for i in range(0, len(unique_ids), 500):
+            chunk = unique_ids[i : i + 500]
+            placeholders = ",".join("?" for _ in chunk)
+            legacy_rows = conn.execute(
+                f"SELECT file_id FROM metadata_fields "
+                f"WHERE file_id IN ({placeholders}) AND field = 'embedded:bext' "
+                f"AND file_id NOT IN ("
+                f"  SELECT file_id FROM metadata_fields "
+                f"  WHERE file_id IN ({placeholders}) "
+                f"  AND field = 'embedded:bext:Description'"
+                f")",
+                [*chunk, *chunk],
+            ).fetchall()
+            for lr in legacy_rows:
+                lfid = int(lr["file_id"])
+                lrec = recs.get(lfid)
+                if lrec is not None:
+                    snap = self._read_disk_embedded_snapshot(lrec)
+                    if snap is not None:
+                        legacy_snaps[lfid] = snap
+
         with conn:
             for fid in unique_ids:
                 rec = recs.get(fid)
                 if rec is None:
                     continue
+                snap = legacy_snaps.get(fid)
+                if snap is not None:
+                    self._apply_embedded_snapshot_conn(conn, fid, snap, now)
                 raw_rows = conn.execute(
                     "SELECT field, value, source, dirty FROM metadata_fields WHERE file_id = ?",
                     (fid,),
@@ -2073,6 +2174,10 @@ class LibraryStore:
                     for r in raw_rows
                 ]
                 canonical = extract_canonical_from_raw(rec, raw_list)
+                old_fx_name = canonical.get("fx_name", ("", "embedded", False))[0].strip()
+                old_desc_was_fx_name = bool(
+                    rec.description and old_fx_name and rec.description.strip() == old_fx_name
+                )
                 cur_val, _cur_src, cur_dirty = canonical.get(field, ("", "embedded", False))
                 new_val = apply_field_transform(
                     cur_val,
@@ -2083,6 +2188,10 @@ class LibraryStore:
                     case_sensitive=case_sensitive,
                 ).strip()
                 if new_val == cur_val and not cur_dirty:
+                    if snap is not None:
+                        self._refresh_file_summary_conn(
+                            conn, fid, allow_legacy_bext_desc_fallback=False
+                        )
                     continue
                 conn.execute(
                     """
@@ -2096,7 +2205,12 @@ class LibraryStore:
                     """,
                     (fid, field, new_val, source, now),
                 )
-                self._refresh_file_summary_conn(conn, fid, allow_legacy_bext_desc_fallback=True)
+                self._refresh_file_summary_conn(
+                    conn,
+                    fid,
+                    allow_legacy_bext_desc_fallback=(snap is None),
+                    legacy_desc_was_fx_name=old_desc_was_fx_name,
+                )
                 changed += 1
         if changed:
             self.bump_index_version()
@@ -2211,6 +2325,25 @@ class LibraryStore:
         now = time.time()
         with conn:
             deleted_dirty_by_fid: dict[int, set[str]] = {}
+            legacy_desc_was_fx_by_fid: dict[int, bool] = {}
+            for fid in affected:
+                if fid in disk_snapshots:
+                    continue
+                rec = recs.get(fid)
+                if rec is None or not rec.description:
+                    continue
+                before_rows = [
+                    (str(r["field"]), str(r["value"]), str(r["source"]), int(r["dirty"]))
+                    for r in conn.execute(
+                        "SELECT field, value, source, dirty FROM metadata_fields "
+                        "WHERE file_id = ?",
+                        (fid,),
+                    ).fetchall()
+                ]
+                before_canon = extract_canonical_from_raw(rec, before_rows)
+                old_fx = before_canon.get("fx_name", ("", "embedded", False))[0].strip()
+                if old_fx and rec.description.strip() == old_fx:
+                    legacy_desc_was_fx_by_fid[fid] = True
             for i in range(0, len(affected), 500):
                 chunk = affected[i : i + 500]
                 placeholders = ",".join("?" for _ in chunk)
@@ -2227,40 +2360,13 @@ class LibraryStore:
             for fid in affected:
                 snap = disk_snapshots.get(fid)
                 if snap is not None:
-                    bext_json, ixml_json, emb_fields = snap
-                    conn.execute(
-                        "DELETE FROM metadata_fields WHERE file_id = ? AND source = 'embedded'",
-                        (fid,),
-                    )
-                    if emb_fields:
-                        conn.executemany(
-                            """
-                            INSERT INTO metadata_fields(
-                                file_id, field, value, source, dirty, updated_at
-                            )
-                            VALUES (?, ?, ?, 'embedded', 0, ?)
-                            ON CONFLICT(file_id, field) DO UPDATE SET
-                                value = CASE
-                                    WHEN metadata_fields.dirty = 0 THEN excluded.value
-                                    ELSE metadata_fields.value
-                                END,
-                                source = CASE
-                                    WHEN metadata_fields.dirty = 0 THEN 'embedded'
-                                    ELSE metadata_fields.source
-                                END,
-                                updated_at = excluded.updated_at
-                            """,
-                            [(fid, fname, fval, now) for fname, fval in emb_fields],
-                        )
-                    conn.execute(
-                        "UPDATE files SET bext_json = ?, ixml_json = ? WHERE id = ?",
-                        (bext_json, ixml_json, fid),
-                    )
+                    self._apply_embedded_snapshot_conn(conn, fid, snap, now)
                 self._refresh_file_summary_conn(
                     conn,
                     fid,
                     deleted_dirty_fields=deleted_dirty_by_fid.get(fid, set()),
                     allow_legacy_bext_desc_fallback=(snap is None),
+                    legacy_desc_was_fx_name=legacy_desc_was_fx_by_fid.get(fid, False),
                 )
         self.bump_index_version()
         return len(affected)

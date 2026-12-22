@@ -1150,3 +1150,386 @@ def test_id3v1_clear_all_fields_and_windows_replace_retry(
     assert dst_f.read_bytes() == b"new-bytes"
 
 
+def test_id3v2_plus_id3v1_single_field_clear_and_update_no_resurrection(tmp_path: Path):
+    sfx = tmp_path / "mp3_dual"
+    sfx.mkdir(parents=True)
+
+    # Build ID3v2 (TIT2 + COMM) + audio + ID3v1.1 (title + comment + year + track 7).
+    v11_footer = bytearray(
+        _make_id3v1_footer(
+            title="V1Title",
+            artist="V1Artist",
+            album="V1Album",
+            year="2023",
+            comment="V1OldComment",
+            genre=12,
+        )
+    )
+    v11_footer[125] = 0
+    v11_footer[126] = 7
+    v2_tag = ID3()
+    v2_tag.add(TIT2(encoding=3, text=["KeepFxName"]))
+    v2_tag.add(COMM(encoding=3, lang="eng", desc="", text=["OldV2Desc"]))
+    v2_bytes = writer_mod._serialize_id3v2_bytes(v2_tag, 3)
+
+    audio_frames = _make_mp3_frames(6)
+    orig_bytes = v2_bytes + audio_frames + bytes(v11_footer)
+
+    mp3_clear = sfx / "dual_clear.mp3"
+    mp3_clear.write_bytes(orig_bytes)
+    hash_clear = compute_audio_hash(mp3_clear, "mp3")
+
+    mp3_update = sfx / "dual_update.mp3"
+    mp3_update.write_bytes(orig_bytes)
+    hash_update = compute_audio_hash(mp3_update, "mp3")
+
+    db_path = tmp_path / "mp3_dual.sqlite3"
+    store = LibraryStore(db_path)
+    try:
+        root = store.add_root(sfx)
+        LibraryScanner(db_path).scan_root(root.id)
+        recs = {r.filename: r for r in store.query_page(offset=0, limit=10)}
+        id_clear = recs["dual_clear.mp3"].id
+        id_update = recs["dual_update.mp3"].id
+
+        # 1. Clear ONLY description="" while keeping fx_name="KeepFxName" (out_v2 non-empty!).
+        store.update_file_metadata(id_clear, {"description": ""})
+        res_clear = execute_write_back(store, [id_clear])
+        assert res_clear.status == "committed"
+        assert compute_audio_hash(mp3_clear, "mp3") == hash_clear
+
+        baseline_clear = writer_mod._read_disk_canonical_baseline(mp3_clear, "mp3")
+        assert baseline_clear["description"] == ""
+        assert baseline_clear["fx_name"] == "KeepFxName"
+        canon_clear = store.get_canonical_metadata(id_clear)
+        assert canon_clear["description"][0] == ""
+        assert canon_clear["fx_name"][0] == "KeepFxName"
+
+        # Verify ID3v1.1 comment cleared while Year/Track & 128B boundary preserved.
+        tail = mp3_clear.read_bytes()[-128:]
+        assert tail[:3] == b"TAG"
+        assert tail[93:97] == b"2023"
+        assert tail[125] == 0 and tail[126] == 7
+        assert tail[97:125].strip(b"\x00") == b""
+
+        # Undo restores exact original MP3 bytes and description recovers on disk.
+        undo_clear = undo_write_batch(store, res_clear.batch_id)
+        assert undo_clear.status == "reverted"
+        assert mp3_clear.read_bytes() == orig_bytes
+        assert compute_audio_hash(mp3_clear, "mp3") == hash_clear
+        restored_baseline = writer_mod._read_disk_canonical_baseline(mp3_clear, "mp3")
+        assert restored_baseline["description"] == "OldV2Desc"
+        assert restored_baseline["fx_name"] == "KeepFxName"
+
+        # 2. Update ONLY description="NewComm": readback returns "NewComm" (no v1 pollution).
+        store.update_file_metadata(id_update, {"description": "NewComm"})
+        res_update = execute_write_back(store, [id_update])
+        assert res_update.status == "committed"
+        assert compute_audio_hash(mp3_update, "mp3") == hash_update
+
+        baseline_upd = writer_mod._read_disk_canonical_baseline(mp3_update, "mp3")
+        assert baseline_upd["description"] == "NewComm"
+        assert baseline_upd["fx_name"] == "KeepFxName"
+        canon_upd = store.get_canonical_metadata(id_update)
+        assert canon_upd["description"][0] == "NewComm"
+        assert canon_upd["fx_name"][0] == "KeepFxName"
+    finally:
+        store.close()
+
+
+def test_legacy_113m_bwf_edit_fx_name_and_ucs_preserves_description_online_and_offline(
+    tmp_path: Path,
+):
+    sfx = tmp_path / "legacy_bwf_fx"
+    bext_real = _build_bext_raw(
+        description="Heavy Metal Door Slam",
+        originator="BoomStudio",
+        version=1,
+    )
+    wav_online = _make_wav(
+        sfx / "METLCrsh_DoorHit_Boom_Pack.wav",
+        before_data=(_chunk(b"bext", bext_real),),
+    )
+    wav_offline = _make_wav(
+        sfx / "METLCrsh_DoorOff_Boom_Pack.wav",
+        before_data=(_chunk(b"bext", bext_real),),
+    )
+    wav_batch_online = _make_wav(
+        sfx / "batch_online.wav",
+        before_data=(_chunk(b"bext", bext_real),),
+    )
+    wav_batch_offline = _make_wav(
+        sfx / "batch_offline.wav",
+        before_data=(_chunk(b"bext", bext_real),),
+    )
+    # Offline legacy BWF with empty bext.Description and only INAM (rec.description == old_fx).
+    bext_empty = _build_bext_raw(description="", originator="StudioX", version=1)
+    wav_inam_only = _make_wav(
+        sfx / "inam_only_offline.wav",
+        before_data=(
+            _chunk(b"bext", bext_empty),
+            _chunk(b"LIST", b"INFO" + _chunk(b"INAM", b"OldInamFx\x00")),
+        ),
+    )
+
+    db_path = tmp_path / "legacy_fx.sqlite3"
+    store = LibraryStore(db_path)
+    try:
+        root = store.add_root(sfx)
+        LibraryScanner(db_path).scan_root(root.id)
+        recs = {r.filename: r for r in store.query_page(offset=0, limit=20)}
+        id_on = recs[wav_online.name].id
+        id_off = recs[wav_offline.name].id
+        id_bon = recs[wav_batch_online.name].id
+        id_boff = recs[wav_batch_offline.name].id
+        id_inam = recs[wav_inam_only.name].id
+
+        # Pollute all 5 rows to mimic legacy 1.13M DB ('embedded:bext' only, no subkeys).
+        conn = store._conn()
+        with conn:
+            for fid in (id_on, id_off, id_bon, id_boff, id_inam):
+                conn.execute(
+                    "DELETE FROM metadata_fields "
+                    "WHERE file_id = ? AND field LIKE 'embedded:bext:%'",
+                    (fid,),
+                )
+                conn.execute(
+                    "INSERT OR REPLACE INTO metadata_fields("
+                    "file_id, field, value, source, dirty, updated_at) "
+                    "VALUES (?, 'embedded:bext', '1', 'embedded', 0, ?)",
+                    (fid, time.time()),
+                )
+
+        # Take offline files off disk before edits.
+        wav_offline.unlink()
+        wav_batch_offline.unlink()
+        wav_inam_only.unlink()
+
+        # 1. Online legacy BWF: editing fx_name + UCS fields lazily upgrades embedded:bext:*.
+        ucs_updates = {
+            "cat_id": "METLCrsh",
+            "category": "METAL",
+            "subcategory": "CRASH",
+            "fx_name": "DoorHit",
+        }
+        store.update_file_metadata(id_on, ucs_updates)
+        assert store.get_file(id_on).description == "Heavy Metal Door Slam"
+        assert store.get_canonical_metadata(id_on)["description"][0] == "Heavy Metal Door Slam"
+        assert store.get_canonical_metadata(id_on)["fx_name"][0] == "DoorHit"
+        on_fields = {f: v for f, v, _s in store.get_metadata_fields(id_on)}
+        assert "embedded:bext" not in on_fields
+        assert on_fields["embedded:bext:Description"] == "Heavy Metal Door Slam"
+        assert on_fields["embedded:bext:Originator"] == "BoomStudio"
+
+        # 2. Offline legacy BWF: editing fx_name + UCS preserves DB description, FTS5 & editor.
+        store.update_file_metadata(id_off, {**ucs_updates, "fx_name": "DoorOff"})
+        assert store.get_file(id_off).description == "Heavy Metal Door Slam"
+        assert store.get_canonical_metadata(id_off)["description"][0] == "Heavy Metal Door Slam"
+        assert store.get_canonical_metadata(id_off)["fx_name"][0] == "DoorOff"
+
+        # 3. Batch fx_name update on mixed online + offline legacy BWF files.
+        changed = store.batch_update_metadata([id_bon, id_boff], "fx_name", "set", "BatchFx")
+        assert changed == 2
+        assert store.get_file(id_bon).description == "Heavy Metal Door Slam"
+        assert store.get_file(id_boff).description == "Heavy Metal Door Slam"
+        assert store.get_canonical_metadata(id_bon)["description"][0] == "Heavy Metal Door Slam"
+        assert store.get_canonical_metadata(id_boff)["description"][0] == "Heavy Metal Door Slam"
+        bon_fields = {f for f, _v, _s in store.get_metadata_fields(id_bon)}
+        assert "embedded:bext" not in bon_fields
+        assert "embedded:bext:Description" in bon_fields
+
+        # FTS5 still finds all 4 real BWF descriptions AND the newly edited fx_name!
+        assert store.query_count(query="Heavy Metal") == 4
+        assert store.query_count(query="DoorOff") == 1
+        assert store.query_count(query="BatchFx") == 2
+
+        # 4. Offline legacy BWF where files.description == old_fx_name updates cleanly.
+        assert store.get_file(id_inam).description == "OldInamFx"
+        store.update_file_metadata(id_inam, {"fx_name": "NewInamFx"})
+        assert store.get_file(id_inam).description == "NewInamFx"
+
+        # 5. Explicitly editing description="" on offline legacy BWF still suppresses fallback.
+        store.update_file_metadata(id_off, {"description": ""})
+        assert store.get_canonical_metadata(id_off)["description"][0] == ""
+        assert store.get_file(id_off).description == "DoorOff"
+    finally:
+        store.close()
+
+
+def test_undo_rename_batch_after_windows_parent_dir_case_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    sfx = tmp_path / "case_undo"
+    wav_a = _make_wav(sfx / "drums" / "a.wav", freq=220.0)
+    wav_other = _make_wav(sfx / "other" / "stay.wav", freq=440.0)
+    orig_bytes = wav_a.read_bytes()
+
+    db_path = tmp_path / "case_undo.sqlite3"
+    store = LibraryStore(db_path)
+    try:
+        root = store.add_root(sfx)
+        LibraryScanner(db_path).scan_root(root.id)
+        recs = {r.filename: r for r in store.query_page(offset=0, limit=10)}
+        id_a = recs["a.wav"].id
+        id_other = recs["stay.wav"].id
+
+        # Step 1: drums/a.wav -> drums/b.wav
+        store.update_file_metadata(id_a, {"fx_name": "b"})
+        batch = execute_batch_rename(store, [id_a], "{FXName}")
+        assert batch.status == "committed"
+        assert store.get_file(id_a).rel_path == "drums/b.wav"
+        assert (sfx / "drums" / "b.wav").exists()
+
+        # Step 2: Rename parent dir drums -> Drums (two-step safe across filesystems) & rescan.
+        tmp_dir = sfx / "_drums_case_tmp"
+        (sfx / "drums").rename(tmp_dir)
+        tmp_dir.rename(sfx / "Drums")
+        LibraryScanner(db_path).scan_root(root.id)
+
+        rec_after_rescan = store.get_file(id_a)
+        assert rec_after_rescan is not None
+        assert rec_after_rescan.rel_path == "Drums/b.wav"
+
+        # Step 3: On Windows (os.name == "nt"), undo succeeds and restores Drums/a.wav (not drums/).
+        monkeypatch.setattr(rename_mod.os, "name", "nt")
+        undo_res = undo_rename_batch(store, batch.batch_id)
+        assert undo_res.status == "reverted"
+        assert len(undo_res.restored) == 1
+        assert (sfx / "Drums" / "a.wav").read_bytes() == orig_bytes
+        assert not (sfx / "Drums" / "b.wav").exists()
+
+        rec_undone = store.get_file(id_a)
+        assert rec_undone is not None
+        assert rec_undone.rel_path == "Drums/a.wav"
+        assert rec_undone.filename == "a.wav"
+        assert store.query_count(root_id=root.id, folder_rel_path="Drums") == 1
+
+        # Step 4: True move to another directory is still strictly rejected on Windows!
+        store.update_file_metadata(id_other, {"fx_name": "moved_src"})
+        b_move = execute_batch_rename(store, [id_other], "{FXName}")
+        assert b_move.status == "committed"
+        src_moved = wav_other.parent / "moved_src.wav"
+        (sfx / "Drums" / "moved_src.wav").write_bytes(src_moved.read_bytes())
+        src_moved.unlink()
+        store.apply_file_renames_db([(id_other, "Drums/moved_src.wav", "moved_src.wav")])
+        with pytest.raises(ValueError, match="不一致|拒绝撤销"):
+            undo_rename_batch(store, b_move.batch_id)
+    finally:
+        store.close()
+
+
+def test_mp3_apev2_tail_orders_and_pure_apev2_baseline_preservation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from mutagen.apev2 import APEv2
+
+    sfx = tmp_path / "mp3_ape"
+    sfx.mkdir(parents=True)
+
+    # Generate valid APEv2 tag bytes with mutagen on a scratch file.
+    scratch_ape = tmp_path / "_ape_template.bin"
+    scratch_ape.write_bytes(b"")
+    ape_obj = APEv2()
+    ape_obj["Title"] = "ApeTrackTitle"
+    ape_obj["Comment"] = "ApeTrackComment"
+    ape_obj.save(str(scratch_ape))
+    ape_bytes = scratch_ape.read_bytes()
+    assert len(ape_bytes) >= 32 and ape_bytes[-32:-24] == b"APETAGEX"
+
+    audio_frames = _make_mp3_frames(6)
+    v1_footer = _make_id3v1_footer(
+        title="V1Title", artist="V1Artist", album="V1Album", year="2024", comment="V1Comment"
+    )
+    expected_audio_hash = writer_mod.hashlib.sha256(audio_frames).hexdigest()
+
+    # Layout 1: [Audio][ID3v1][APEv2]
+    mp3_v1_ape = sfx / "v1_then_ape.mp3"
+    orig_v1_ape = audio_frames + v1_footer + ape_bytes
+    mp3_v1_ape.write_bytes(orig_v1_ape)
+
+    # Layout 2: [Audio][APEv2][ID3v1]
+    mp3_ape_v1 = sfx / "ape_then_v1.mp3"
+    orig_ape_v1 = audio_frames + ape_bytes + v1_footer
+    mp3_ape_v1.write_bytes(orig_ape_v1)
+
+    # Layout 3: Pure [Audio][APEv2] (no ID3v2, no ID3v1)
+    mp3_pure_ape = sfx / "pure_ape.mp3"
+    orig_pure_ape = audio_frames + ape_bytes
+    mp3_pure_ape.write_bytes(orig_pure_ape)
+
+    # Verify tail detection, audio hash, and _mp3_has_real_tags for all 3 layouts.
+    for path, expect_v1 in (
+        (mp3_v1_ape, True),
+        (mp3_ape_v1, True),
+        (mp3_pure_ape, False),
+    ):
+        with path.open("rb") as fh:
+            has_v1, audio_end = writer_mod._detect_mp3_tail(fh, 0, path.stat().st_size)
+        assert has_v1 is expect_v1
+        assert audio_end == len(audio_frames)
+        assert hash_mp3_audio_frames(path) == expected_audio_hash
+        assert writer_mod._mp3_has_real_tags(path) is True
+
+    # Verify _read_disk_metadata_snapshot does NOT short-circuit pure APEv2 MP3 to empty!
+    reader_calls: list[Path] = []
+    real_non_wav_reader = writer_mod._read_non_wav_tags
+
+    def _spy_non_wav(p: Path):
+        reader_calls.append(p)
+        if p == mp3_pure_ape:
+            return "ApeTrackComment", "", [("embedded:tag:COMMENT", "ApeTrackComment")]
+        return real_non_wav_reader(p)
+
+    monkeypatch.setattr(writer_mod, "_read_non_wav_tags", _spy_non_wav)
+    _bj, _ij, pure_emb = writer_mod._read_disk_metadata_snapshot(mp3_pure_ape, "mp3")
+    monkeypatch.setattr(writer_mod, "_read_non_wav_tags", real_non_wav_reader)
+    assert reader_calls == [mp3_pure_ape]
+    assert pure_emb == [("embedded:tag:COMMENT", "ApeTrackComment")]
+
+    # Execute write-back & undo across all 3 APEv2 layouts; verify audio & APEv2 untouched.
+    db_path = tmp_path / "mp3_ape.sqlite3"
+    store = LibraryStore(db_path)
+    try:
+        root = store.add_root(sfx)
+        LibraryScanner(db_path).scan_root(root.id)
+        recs = {r.filename: r for r in store.query_page(offset=0, limit=10)}
+
+        store.update_file_metadata(recs["v1_then_ape.mp3"].id, {"cat_id": "UIClick"})
+        store.update_file_metadata(recs["ape_then_v1.mp3"].id, {"cat_id": "UIButton"})
+        store.update_file_metadata(recs["pure_ape.mp3"].id, {"fx_name": "ApeNamed"})
+
+        res = execute_write_back(store)
+        assert res.status == "committed"
+        assert len(res.succeeded) == 3
+
+        # Layout 1: [ID3v2][Audio][ID3v1][APEv2] -> trailing APEv2 & ID3v1 & audio intact!
+        assert hash_mp3_audio_frames(mp3_v1_ape) == expected_audio_hash
+        raw_1 = mp3_v1_ape.read_bytes()
+        assert raw_1.endswith(ape_bytes)
+        assert raw_1[-(len(ape_bytes) + 128) : -len(ape_bytes)] == v1_footer
+        id3_1 = ID3(str(mp3_v1_ape))
+        assert str(id3_1["TIT2"]) == "V1Title"
+        assert str(id3_1["TXXX:CATID"]) == "UIClick"
+
+        # Layout 2: [ID3v2][Audio][APEv2][ID3v1] -> APEv2 before ID3v1 & audio intact!
+        assert hash_mp3_audio_frames(mp3_ape_v1) == expected_audio_hash
+        raw_2 = mp3_ape_v1.read_bytes()
+        assert raw_2[-128:] == v1_footer
+        assert raw_2[-(128 + len(ape_bytes)) : -128] == ape_bytes
+
+        # Layout 3: [ID3v2][Audio][APEv2] -> trailing APEv2 & audio intact!
+        assert hash_mp3_audio_frames(mp3_pure_ape) == expected_audio_hash
+        assert mp3_pure_ape.read_bytes().endswith(ape_bytes)
+        assert str(ID3(str(mp3_pure_ape))["TIT2"]) == "ApeNamed"
+
+        # Undo restores all 3 MP3 files 100% bit-for-bit!
+        undo_res = undo_write_batch(store, res.batch_id)
+        assert undo_res.status == "reverted"
+        assert mp3_v1_ape.read_bytes() == orig_v1_ape
+        assert mp3_ape_v1.read_bytes() == orig_ape_v1
+        assert mp3_pure_ape.read_bytes() == orig_pure_ape
+    finally:
+        store.close()
+
+
+

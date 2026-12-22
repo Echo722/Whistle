@@ -673,24 +673,29 @@ def undo_rename_batch(store: LibraryStore, batch_id: str) -> UndoRenameResult:
     for e in entries:
         fid = int(e["file_id"])
         expected_new_rel = str(e["new_rel_path"])
-        old_rel_path = str(e["old_rel_path"])
         old_filename = str(e["old_filename"])
         new_filename = str(e["new_filename"])
 
         rec = store.get_file(fid)
         if rec is None:
             raise ValueError(f"文件记录不存在（file_id={fid}），无法安全撤销改名")
-        if rec.rel_path != expected_new_rel:
+        rel_matches = (
+            rec.rel_path.casefold() == expected_new_rel.casefold()
+            if os.name == "nt"
+            else rec.rel_path == expected_new_rel
+        )
+        if not rel_matches:
             raise ValueError(
                 f"文件 {rec.filename}（id={fid}）当前库路径 {rec.rel_path!r} "
                 f"与批次记录 {expected_new_rel!r} 不一致，已被后续改名/移动，已拒绝撤销"
             )
+        target_old_rel = _build_rel_path(rec.rel_path, old_filename)
         cur_p = rec.full_path
         old_p = rec.full_path.parent / old_filename
         len_err = _validate_target_path_length(old_p, old_filename)
         if len_err is not None:
             raise ValueError(f"{old_filename}: {len_err}")
-        plan.append((rec, cur_p, old_p, old_rel_path, old_filename, new_filename))
+        plan.append((rec, cur_p, old_p, target_old_rel, old_filename, new_filename))
 
     cur_keys = {str(cur_p).casefold() for _r, cur_p, _op, _or, _of, _nf in plan}
     loaded_dirs: set[tuple[int, str]] = set()
