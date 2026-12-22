@@ -524,3 +524,207 @@ def test_ipc_undeletable_corrupt_json_sleeps_instead_of_cpu_spin(
     # With POLL_INTERVAL_SEC = 0.02s, 0.18s should execute ~9 polls, never hundreds/thousands
     assert 1 <= process_calls <= 20
     assert ipc_worker_mod.POLL_INTERVAL_SEC >= 0.01
+
+
+def _prepare_ready_cli_env(tmp_path: Path) -> tuple[Path, Path, Path, Path]:
+    """Build an isolated config.json + SKILL.md + runner environment where only PATH varies."""
+    fake_home = tmp_path / "home"
+    fake_appdata = tmp_path / "appdata"
+    skill_file = fake_home / ".agents" / "skills" / "whistle-cli" / "SKILL.md"
+    skill_file.parent.mkdir(parents=True, exist_ok=True)
+    skill_file.write_text("# whistle-cli skill\n", encoding="utf-8")
+
+    db_path = tmp_path / "data" / "library.sqlite3"
+    LibraryStore(db_path).close()
+
+    runner_exe = tmp_path / "runtime" / ("python.exe" if os.name == "nt" else "python")
+    runner_exe.parent.mkdir(parents=True, exist_ok=True)
+    runner_exe.write_bytes(b"runner-stub")
+
+    cfg_file = fake_appdata / "whistle-cli" / "config.json"
+    cfg_file.parent.mkdir(parents=True, exist_ok=True)
+    cfg_file.write_text(
+        json.dumps(
+            {
+                "db_path": str(db_path.resolve()),
+                "runner_exe": str(runner_exe.resolve()),
+            }
+        ),
+        encoding="utf-8",
+    )
+    return fake_home, fake_appdata, db_path, runner_exe
+
+
+def test_inspect_cli_status_handles_user_path_read_oserror_without_false_ready(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_home, fake_appdata, db_path, _runner_exe = _prepare_ready_cli_env(tmp_path)
+    cli_name = "whistle-cli.exe" if os.name == "nt" else "whistle-cli"
+    ext_bin = tmp_path / "external_bin"
+    ext_bin.mkdir()
+    (ext_bin / cli_name).write_bytes(b"ext-cli")
+
+    monkeypatch.delattr(sys, "frozen", raising=False)
+
+    def _boom_read_user_path() -> tuple[str, int]:
+        raise PermissionError(5, "Access is denied")
+
+    # 1. Even when current process PATH has a valid external whistle-cli (which_hit),
+    #    failing to read persistent User PATH must NOT crash and must still report needs_repair=True
+    monkeypatch.setenv("PATH", str(ext_bin))
+    st_with_which = setup_helper_mod.inspect_cli_integration_status(
+        db_path,
+        home_dir=fake_home,
+        appdata_dir=fake_appdata,
+        read_user_path=_boom_read_user_path,
+    )
+    assert st_with_which.configured is True
+    assert st_with_which.config_matches_db is True
+    assert st_with_which.cli_on_path is True
+    assert st_with_which.needs_repair is True
+    assert "当前状态：" in st_with_which.summary_text
+    assert "PATH" in st_with_which.summary_text
+    assert "已就绪" not in st_with_which.summary_text
+
+    # 2. When current process PATH has no whistle-cli either, still degrades cleanly
+    monkeypatch.setenv("PATH", "")
+    st_without_which = setup_helper_mod.inspect_cli_integration_status(
+        db_path,
+        home_dir=fake_home,
+        appdata_dir=fake_appdata,
+        read_user_path=_boom_read_user_path,
+    )
+    assert st_without_which.cli_on_path is False
+    assert st_without_which.cli_exe_path == ""
+    assert st_without_which.needs_repair is True
+    assert "当前状态：" in st_without_which.summary_text
+    assert "PATH" in st_without_which.summary_text
+    assert "已就绪" not in st_without_which.summary_text
+
+    # 3. End-to-end through default _read_win32_user_path when winreg raises PermissionError
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setenv("PATH", str(ext_bin))
+    monkeypatch.setitem(
+        sys.modules,
+        "winreg",
+        _make_fake_winreg({}, query_exc=PermissionError(5, "Access is denied")),
+    )
+    st_winreg = setup_helper_mod.inspect_cli_integration_status(
+        db_path,
+        home_dir=fake_home,
+        appdata_dir=fake_appdata,
+    )
+    assert st_winreg.needs_repair is True
+    assert "当前状态：" in st_winreg.summary_text
+    assert "PATH" in st_winreg.summary_text
+
+
+def test_inspect_cli_status_ignores_legacy_venv_entry_in_user_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_home, fake_appdata, db_path, _runner_exe = _prepare_ready_cli_env(tmp_path)
+    cli_name = "whistle-cli.exe" if os.name == "nt" else "whistle-cli"
+
+    fake_venv = tmp_path / "repo" / ".venv"
+    fake_venv_scripts = fake_venv / ("Scripts" if os.name == "nt" else "bin")
+    fake_venv_scripts.mkdir(parents=True)
+    (fake_venv / "pyvenv.cfg").write_text("home = C:\\Python312\n", encoding="utf-8")
+    (fake_venv_scripts / cli_name).write_bytes(b"venv-cli")
+
+    monkeypatch.delattr(sys, "frozen", raising=False)
+    monkeypatch.setenv("PATH", str(fake_venv_scripts))
+
+    # User PATH only contains <repo>\.venv\Scripts -> must be ignored in unfrozen mode
+    st = setup_helper_mod.inspect_cli_integration_status(
+        db_path,
+        home_dir=fake_home,
+        appdata_dir=fake_appdata,
+        read_user_path=lambda: (str(fake_venv_scripts), 2),
+    )
+    assert st.configured is True
+    assert st.config_matches_db is True
+    assert st.installed_targets == ("agents",)
+    assert st.cli_exe_path == ""
+    assert st.cli_on_path is False
+    assert st.needs_repair is True
+
+    # If a valid external bin appears after .venv\Scripts in User PATH, skip .venv and pick it
+    ext_bin = tmp_path / "external_bin"
+    ext_bin.mkdir()
+    (ext_bin / cli_name).write_bytes(b"ext-cli")
+    st_valid = setup_helper_mod.inspect_cli_integration_status(
+        db_path,
+        home_dir=fake_home,
+        appdata_dir=fake_appdata,
+        read_user_path=lambda: (f"{fake_venv_scripts}{os.pathsep}{ext_bin}", 2),
+    )
+    assert st_valid.cli_on_path is True
+    assert Path(st_valid.cli_exe_path).resolve() == (ext_bin / cli_name).resolve()
+    assert st_valid.needs_repair is False
+
+
+def test_inspect_cli_status_survives_offline_or_oserror_paths_in_user_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_home, fake_appdata, db_path, _runner_exe = _prepare_ready_cli_env(tmp_path)
+    cli_name = "whistle-cli.exe" if os.name == "nt" else "whistle-cli"
+
+    bad_dir = tmp_path / "offline_drive_z"
+    good_bin = tmp_path / "good_bin"
+    good_bin.mkdir()
+    (good_bin / cli_name).write_bytes(b"good-cli")
+
+    bad_prefix = os.path.normcase(str(bad_dir))
+    orig_is_file = Path.is_file
+    orig_resolve = Path.resolve
+
+    def _is_under_bad(path: Path) -> bool:
+        norm = os.path.normcase(str(path))
+        return norm == bad_prefix or norm.startswith(bad_prefix + os.sep)
+
+    def _flaky_is_file(self: Path) -> bool:
+        if _is_under_bad(self):
+            raise OSError(21, "The device is not ready", str(self))
+        return orig_is_file(self)
+
+    def _flaky_resolve(self: Path, strict: bool = False) -> Path:
+        if _is_under_bad(self):
+            raise OSError(21, "The device is not ready", str(self))
+        return orig_resolve(self, strict=strict)
+
+    monkeypatch.delattr(sys, "frozen", raising=False)
+    monkeypatch.setenv("PATH", "")
+    monkeypatch.setattr(Path, "is_file", _flaky_is_file)
+    monkeypatch.setattr(Path, "resolve", _flaky_resolve)
+
+    # 1. Offline/broken entry before a healthy entry in User PATH must not crash scanning
+    st = setup_helper_mod.inspect_cli_integration_status(
+        db_path,
+        home_dir=fake_home,
+        appdata_dir=fake_appdata,
+        read_user_path=lambda: (f"{bad_dir}{os.pathsep}{good_bin}", 2),
+    )
+    assert st.cli_on_path is True
+    assert Path(st.cli_exe_path).resolve() == (good_bin / cli_name).resolve()
+    assert st.needs_repair is False
+
+    # 2. Offline runner_exe in config.json must also degrade cleanly via _safe_is_file
+    cfg_file = fake_appdata / "whistle-cli" / "config.json"
+    cfg_file.write_text(
+        json.dumps(
+            {
+                "db_path": str(db_path.resolve()),
+                "runner_exe": str(bad_dir / "runner.exe"),
+            }
+        ),
+        encoding="utf-8",
+    )
+    st_bad_runner = setup_helper_mod.inspect_cli_integration_status(
+        db_path,
+        home_dir=fake_home,
+        appdata_dir=fake_appdata,
+        read_user_path=lambda: (str(good_bin), 2),
+    )
+    assert st_bad_runner.configured is True
+    assert st_bad_runner.needs_repair is True
+    assert "目录变更" in st_bad_runner.summary_text
