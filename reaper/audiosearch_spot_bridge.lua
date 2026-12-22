@@ -31,6 +31,7 @@ local function read_kv(path)
   if not f then return nil end
   local text = f:read("a")
   f:close()
+  if not text then return nil end
   local t = {}
   for line in text:gmatch("[^\n]+") do
     local k, v = line:match("^([^=]+)=(.*)$")
@@ -71,7 +72,8 @@ local function write_kv(path, list)
   return true
 end
 
-local BASE_DIR = norm_sep(os.getenv("LOCALAPPDATA") or r.GetResourcePath())
+local env_local = os.getenv("LOCALAPPDATA")
+local BASE_DIR = norm_sep((env_local and env_local ~= "") and env_local or r.GetResourcePath())
 local CHANNEL = join(BASE_DIR, "AudioSearchTool/reaper-spot")
 local INBOX = join(CHANNEL, "inbox")
 local OUTBOX = join(CHANNEL, "outbox")
@@ -258,6 +260,7 @@ local function exec_spot(c)
 end
 
 local unreadable = {}
+local remove_backoff = {}
 local function poll_inbox()
   local names = {}
   r.EnumerateFiles(INBOX, -1)
@@ -269,28 +272,59 @@ local function poll_inbox()
     i = i + 1
   end
   table.sort(names)
-  for n = 1, math.min(#names, 4) do
+  local now = r.time_precise()
+  local present = {}
+  local processed = 0
+  for n = 1, #names do
     local full = join(INBOX, names[n])
-    local c = read_kv(full)
-    if not c or c["end"] ~= "1" then
-      unreadable[full] = (unreadable[full] or 0) + 1
-      if unreadable[full] >= 15 then
-        os.remove(full)
-        unreadable[full] = nil
-      end
-    else
-      unreadable[full] = nil
-      if os.remove(full) then
-        if c.protocol == PROTOCOL and c.command == "spot" and c.request_id then
-          local ok, err = pcall(exec_spot, c)
-          if not ok then
-            write_receipt(c.request_id, false, "桥脚本异常: " .. tostring(err))
+    present[full] = true
+    if processed < 4 then
+      local backoff = remove_backoff[full]
+      if not backoff or now >= backoff.next_at then
+        local c = read_kv(full)
+        if not c or c["end"] ~= "1" then
+          unreadable[full] = (unreadable[full] or 0) + 1
+          if unreadable[full] >= 15 then
+            if os.remove(full) then
+              unreadable[full] = nil
+              remove_backoff[full] = nil
+            else
+              local tries = (backoff and backoff.tries or 0) + 1
+              remove_backoff[full] = {
+                tries = tries,
+                next_at = now + math.min(2.0, 0.2 * tries),
+              }
+            end
           end
-        elseif c.request_id then
-          write_receipt(c.request_id, false, "无效命令")
+        else
+          unreadable[full] = nil
+          if os.remove(full) then
+            remove_backoff[full] = nil
+            processed = processed + 1
+            if c.protocol == PROTOCOL and c.command == "spot" and c.request_id then
+              local ok, err = pcall(exec_spot, c)
+              if not ok then
+                write_receipt(c.request_id, false, "桥脚本异常: " .. tostring(err))
+              end
+            elseif c.request_id then
+              write_receipt(c.request_id, false, "无效命令")
+            end
+          else
+            local tries = (backoff and backoff.tries or 0) + 1
+            remove_backoff[full] = {
+              tries = tries,
+              next_at = now + math.min(2.0, 0.2 * tries),
+            }
+          end
         end
       end
     end
+  end
+  for k in pairs(unreadable) do
+    if not present[k] then unreadable[k] = nil end
+  end
+  for k in pairs(remove_backoff) do
+    if not present[k] then remove_backoff[k] = nil end
   end
 end
 

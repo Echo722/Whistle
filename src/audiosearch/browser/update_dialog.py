@@ -27,14 +27,16 @@ from audiosearch.browser.cuda_updater import (
     CudaRuntimeInfo,
     CudaStageResult,
     download_and_stage_cuda_upgrade,
+    find_staged_cuda_upgrade,
     inspect_cuda_runtime,
     resolve_cuda_wheel_base_url,
+    write_apply_cuda_script,
 )
 from audiosearch.browser.runtime_paths import is_frozen
 from audiosearch.browser.updater import (
     DEFAULT_GITHUB_REPO,
-    PatchInstallResult,
     RUNTIME_ABI,
+    PatchInstallResult,
     UpdateCheckResult,
     UpdateManifest,
     can_rollback,
@@ -42,8 +44,29 @@ from audiosearch.browser.updater import (
     download_and_stage_patch,
     effective_version,
     is_running_from_patch,
+    is_safe_release_url,
+    resolve_app_root,
     rollback_patch,
 )
+
+_ACTIVE_UPDATE_LOCK = threading.Lock()
+_ACTIVE_UPDATE_KIND: str | None = None
+
+
+def _try_acquire_update_slot(kind: str) -> bool:
+    global _ACTIVE_UPDATE_KIND
+    with _ACTIVE_UPDATE_LOCK:
+        if _ACTIVE_UPDATE_KIND is not None:
+            return False
+        _ACTIVE_UPDATE_KIND = kind
+        return True
+
+
+def _release_update_slot(kind: str) -> None:
+    global _ACTIVE_UPDATE_KIND
+    with _ACTIVE_UPDATE_LOCK:
+        if _ACTIVE_UPDATE_KIND == kind:
+            _ACTIVE_UPDATE_KIND = None
 
 
 class _CheckSignals(QObject):
@@ -79,7 +102,7 @@ class _CheckWorker(QRunnable):
 
 
 class _DownloadSignals(QObject):
-    progress = Signal(int, int)
+    progress = Signal(object, object)
     finished = Signal(object)  # PatchInstallResult
     failed = Signal(str)
 
@@ -92,12 +115,14 @@ class _DownloadWorker(QRunnable):
         *,
         app_root: Path | None,
         current_version: str,
+        cancel_event: threading.Event,
     ) -> None:
         super().__init__()
         self._signals = signals
         self._manifest = manifest
         self._app_root = app_root
         self._current_version = current_version
+        self._cancel_event = cancel_event
 
     @Slot()
     def run(self) -> None:
@@ -107,6 +132,7 @@ class _DownloadWorker(QRunnable):
                 app_root=self._app_root,
                 current_version=self._current_version,
                 progress_cb=self._on_progress,
+                cancel_event=self._cancel_event,
             )
         except Exception as exc:
             try:
@@ -114,6 +140,8 @@ class _DownloadWorker(QRunnable):
             except RuntimeError:
                 pass
             return
+        finally:
+            _release_update_slot("patch")
         try:
             self._signals.finished.emit(res)
         except RuntimeError:
@@ -146,7 +174,7 @@ class _CudaInspectWorker(QRunnable):
 
 
 class _CudaUpgradeSignals(QObject):
-    progress = Signal(int, int, str)
+    progress = Signal(object, object, str)
     finished = Signal(object)  # CudaStageResult
     failed = Signal(str)
 
@@ -182,6 +210,8 @@ class _CudaUpgradeWorker(QRunnable):
             except RuntimeError:
                 pass
             return
+        finally:
+            _release_update_slot("cuda")
         try:
             self._signals.finished.emit(res)
         except RuntimeError:
@@ -219,8 +249,16 @@ class UpdateDialog(QDialog):
         self._pool = QThreadPool.globalInstance()
         self._latest_result: UpdateCheckResult | None = initial_result
         self._staged_restart = False
+        self._patch_cancel_event: threading.Event | None = None
+        self._patch_downloading = False
         self._cuda_info: CudaRuntimeInfo | None = initial_cuda_info
+        self._staged_cuda_result: CudaStageResult | None = None
         self._staged_cuda_script: Path | None = None
+        if self._app_root is not None or is_frozen():
+            staged = find_staged_cuda_upgrade(self._app_root)
+            if staged is not None:
+                self._staged_cuda_result = staged
+                self._staged_cuda_script = staged.apply_script_path
         self._cuda_cancel_event: threading.Event | None = None
         self._cuda_downloading = False
 
@@ -297,7 +335,11 @@ class UpdateDialog(QDialog):
 
         cuda_layout.addWidget(self.cuda_cancel_btn)
         cuda_layout.addWidget(self.cuda_action_btn)
-        self.cuda_card.setVisible(initial_cuda_info is not None or is_frozen())
+        self.cuda_card.setVisible(
+            initial_cuda_info is not None
+            or self._staged_cuda_script is not None
+            or is_frozen()
+        )
         root.addWidget(self.cuda_card)
 
         notes_lbl = QLabel("更新说明（仅更新代码与脚本，不改动 data/ 曲库、向量索引与 models/）")
@@ -354,8 +396,13 @@ class UpdateDialog(QDialog):
 
         if initial_cuda_info is not None:
             self._apply_cuda_info(initial_cuda_info)
-        elif is_frozen():
-            self._pool.start(_CudaInspectWorker(self._cuda_inspect_signals, app_root=self._app_root))
+        else:
+            if self._staged_cuda_script is not None:
+                self._show_cuda_staged_ready()
+            if is_frozen():
+                self._pool.start(
+                    _CudaInspectWorker(self._cuda_inspect_signals, app_root=self._app_root)
+                )
 
     @Slot()
     def start_check(self) -> None:
@@ -396,15 +443,15 @@ class UpdateDialog(QDialog):
             self.status_label.setStyleSheet(
                 "background: transparent; color: #7EC89B; font-weight: 600; font-size: 12px;"
             )
-            self.action_btn.setEnabled(True)
-            self.open_release_btn.setVisible(bool(manifest.release_url))
+            self.action_btn.setEnabled(not self._cuda_downloading and not self._patch_downloading)
+            self.open_release_btn.setVisible(is_safe_release_url(manifest.release_url))
         elif result.status == "full_update_required" and manifest is not None:
             self.status_label.setText(result.message)
             self.status_label.setStyleSheet(
                 "background: transparent; color: #D99B57; font-weight: 600; font-size: 12px;"
             )
             self.action_btn.setEnabled(False)
-            self.open_release_btn.setVisible(bool(manifest.release_url))
+            self.open_release_btn.setVisible(is_safe_release_url(manifest.release_url))
         elif result.status == "up_to_date":
             self.status_label.setText(f"✓ {result.message}")
             self.status_label.setStyleSheet(
@@ -418,18 +465,43 @@ class UpdateDialog(QDialog):
             )
             self.action_btn.setEnabled(False)
 
+    def _restore_controls_after_task(self) -> None:
+        self.recheck_btn.setEnabled(True)
+        self.rollback_btn.setEnabled(can_rollback(self._app_root))
+        can_patch = self._staged_restart or bool(
+            self._latest_result and self._latest_result.status == "patch_available"
+        )
+        self.action_btn.setEnabled(can_patch)
+        staged_ok = self._staged_cuda_script is not None and (
+            self._cuda_info is None
+            or (self._cuda_info.can_upgrade_in_place and not self._cuda_info.supports_sm120)
+        )
+        if staged_ok or (self._cuda_info is not None and self._cuda_info.upgrade_available):
+            self.cuda_action_btn.setEnabled(True)
+
     @Slot()
     def _on_action_clicked(self) -> None:
         if self._staged_restart:
             self.restartRequested.emit()
             self.accept()
             return
+        if self._patch_downloading or self._cuda_downloading:
+            return
         res = self._latest_result
         if res is None or res.manifest is None or res.status != "patch_available":
             return
+        if not _try_acquire_update_slot("patch"):
+            self.status_label.setText("! 已有后台更新任务正在进行或正在取消，请稍候片刻再试。")
+            self.status_label.setStyleSheet(
+                "background: transparent; color: #D99B57; font-size: 12px;"
+            )
+            return
+        self._patch_downloading = True
+        self._patch_cancel_event = threading.Event()
         self.recheck_btn.setEnabled(False)
         self.rollback_btn.setEnabled(False)
         self.action_btn.setEnabled(False)
+        self.cuda_action_btn.setEnabled(False)
         self.progress_bar.setVisible(True)
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(0)
@@ -441,25 +513,29 @@ class UpdateDialog(QDialog):
                 res.manifest,
                 app_root=self._app_root,
                 current_version=res.current_version,
+                cancel_event=self._patch_cancel_event,
             )
         )
 
-    @Slot(int, int)
-    def _on_download_progress(self, downloaded: int, total: int) -> None:
-        if total > 0:
-            self.progress_bar.setRange(0, total)
-            self.progress_bar.setValue(min(downloaded, total))
+    @Slot(object, object)
+    def _on_download_progress(self, downloaded: object, total: object) -> None:
+        done_i = int(downloaded)
+        total_i = int(total)
+        if total_i > 0:
+            pct = min(100, int((done_i * 100) / total_i))
+            self.progress_bar.setRange(0, 100)
+            self.progress_bar.setValue(pct)
         else:
             self.progress_bar.setRange(0, 0)
 
     @Slot(object)
     def _on_download_finished(self, result: PatchInstallResult) -> None:
+        self._patch_downloading = False
+        self._patch_cancel_event = None
         self.progress_bar.setVisible(False)
-        self.recheck_btn.setEnabled(True)
-        self.rollback_btn.setEnabled(can_rollback(self._app_root))
         self._staged_restart = True
         self.action_btn.setText("立即重启生效")
-        self.action_btn.setEnabled(True)
+        self._restore_controls_after_task()
         self.status_label.setText(f"✓ 补丁 v{result.version} 已就绪，重启后立即生效。")
         self.status_label.setStyleSheet(
             "background: transparent; color: #7EC89B; font-weight: 600; font-size: 12px;"
@@ -467,23 +543,35 @@ class UpdateDialog(QDialog):
 
     @Slot(str)
     def _on_download_failed(self, msg: str) -> None:
+        self._patch_downloading = False
+        self._patch_cancel_event = None
         self.progress_bar.setVisible(False)
-        self.recheck_btn.setEnabled(True)
-        self.rollback_btn.setEnabled(can_rollback(self._app_root))
-        self.action_btn.setEnabled(
-            bool(self._latest_result and self._latest_result.status == "patch_available")
-        )
+        self._restore_controls_after_task()
         self.status_label.setText(f"! 更新失败：{msg}")
         self.status_label.setStyleSheet("background: transparent; color: #E38566; font-size: 12px;")
 
     @Slot()
     def _on_open_release(self) -> None:
-        if self._latest_result and self._latest_result.manifest and self._latest_result.manifest.release_url:
+        if (
+            self._latest_result
+            and self._latest_result.manifest
+            and is_safe_release_url(self._latest_result.manifest.release_url)
+        ):
             QDesktopServices.openUrl(QUrl(self._latest_result.manifest.release_url))
 
     @Slot()
     def _on_rollback(self) -> None:
-        if rollback_patch(self._app_root):
+        if self._patch_downloading or self._cuda_downloading:
+            return
+        try:
+            rolled = rollback_patch(self._app_root)
+        except Exception as exc:
+            self.status_label.setText(f"! 回退失败：{exc}")
+            self.status_label.setStyleSheet(
+                "background: transparent; color: #E38566; font-size: 12px;"
+            )
+            return
+        if rolled:
             self._staged_restart = True
             self.rollback_btn.setEnabled(can_rollback(self._app_root))
             self.action_btn.setText("立即重启生效")
@@ -493,13 +581,31 @@ class UpdateDialog(QDialog):
                 "background: transparent; color: #7EC89B; font-weight: 600; font-size: 12px;"
             )
 
+    def _show_cuda_staged_ready(self) -> None:
+        self.cuda_card.setVisible(True)
+        self.cuda_cancel_btn.setVisible(False)
+        self.cuda_action_btn.setText("立即重启并完成升级")
+        self.cuda_action_btn.setProperty("variant", "primary")
+        self.cuda_action_btn.setVisible(True)
+        self.cuda_action_btn.setEnabled(not self._patch_downloading)
+        self.cuda_status_label.setText(
+            "✓ CUDA 12.8 运行库已下载校验就绪，点击右侧按钮后将重启并自动完成替换。"
+        )
+        self.cuda_status_label.setStyleSheet(
+            "background: transparent; color: #7EC89B; font-weight: 600; font-size: 11px;"
+        )
+
     @Slot(object)
     def _on_cuda_inspect_finished(self, info: CudaRuntimeInfo) -> None:
         self._apply_cuda_info(info)
 
     def _apply_cuda_info(self, info: CudaRuntimeInfo) -> None:
         self._cuda_info = info
-        if not info.is_frozen and not info.can_upgrade_in_place and self._staged_cuda_script is None:
+        if (
+            not info.is_frozen
+            and not info.can_upgrade_in_place
+            and self._staged_cuda_script is None
+        ):
             if self.cuda_card.isVisible() is False:
                 return
         self.cuda_card.setVisible(True)
@@ -511,6 +617,19 @@ class UpdateDialog(QDialog):
             )
             self.cuda_status_label.setStyleSheet(
                 "background: transparent; color: #7EC89B; font-size: 11px;"
+            )
+            self.cuda_action_btn.setVisible(False)
+            self.cuda_cancel_btn.setVisible(False)
+            return
+
+        if self._staged_cuda_script is not None and info.can_upgrade_in_place:
+            self._show_cuda_staged_ready()
+            return
+
+        if info.in_place_block_reason:
+            self.cuda_status_label.setText(f"⚠ {info.in_place_block_reason}")
+            self.cuda_status_label.setStyleSheet(
+                "background: transparent; color: #D99B57; font-size: 11px;"
             )
             self.cuda_action_btn.setVisible(False)
             self.cuda_cancel_btn.setVisible(False)
@@ -530,12 +649,13 @@ class UpdateDialog(QDialog):
             self.cuda_action_btn.setText("升级 CUDA 12.8 运行库")
             self.cuda_action_btn.setProperty("variant", "primary")
             self.cuda_action_btn.setVisible(True)
-            self.cuda_action_btn.setEnabled(True)
+            self.cuda_action_btn.setEnabled(not self._patch_downloading)
             return
 
         if info.upgrade_available:
             self.cuda_status_label.setText(
-                f"当前运行库为 {ver_tag}（RTX 20/30/40 系与 A 卡/CPU 无需升级；如需升级 CUDA 12.8 可按需操作）。"
+                f"当前运行库为 {ver_tag}"
+                "（RTX 20/30/40 系与 A 卡/CPU 无需升级；如需升级 CUDA 12.8 可按需操作）。"
             )
             self.cuda_status_label.setStyleSheet(
                 "background: transparent; color: #A5A096; font-size: 11px;"
@@ -543,7 +663,7 @@ class UpdateDialog(QDialog):
             self.cuda_action_btn.setText("按需升级 CUDA 12.8")
             self.cuda_action_btn.setProperty("variant", "chip")
             self.cuda_action_btn.setVisible(True)
-            self.cuda_action_btn.setEnabled(True)
+            self.cuda_action_btn.setEnabled(not self._patch_downloading)
             return
 
         self.cuda_status_label.setText(f"当前运行库：{ver_tag}（当前目录或环境不支持原地替换）")
@@ -555,10 +675,40 @@ class UpdateDialog(QDialog):
     @Slot()
     def _on_cuda_action_clicked(self) -> None:
         if self._staged_cuda_script is not None:
-            self.cudaUpgradeRestartRequested.emit(str(self._staged_cuda_script))
+            if self._cuda_info is not None and (
+                self._cuda_info.supports_sm120 or not self._cuda_info.can_upgrade_in_place
+            ):
+                return
+            script_to_run = self._staged_cuda_script
+            staged = self._staged_cuda_result
+            if staged is not None and (staged.payload_dir / "torch").is_dir():
+                relaunch_exe = (
+                    Path(sys.executable).resolve()
+                    if (is_frozen() and self._app_root is None)
+                    else None
+                )
+                try:
+                    script_to_run = write_apply_cuda_script(
+                        resolve_app_root(self._app_root),
+                        staged.payload_dir,
+                        target_pid=os.getpid(),
+                        relaunch_exe=relaunch_exe,
+                    )
+                    self._staged_cuda_script = script_to_run
+                except OSError:
+                    pass
+            self.cudaUpgradeRestartRequested.emit(str(script_to_run))
             self.accept()
             return
-        if self._cuda_downloading:
+        if self._cuda_downloading or self._patch_downloading:
+            return
+        if not _try_acquire_update_slot("cuda"):
+            self.cuda_status_label.setText(
+                "! 已有后台更新任务正在进行或正在取消，请稍候片刻再试。"
+            )
+            self.cuda_status_label.setStyleSheet(
+                "background: transparent; color: #D99B57; font-size: 11px;"
+            )
             return
 
         base_url = resolve_cuda_wheel_base_url()
@@ -574,6 +724,7 @@ class UpdateDialog(QDialog):
             QMessageBox.StandardButton.Yes,
         )
         if reply != QMessageBox.StandardButton.Yes:
+            _release_update_slot("cuda")
             return
 
         self._cuda_downloading = True
@@ -591,7 +742,11 @@ class UpdateDialog(QDialog):
         self.cuda_status_label.setStyleSheet(
             "background: transparent; color: #ECE9E2; font-size: 11px;"
         )
-        relaunch_exe = Path(sys.executable).resolve() if (is_frozen() and self._app_root is None) else None
+        relaunch_exe = (
+            Path(sys.executable).resolve()
+            if (is_frozen() and self._app_root is None)
+            else None
+        )
         self._pool.start(
             _CudaUpgradeWorker(
                 self._cuda_dl_signals,
@@ -608,15 +763,19 @@ class UpdateDialog(QDialog):
             self.cuda_cancel_btn.setEnabled(False)
             self.cuda_status_label.setText("正在取消下载…")
 
-    @Slot(int, int, str)
-    def _on_cuda_progress(self, done: int, total: int, stage: str) -> None:
-        if total > 0:
-            pct = min(100, int((done * 100) / total))
+    @Slot(object, object, str)
+    def _on_cuda_progress(self, done: object, total: object, stage: str) -> None:
+        done_i = int(done)
+        total_i = int(total)
+        if total_i > 0:
+            pct = min(100, int((done_i * 100) / total_i))
             self.progress_bar.setRange(0, 100)
             self.progress_bar.setValue(pct)
-            done_gb = done / (1024**3)
-            total_gb = total / (1024**3)
-            self.cuda_status_label.setText(f"{stage} {done_gb:.2f} / {total_gb:.2f} GB ({pct}%)")
+            done_gb = done_i / (1024**3)
+            total_gb = total_i / (1024**3)
+            self.cuda_status_label.setText(
+                f"{stage} {done_gb:.2f} / {total_gb:.2f} GB ({pct}%)"
+            )
         else:
             self.progress_bar.setRange(0, 0)
             self.cuda_status_label.setText(stage)
@@ -625,23 +784,11 @@ class UpdateDialog(QDialog):
     def _on_cuda_finished(self, result: CudaStageResult) -> None:
         self._cuda_downloading = False
         self._cuda_cancel_event = None
+        self._staged_cuda_result = result
         self._staged_cuda_script = result.apply_script_path
         self.progress_bar.setVisible(False)
-        self.cuda_cancel_btn.setVisible(False)
-        self.recheck_btn.setEnabled(True)
-        self.rollback_btn.setEnabled(can_rollback(self._app_root))
-        if self._latest_result and self._latest_result.status == "patch_available":
-            self.action_btn.setEnabled(True)
-        self.cuda_action_btn.setText("立即重启并完成升级")
-        self.cuda_action_btn.setProperty("variant", "primary")
-        self.cuda_action_btn.setVisible(True)
-        self.cuda_action_btn.setEnabled(True)
-        self.cuda_status_label.setText(
-            "✓ CUDA 12.8 运行库已下载校验就绪，点击右侧按钮后将重启并自动完成替换。"
-        )
-        self.cuda_status_label.setStyleSheet(
-            "background: transparent; color: #7EC89B; font-weight: 600; font-size: 11px;"
-        )
+        self._restore_controls_after_task()
+        self._show_cuda_staged_ready()
 
     @Slot(str)
     def _on_cuda_failed(self, msg: str) -> None:
@@ -649,10 +796,7 @@ class UpdateDialog(QDialog):
         self._cuda_cancel_event = None
         self.progress_bar.setVisible(False)
         self.cuda_cancel_btn.setVisible(False)
-        self.recheck_btn.setEnabled(True)
-        self.rollback_btn.setEnabled(can_rollback(self._app_root))
-        if self._latest_result and self._latest_result.status == "patch_available":
-            self.action_btn.setEnabled(True)
+        self._restore_controls_after_task()
         if self._cuda_info is not None:
             self._apply_cuda_info(self._cuda_info)
         self.cuda_status_label.setText(f"! CUDA 升级未完成：{msg}")
@@ -660,14 +804,18 @@ class UpdateDialog(QDialog):
             "background: transparent; color: #E38566; font-size: 11px;"
         )
 
-    def reject(self) -> None:
+    def _cancel_active_downloads(self) -> None:
+        if self._patch_cancel_event is not None:
+            self._patch_cancel_event.set()
         if self._cuda_cancel_event is not None:
             self._cuda_cancel_event.set()
+
+    def reject(self) -> None:
+        self._cancel_active_downloads()
         super().reject()
 
     def closeEvent(self, event) -> None:  # noqa: N802
-        if self._cuda_cancel_event is not None:
-            self._cuda_cancel_event.set()
+        self._cancel_active_downloads()
         super().closeEvent(event)
 
 

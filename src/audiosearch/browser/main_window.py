@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+import base64
+import json
+import math
+import os
 import sqlite3
 import subprocess
 import sys
 import threading
 import time
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
@@ -37,6 +42,7 @@ from PySide6.QtGui import (
     QShowEvent,
 )
 from PySide6.QtWidgets import (
+    QAbstractButton,
     QAbstractItemView,
     QAbstractSpinBox,
     QApplication,
@@ -154,6 +160,95 @@ from audiosearch.library.store import (
 from audiosearch.library.ucs import parse_ucs_filename
 
 OVERVIEW_POINTS = 2048
+
+
+def _strip_one_shot_cli_args(argv: list[str]) -> list[str]:
+    """Strip one-shot CLI arguments like ``--add-root`` before relaunching."""
+    cleaned: list[str] = []
+    skip_next = False
+    for arg in argv:
+        if skip_next:
+            skip_next = False
+            continue
+        if arg == "--add-root":
+            skip_next = True
+            continue
+        if arg.startswith("--add-root="):
+            continue
+        cleaned.append(arg)
+    return cleaned
+
+
+def _build_delayed_restart_command(
+    pid: int, cmd: list[str]
+) -> tuple[list[str], dict[str, Any]]:
+    """Build a short-lived helper command that waits for ``pid`` before spawning ``cmd``."""
+    popen_kwargs: dict[str, Any] = {}
+    if sys.platform == "win32":
+        popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    if not is_frozen():
+        helper = (
+            "import json, os, subprocess, sys, time; "
+            f"pid = {int(pid)}; cmd = json.loads({json.dumps(json.dumps(cmd))}); "
+            "deadline = time.monotonic() + 10.0; "
+            "exec(\"if sys.platform == 'win32':\\n"
+            " import ctypes\\n"
+            " from ctypes import wintypes\\n"
+            " k32 = ctypes.WinDLL('kernel32', use_last_error=True)\\n"
+            " k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]\\n"
+            " k32.OpenProcess.restype = wintypes.HANDLE\\n"
+            " k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]\\n"
+            " k32.WaitForSingleObject.restype = wintypes.DWORD\\n"
+            " k32.CloseHandle.argtypes = [wintypes.HANDLE]\\n"
+            " k32.CloseHandle.restype = wintypes.BOOL\\n"
+            " h = k32.OpenProcess(0x00100000, False, pid)\\n"
+            " if h:\\n"
+            "  try:\\n"
+            "   k32.WaitForSingleObject(h, 10000)\\n"
+            "  finally:\\n"
+            "   k32.CloseHandle(h)\\n"
+            "else:\\n"
+            " while time.monotonic() < deadline:\\n"
+            "  try:\\n"
+            "   os.kill(pid, 0)\\n"
+            "  except OSError:\\n"
+            "   break\\n"
+            "  time.sleep(0.05)\\n\"); "
+            "subprocess.Popen(cmd)"
+        )
+        return [sys.executable, "-c", helper], popen_kwargs
+    if sys.platform == "win32":
+        def _ps_quote(s: str) -> str:
+            return "'" + s.replace("'", "''") + "'"
+
+        exe_q = _ps_quote(cmd[0])
+        if len(cmd) > 1:
+            arg_str = _ps_quote(subprocess.list2cmdline(cmd[1:]))
+            start_cmd = f"Start-Process -FilePath {exe_q} -ArgumentList {arg_str}"
+        else:
+            start_cmd = f"Start-Process -FilePath {exe_q}"
+        ps_script = (
+            f"try {{ $p = Get-Process -Id {int(pid)} -ErrorAction Stop; "
+            "$p.WaitForExit(10000) | Out-Null } catch {}; "
+            f"{start_cmd}"
+        )
+        encoded = base64.b64encode(ps_script.encode("utf-16-le")).decode("ascii")
+        return (
+            [
+                "powershell.exe",
+                "-NoProfile",
+                "-WindowStyle",
+                "Hidden",
+                "-EncodedCommand",
+                encoded,
+            ],
+            popen_kwargs,
+        )
+    sh_script = (
+        'i=0; while kill -0 "$1" 2>/dev/null && [ "$i" -lt 200 ]; '
+        'do sleep 0.05; i=$((i+1)); done; shift; exec "$@"'
+    )
+    return ["/bin/sh", "-c", sh_script, "_", str(int(pid)), *cmd], popen_kwargs
 
 
 def _make_nav_icon(direction: str) -> QIcon:
@@ -275,20 +370,12 @@ class _QueryWorker:
         self._pending: tuple[int, tuple, int | None, bool] | None = None
         self._latest_gen = 0
         self._active_cancel: threading.Event | None = None
-        self._active_conn: sqlite3.Connection | None = None
+        self._active_tid: int | None = None
         self._stop = False
         self._thread: threading.Thread | None = None
 
-    @staticmethod
-    def _interrupt_conn(conn: sqlite3.Connection | None) -> None:
-        if conn is not None:
-            try:
-                conn.interrupt()
-            except sqlite3.Error:
-                pass
-
     def _ensure_thread_locked(self) -> None:
-        if self._thread is None:
+        if self._thread is None or not self._thread.is_alive():
             self._thread = threading.Thread(
                 target=self._run, name="WhistleQueryWorker", daemon=True
             )
@@ -302,30 +389,32 @@ class _QueryWorker:
         reveal_file_id: int | None = None,
         record_history: bool = False,
     ) -> None:
-        conn_to_interrupt: sqlite3.Connection | None = None
+        tid_to_interrupt: int | None = None
         with self._cond:
             if self._stop or generation < self._latest_gen:
                 return
             self._latest_gen = max(self._latest_gen, generation)
             if self._active_cancel is not None:
                 self._active_cancel.set()
-            conn_to_interrupt = self._active_conn
+            tid_to_interrupt = self._active_tid
             self._pending = (generation, params, reveal_file_id, bool(record_history))
             self._ensure_thread_locked()
             self._cond.notify()
-        self._interrupt_conn(conn_to_interrupt)
+        if tid_to_interrupt is not None:
+            self._store.interrupt_thread(tid_to_interrupt)
 
     def begin_shutdown(self) -> threading.Thread | None:
-        conn_to_interrupt: sqlite3.Connection | None = None
+        tid_to_interrupt: int | None = None
         with self._cond:
             self._stop = True
             self._pending = None
             if self._active_cancel is not None:
                 self._active_cancel.set()
-            conn_to_interrupt = self._active_conn
+            tid_to_interrupt = self._active_tid
             th = self._thread
             self._cond.notify_all()
-        self._interrupt_conn(conn_to_interrupt)
+        if tid_to_interrupt is not None:
+            self._store.interrupt_thread(tid_to_interrupt)
         return th
 
     def _execute_query(
@@ -472,7 +561,9 @@ class _QueryWorker:
         return total, first_page, folders, reveal_payload
 
     def _run(self) -> None:
+        my_tid = threading.get_ident()
         try:
+            self._store._conn()
             while True:
                 with self._cond:
                     while self._pending is None and not self._stop:
@@ -485,7 +576,7 @@ class _QueryWorker:
                         continue
                     cancel_ev = threading.Event()
                     self._active_cancel = cancel_ev
-                    self._active_conn = self._store._conn()
+                    self._active_tid = my_tid
 
                 result = None
                 err_msg: str | None = None
@@ -516,7 +607,7 @@ class _QueryWorker:
                 with self._cond:
                     if self._active_cancel is cancel_ev:
                         self._active_cancel = None
-                    self._active_conn = None
+                    self._active_tid = None
                     stale = self._stop or gen < self._latest_gen or cancel_ev.is_set()
 
                 if stale:
@@ -535,13 +626,16 @@ class _QueryWorker:
                     except RuntimeError:
                         return
         finally:
+            with self._cond:
+                self._active_cancel = None
+                self._active_tid = None
             self._store.close_current_thread()
 
 
 class _DupSignals(QObject):
-    progress = Signal(object)  # DuplicateProgress
-    done = Signal(object)  # DuplicateReport
-    failed = Signal(str)
+    progress = Signal(object, int)  # (DuplicateProgress, run_token)
+    done = Signal(object, int)  # (DuplicateScanReport, run_token)
+    failed = Signal(str, int)  # (error_message, run_token)
 
 
 class _OnlineSignals(QObject):
@@ -576,7 +670,7 @@ class _OnlineCheckWorker:
         self._thread: threading.Thread | None = None
 
     def _ensure_thread_locked(self) -> None:
-        if self._thread is None:
+        if self._thread is None or not self._thread.is_alive():
             self._thread = threading.Thread(
                 target=self._run, name="WhistleOnlineCheck", daemon=True
             )
@@ -607,7 +701,8 @@ class _OnlineCheckWorker:
         with self._cond:
             prev_fails, _ = self._sync_backoff.get(rid, (0, 0.0))
             fails = prev_fails + 1
-            delay = min(self._max_backoff_sec, self._base_backoff_sec * (2 ** (fails - 1)))
+            exp = min(fails - 1, 20)
+            delay = min(self._max_backoff_sec, self._base_backoff_sec * (2**exp))
             self._sync_backoff[rid] = (fails, time.monotonic() + delay)
         self._log_sync_failure(root, reason, delay, fails)
         return delay
@@ -804,6 +899,9 @@ class _OnlineCheckWorker:
                         if not self._emit_finished(True):
                             return
         finally:
+            with self._cond:
+                self._running = False
+                self._active_manual_key = None
             self._store.close_current_thread()
 
 
@@ -1276,9 +1374,9 @@ class _PeakWorker:
 
 
 class _ScanSignals(QObject):
-    progress = Signal(object)  # ScanProgress
-    done = Signal(object)  # ScanReport
-    failed = Signal(str)
+    progress = Signal(object, int)  # (ScanProgress, run_token)
+    done = Signal(object, int)  # (ScanReport, run_token)
+    failed = Signal(str, int)  # (error_message, run_token)
 
 
 class _AiSearchSignals(QObject):
@@ -1512,9 +1610,9 @@ class _AiSearchWorker:
 
 
 class _AiIndexSignals(QObject):
-    progress = Signal(object)  # IndexProgress
-    done = Signal(object)  # IndexReport
-    failed = Signal(str)
+    progress = Signal(object, int)  # (IndexProgress, run_token)
+    done = Signal(object, int)  # (IndexReport, run_token)
+    failed = Signal(str, int)  # (error_message, run_token)
     coverageChanged = Signal()
 
 
@@ -1535,9 +1633,11 @@ class BrowserWindow(QMainWindow):
         ai_index: Any | None = None,
         enable_agent_ipc: bool | None = None,
         startup_profiler: StartupProfiler | None = None,
+        on_before_restart: Callable[[], None] | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
+        self._on_before_restart = on_before_restart
         self._startup_profiler = startup_profiler or StartupProfiler(
             log_path=Path(db_path).parent / "logs" / STARTUP_LOG_FILENAME,
             enabled=not bool(sys.modules.get("pytest")),
@@ -1596,6 +1696,7 @@ class BrowserWindow(QMainWindow):
         self._has_lingering_workers = False
         self._ai_prune_thread: threading.Thread | None = None
         self._update_thread: threading.Thread | None = None
+        self._external_worker_threads: list[threading.Thread] = []
         self._agent_ipc_server: Any | None = None
         self._last_reaper_status_key: tuple[str, str, str] | None = None
         self._last_device_status_key: tuple[str, str, str] | None = None
@@ -1626,6 +1727,7 @@ class BrowserWindow(QMainWindow):
         self._ai_worker = _AiSearchWorker(self._ai_search_signals)
         self._ai_indexer: Any | None = None
         self._ai_index_thread: threading.Thread | None = None
+        self._ai_index_run_token = 0
         self._ai_prune_running = False
         self._ai_auto_pruned = False
         self._ai_warmup_cancel = threading.Event()
@@ -1640,6 +1742,8 @@ class BrowserWindow(QMainWindow):
 
         self._scanner: LibraryScanner | None = None
         self._scan_thread: threading.Thread | None = None
+        self._scan_run_token = 0
+        self._scan_root_id: int | None = None
         self._scan_started_at: float = 0.0
         self._scan_signals = _ScanSignals(self)
         self._scan_signals.progress.connect(self._on_scan_progress)
@@ -1648,6 +1752,10 @@ class BrowserWindow(QMainWindow):
 
         self.thumbnail_manager = ThumbnailManager(self.store, parent=self)
         self._query_gen = 0
+        self._last_finished_query_gen = 0
+        self._last_finished_query_text = ""
+        self._last_finished_query_total = 0
+        self._pending_keyword_history_query: str | None = None
         self._pending_query_scroll_top = False
         self._query_signals = _QuerySignals(self)
         self._query_signals.finished.connect(self._on_query_finished)
@@ -1683,6 +1791,7 @@ class BrowserWindow(QMainWindow):
         self._dup_scan_mode = "name_duration"
         self._dup_scanner: DuplicateScanner | None = None
         self._dup_thread: threading.Thread | None = None
+        self._dup_run_token = 0
         self._dup_signals = _DupSignals(self)
         self._dup_signals.progress.connect(self._on_dup_scan_progress)
         self._dup_signals.done.connect(self._on_dup_scan_done)
@@ -1743,6 +1852,7 @@ class BrowserWindow(QMainWindow):
 
         self._silent_video_state: str = "empty"
         self._silent_video_pos: float = 0.0
+        self._silent_video_rate: float = 1.0
         self._silent_video_anchor_mono: float = 0.0
         self._silent_video_anchor_pos: float = 0.0
         self._silent_video_start: float = 0.0
@@ -2743,6 +2853,7 @@ class BrowserWindow(QMainWindow):
         self.spectral_peaks_btn.toggled.connect(self._on_spectral_peaks_toggled)
 
         self.table_view.drag_path_resolver = self._resolve_table_drag_path
+        self.table_view.drag_paths_resolver = self._resolve_table_drag_paths
         self.table_view.collections_provider = (
             lambda: [(c.id, c.name) for c in self.store.list_collections()]
         )
@@ -2809,6 +2920,7 @@ class BrowserWindow(QMainWindow):
         self.table_view.spotRowRequested.connect(self._on_spot_row)
         self.table_view.spotFilesRequested.connect(self._on_spot_files)
         self.table_view.findSimilarRowRequested.connect(self._on_find_similar_row)
+        self.table_view.findSimilarFileRequested.connect(self._on_find_similar_file)
         self.table_view.toggleFavoriteRequested.connect(self._on_toggle_favorite)
         self.table_view.batchFavoriteRequested.connect(self._on_batch_favorite)
         self.table_view.setPlayedMarkRequested.connect(self._on_set_played_marks)
@@ -2894,12 +3006,20 @@ class BrowserWindow(QMainWindow):
         return super().eventFilter(watched, event)
 
     def _handle_key_press(self, event: QKeyEvent, watched: QWidget | None = None) -> bool:
+        if QApplication.activePopupWidget() is not None:
+            return False
         key = event.key()
         mods = event.modifiers()
         focus = self.focusWidget() or watched
         in_text_input = isinstance(
             focus, (QLineEdit, QAbstractSpinBox, QPlainTextEdit)
         ) or isinstance(watched, (QLineEdit, QAbstractSpinBox, QPlainTextEdit))
+        in_interactive_ctrl = (
+            isinstance(focus, (QAbstractButton, QComboBox, FolderTree))
+            or isinstance(watched, (QAbstractButton, QComboBox, FolderTree))
+            or (focus is not None and self.folder_tree.isAncestorOf(focus))
+            or (watched is not None and self.folder_tree.isAncestorOf(watched))
+        )
 
         if key == Qt.Key.Key_F and mods == Qt.KeyboardModifier.ControlModifier:
             self.search_input.setFocus(Qt.FocusReason.ShortcutFocusReason)
@@ -2926,18 +3046,47 @@ class BrowserWindow(QMainWindow):
                 and target_input.objectName() == "inlineParamEditor"
             ):
                 return False
+            if self.table_view.state() == QAbstractItemView.State.EditingState or (
+                in_text_input
+                and target_input is not None
+                and self.table_view.viewport().isAncestorOf(target_input)
+            ):
+                return False
             if self._selection is not None:
                 self._clear_selection()
             else:
                 self._stop_playback()
             return True
 
-        if key == Qt.Key.Key_Space and not in_text_input:
+        if key == Qt.Key.Key_Space and not in_text_input and not in_interactive_ctrl:
             if not event.isAutoRepeat():
+                row = self.table_view.currentIndex().row()
+                if self.focusWidget() is self.table_view and row >= 0:
+                    row_rec = self.table_model.record_at(row)
+                    is_playing = (
+                        self.audition.state == "playing"
+                        or self._silent_video_state == "playing"
+                    )
+                    if (
+                        row_rec is not None
+                        and not is_playing
+                        and (
+                            self._current_file is None
+                            or self._current_file.id != row_rec.id
+                        )
+                    ):
+                        ai_hit = self.table_model.ai_hit_for(row_rec.id)
+                        if self._prepare_file_selection(row_rec, ai_hit=ai_hit):
+                            self._play_file(row_rec, 0.0)
+                        return True
                 self._on_play_button()
             return True
 
-        if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and not in_text_input:
+        if (
+            key in (Qt.Key.Key_Return, Qt.Key.Key_Enter)
+            and not in_text_input
+            and not in_interactive_ctrl
+        ):
             if focus is not None and hasattr(focus, "start_inline_edit"):
                 return False
             if not event.isAutoRepeat():
@@ -2950,6 +3099,10 @@ class BrowserWindow(QMainWindow):
                     selected_recs = self.table_view.selected_records()
                     if len(selected_recs) > 1:
                         self._spot_records(selected_recs)
+                        return True
+                    row_rec = self.table_model.record_at(row)
+                    if row_rec is not None:
+                        self._spot_record(row_rec)
                         return True
                 rec = self._current_file
                 if rec is None and row >= 0:
@@ -2964,6 +3117,7 @@ class BrowserWindow(QMainWindow):
     def _set_search_input_silently(self, text: str) -> None:
         self._search_timer.stop()
         self._history_record_timer.stop()
+        self._pending_keyword_history_query = None
         blocked = self.search_input.blockSignals(True)
         try:
             if text:
@@ -2984,10 +3138,9 @@ class BrowserWindow(QMainWindow):
         base_name = rec.filename if rec is not None else f"#{file_id}"
         if seed_range is None:
             return base_name
-        s0, s1 = max(0.0, float(seed_range[0])), max(0.0, float(seed_range[1]))
-        m0, r0 = divmod(s0, 60.0)
-        m1, r1 = divmod(s1, 60.0)
-        return f"{base_name} [{int(m0)}:{int(r0):02d}-{int(m1)}:{int(r1):02d}]"
+        s0 = _fmt_short_clock(seed_range[0])
+        s1 = _fmt_short_clock(seed_range[1])
+        return f"{base_name} [{s0}-{s1}]"
 
     def _update_search_placeholder(self) -> None:
         if self._similar_request is not None:
@@ -3380,6 +3533,7 @@ class BrowserWindow(QMainWindow):
             self._history_record_timer.start()
         else:
             self._history_record_timer.stop()
+            self._pending_keyword_history_query = None
 
     @Slot()
     def _on_search_return_pressed(self) -> None:
@@ -3447,13 +3601,13 @@ class BrowserWindow(QMainWindow):
         self._ai_search_gen += 1
         self._pending_ai_scroll_top = False
         self._ai_worker.invalidate(self._ai_search_gen)
-        if self._dup_mode:
-            self._dup_mode = False
-            self.dup_banner.setVisible(False)
+        was_dup = self._leave_duplicate_mode_silently(
+            target_layout=None, restore_location_ui=True
+        )
         self.exclude_same_pkg_btn.setVisible(False)
         self.ai_exit_similar_btn.setVisible(False)
         if ai_enabled:
-            self._apply_col_layout("ai")
+            self._apply_col_layout("ai", snapshot_previous=not was_dup)
             self.ai_banner.setVisible(True)
             if self.search_input.text().strip():
                 self.ai_banner_label.setText(
@@ -3464,8 +3618,10 @@ class BrowserWindow(QMainWindow):
                     self._dispatch_query()
             else:
                 self._update_ai_banner_idle()
+                if dispatch and was_dup:
+                    self._dispatch_query()
         else:
-            self._apply_col_layout("keyword")
+            self._apply_col_layout("keyword", snapshot_previous=not was_dup)
             self.ai_banner.setVisible(False)
             self.ai_load_more_btn.setVisible(False)
             self._sync_sort_indicator(self._sort_column, self._sort_asc)
@@ -3477,6 +3633,9 @@ class BrowserWindow(QMainWindow):
         if self.table_model.is_ai_mode or self.table_model.is_duplicate_mode:
             self.table_model.sort_ai_records(sort_column, ascending)
             self.table_view.scrollToTop()
+            return
+        if sort_column in AI_COL_KEYS:
+            self._sync_sort_indicator(self._sort_column, self._sort_asc)
             return
         self._saved_sort_before_recent = None
         self._sort_column = sort_column
@@ -3584,6 +3743,8 @@ class BrowserWindow(QMainWindow):
         self._pending_ai_scroll_top = False
         self._ai_worker.invalidate(self._ai_search_gen)
         self._query_gen += 1
+        if record_history:
+            self._pending_keyword_history_query = None
         self._pending_query_scroll_top = self._pending_query_scroll_top or bool(scroll_to_top)
         query_text = "" if self._ai_mode else self.search_input.text()
         is_abs_path = (not self._ai_mode) and (extract_absolute_path_query(query_text) is not None)
@@ -3627,6 +3788,23 @@ class BrowserWindow(QMainWindow):
         should_scroll_top = self._pending_query_scroll_top
         self._pending_query_scroll_top = False
         query, root_id, folder_id, rel_path, include_sub, sort_col, sort_asc, filters = params
+        q_clean = str(query or "").strip()
+        self._last_finished_query_gen = generation
+        self._last_finished_query_text = q_clean
+        self._last_finished_query_total = int(total_count)
+        if self._pending_keyword_history_query is not None:
+            pending_q = self._pending_keyword_history_query
+            self._pending_keyword_history_query = None
+            if (
+                pending_q == q_clean
+                and q_clean
+                and not self._ai_mode
+                and not self._dup_mode
+                and self._similar_request is None
+            ):
+                self._db_worker.enqueue_search_history(
+                    q_clean, "keyword", int(total_count)
+                )
         extra_pages = (
             reveal_payload[2]
             if isinstance(reveal_payload, tuple) and len(reveal_payload) == 3
@@ -3659,6 +3837,8 @@ class BrowserWindow(QMainWindow):
                 revealed = True
         if should_scroll_top and not revealed:
             self.table_view.scrollToTop()
+        if total_count == 0 and self._current_file is not None:
+            self._clear_current_file(stop_playback=True)
         if not self._startup_first_query_logged:
             self._startup_first_query_logged = True
             self._startup_profiler.mark("first_query_ready")
@@ -3677,7 +3857,7 @@ class BrowserWindow(QMainWindow):
 
     @Slot(int, str)
     def _on_query_failed(self, generation: int, message: str) -> None:
-        if generation != self._query_gen:
+        if self._closing or generation != self._query_gen or self._dup_mode:
             return
         self._pending_query_scroll_top = False
         self.status_view.setText(f"查询异常: {message}")
@@ -3687,14 +3867,28 @@ class BrowserWindow(QMainWindow):
     def _apply_volume_db(self, value: float) -> None:
         self.audition.set_volume_db(float(value))
 
+    def _reanchor_silent_video_rate(self, new_rate: float) -> None:
+        clamped = max(0.25, float(new_rate))
+        if self._silent_video_state == "playing":
+            now = time.monotonic()
+            old_rate = max(0.25, float(self._silent_video_rate))
+            elapsed = max(0.0, now - self._silent_video_anchor_mono) * old_rate
+            self._silent_video_pos = self._silent_video_anchor_pos + elapsed
+            self._silent_video_anchor_pos = self._silent_video_pos
+            self._silent_video_anchor_mono = now
+        self._silent_video_rate = clamped
+
     @Slot(float)
     def _on_pitch_rate_changed(self, _value: float = 0.0) -> None:
-        self.audition.set_pitch_rate(self.pitch_knob.value(), self.rate_knob.value())
+        rate = self.rate_knob.value()
+        self._reanchor_silent_video_rate(rate)
+        self.audition.set_pitch_rate(self.pitch_knob.value(), rate)
 
     @Slot()
     def _reset_tone(self) -> None:
         self.pitch_knob.reset()
         self.rate_knob.reset()
+        self._reanchor_silent_video_rate(1.0)
         self.audition.set_pitch_rate(0.0, 1.0)
 
     def _should_bake_drag(self) -> bool:
@@ -3702,29 +3896,68 @@ class BrowserWindow(QMainWindow):
             abs(self.pitch_knob.value()) > 1e-4 or abs(self.rate_knob.value() - 1.0) > 1e-4
         )
 
-    def _resolve_table_drag_path(self, rec: FileRecord) -> Path:
+    def _resolve_table_drag_paths(
+        self, records: list[FileRecord]
+    ) -> list[tuple[Path, int]]:
+        if not records:
+            return []
         if not self._should_bake_drag():
-            return rec.full_path
-        try:
-            rendered = render_range(
-                rec.full_path,
-                start_seconds=0.0,
-                end_seconds=None,
-                out_dir=self._render_dir,
-                pitch_semitones=self.pitch_knob.value(),
-                rate=self.rate_knob.value(),
-                preserve_pitch=self.preserve_pitch_btn.isChecked(),
-            )
-            prune_render_dir(self._render_dir, max_files=50)
+            return [(rec.full_path, rec.id) for rec in records]
+        pitch = self.pitch_knob.value()
+        rate = self.rate_knob.value()
+        preserve = self.preserve_pitch_btn.isChecked()
+        out: list[tuple[Path, int]] = []
+        rendered_count = 0
+        last_err: Exception | None = None
+        for rec in records:
+            try:
+                rendered = render_range(
+                    rec.full_path,
+                    start_seconds=0.0,
+                    end_seconds=None,
+                    out_dir=self._render_dir,
+                    pitch_semitones=pitch,
+                    rate=rate,
+                    preserve_pitch=preserve,
+                )
+                out.append((rendered, rec.id))
+                rendered_count += 1
+            except Exception as exc:
+                last_err = exc
+                out.append((rec.full_path, rec.id))
+        if rendered_count > 0:
+            prune_render_dir(self._render_dir, max_files=max(50, rendered_count))
             self._maybe_show_reaper_copy_reminder()
-            return rendered
-        except Exception as exc:
-            self.status_audio.setText(f"拖出烘焙失败: {exc}")
-            return rec.full_path
+        if last_err is not None:
+            self._set_audio_temp_error(f"拖出烘焙失败: {last_err}")
+        return out
+
+    def _resolve_table_drag_path(self, rec: FileRecord) -> Path:
+        resolved = self._resolve_table_drag_paths([rec])
+        return resolved[0][0] if resolved else rec.full_path
 
     @staticmethod
     def _is_silent_video(rec: FileRecord | None) -> bool:
         return rec is not None and is_video_path(rec.full_path) and rec.sample_rate <= 0
+
+    def _current_playback_pos(self) -> float:
+        if self._is_silent_video(self._current_file):
+            return float(self._silent_video_pos)
+        return float(self.audition.position_seconds)
+
+    def _clear_current_file(self, *, stop_playback: bool = True) -> None:
+        if stop_playback:
+            self._stop_playback()
+        self._current_file = None
+        self._selection = None
+        self._pending_seek_sec = 0.0
+        self._pending_zoom = None
+        self._zoom_timer.stop()
+        self._peak_gen += 1
+        self.audition.set_selection(None)
+        self.waveform.clear("")
+        self.inspector.show_file(None)
+        self._update_transport_time(0.0)
 
     @Slot()
     def _on_stop_clicked(self) -> None:
@@ -3732,7 +3965,10 @@ class BrowserWindow(QMainWindow):
 
     def _stop_playback(self) -> None:
         self.audition.stop()
-        self._stop_silent_video(reset_pos=True)
+        self._stop_silent_video(
+            reset_pos=True,
+            clear_state=not self._is_silent_video(self._current_file),
+        )
 
     def _start_silent_video(
         self,
@@ -3744,16 +3980,20 @@ class BrowserWindow(QMainWindow):
         self.audition.stop()
         self._silent_video_timer.stop()
         dur = max(0.0, float(rec.duration_sec))
-        start = max(0.0, min(float(start_seconds), max(0.0, dur - 0.02))) if dur > 0.0 else 0.0
+        if dur <= 0.0:
+            self._stop_silent_video(reset_pos=True, clear_state=True)
+            return
+        start = max(0.0, min(float(start_seconds), max(0.0, dur - 0.02)))
         end = None if end_seconds is None else max(start + 0.02, min(float(end_seconds), dur))
         self._silent_video_start = start
         self._silent_video_end = end
         self._silent_video_pos = start
+        self._silent_video_rate = max(0.25, float(self.rate_knob.value()))
         self._silent_video_anchor_pos = start
         self._silent_video_anchor_mono = time.monotonic()
         self._silent_video_state = "playing"
         self.table_model.set_playing_file(rec.id)
-        ratio = max(0.0, min(1.0, start / dur)) if dur > 0.0 else 0.0
+        ratio = max(0.0, min(1.0, start / dur))
         self.table_view.set_playing_progress(rec.id, ratio)
         self.waveform.set_playback_head(start)
         self._update_transport_time(start)
@@ -3766,9 +4006,18 @@ class BrowserWindow(QMainWindow):
         if self._silent_video_state != "playing":
             return
         self._silent_video_timer.stop()
-        rate = max(0.25, float(self.rate_knob.value()))
+        rate = max(0.25, float(self._silent_video_rate))
         elapsed = max(0.0, time.monotonic() - self._silent_video_anchor_mono) * rate
-        self._silent_video_pos = self._silent_video_anchor_pos + elapsed
+        pos = self._silent_video_anchor_pos + elapsed
+        rec = self._current_file
+        if rec is not None and rec.duration_sec > 0.0:
+            bound = (
+                self._silent_video_end
+                if self._silent_video_end is not None
+                else float(rec.duration_sec)
+            )
+            pos = min(pos, max(0.0, bound))
+        self._silent_video_pos = pos
         self._silent_video_state = "paused"
         self.table_model.set_playing_file(None)
         self._update_play_btn_visual(False)
@@ -3779,6 +4028,21 @@ class BrowserWindow(QMainWindow):
         if not self._is_silent_video(rec) or self._silent_video_state != "paused":
             return
         assert rec is not None
+        dur = max(0.0, float(rec.duration_sec))
+        if dur <= 0.0:
+            self._stop_silent_video(reset_pos=True, clear_state=True)
+            return
+        if self._selection is not None:
+            s0 = max(0.0, min(float(self._selection[0]), max(0.0, dur - 0.02)))
+            s1 = max(s0 + 0.02, min(float(self._selection[1]), dur))
+            self._silent_video_start = s0
+            self._silent_video_end = s1
+            if not (s0 <= self._silent_video_pos < s1):
+                self._silent_video_pos = s0
+        else:
+            self._silent_video_start = 0.0
+            self._silent_video_end = None
+        self._silent_video_rate = max(0.25, float(self.rate_knob.value()))
         self._silent_video_anchor_pos = self._silent_video_pos
         self._silent_video_anchor_mono = time.monotonic()
         self._silent_video_state = "playing"
@@ -3790,7 +4054,8 @@ class BrowserWindow(QMainWindow):
     def _stop_silent_video(self, *, reset_pos: bool = True, clear_state: bool = False) -> None:
         was_active = self._silent_video_state != "empty" or self._silent_video_timer.isActive()
         self._silent_video_timer.stop()
-        self._silent_video_state = "empty" if clear_state else "paused"
+        keep_paused = (not clear_state) and self._is_silent_video(self._current_file)
+        self._silent_video_state = "paused" if keep_paused else "empty"
         if reset_pos:
             self._silent_video_pos = 0.0
         if was_active:
@@ -3800,7 +4065,12 @@ class BrowserWindow(QMainWindow):
             self._update_transport_time(self._silent_video_pos)
             self._update_play_btn_visual(False)
             self.inspector.set_video_playing(False)
-            if reset_pos and not clear_state and self._current_file is not None and is_video_path(self._current_file.full_path):
+            if (
+                reset_pos
+                and keep_paused
+                and self._current_file is not None
+                and is_video_path(self._current_file.full_path)
+            ):
                 self.inspector.sync_video_time(0.0)
 
     @Slot()
@@ -3812,9 +4082,13 @@ class BrowserWindow(QMainWindow):
         assert rec is not None
         dur = max(0.0, float(rec.duration_sec))
         bound_end = self._silent_video_end if self._silent_video_end is not None else dur
-        rate = max(0.25, float(self.rate_knob.value()))
-        pos = self._silent_video_anchor_pos + max(0.0, time.monotonic() - self._silent_video_anchor_mono) * rate
-        if bound_end > 0.0 and pos >= bound_end:
+        if dur <= 0.0 or bound_end <= 0.0:
+            self._stop_silent_video(reset_pos=True, clear_state=True)
+            return
+        rate = max(0.25, float(self._silent_video_rate))
+        elapsed = max(0.0, time.monotonic() - self._silent_video_anchor_mono) * rate
+        pos = self._silent_video_anchor_pos + elapsed
+        if pos >= bound_end:
             if self.loop_btn.isChecked():
                 pos = self._silent_video_start
                 self._silent_video_anchor_pos = pos
@@ -3823,7 +4097,7 @@ class BrowserWindow(QMainWindow):
                 self._stop_silent_video(reset_pos=True, clear_state=True)
                 return
         self._silent_video_pos = pos
-        ratio = max(0.0, min(1.0, pos / dur)) if dur > 0.0 else 0.0
+        ratio = max(0.0, min(1.0, pos / dur))
         self.waveform.set_playback_head(pos)
         self.table_view.set_playing_progress(rec.id, ratio)
         self._update_transport_time(pos)
@@ -4026,9 +4300,6 @@ class BrowserWindow(QMainWindow):
         self._history_record_timer.stop()
         self._leave_recent_sort_if_needed()
         self._active_sidebar = None
-        if self._dup_mode:
-            self._dup_mode = False
-            self.dup_banner.setVisible(False)
         self._similar_request = None
         self._similar_base_resp = None
         self._similar_seed_label = ""
@@ -4041,7 +4312,11 @@ class BrowserWindow(QMainWindow):
         if self._ai_mode:
             self._set_search_mode(False, dispatch=False)
         else:
-            self._apply_col_layout("keyword")
+            was_dup = self._leave_duplicate_mode_silently(
+                target_layout="keyword", restore_location_ui=False
+            )
+            if not was_dup:
+                self._apply_col_layout("keyword")
             self.ai_banner.setVisible(False)
             self.ai_load_more_btn.setVisible(False)
             self.exclude_same_pkg_btn.setVisible(False)
@@ -4091,6 +4366,7 @@ class BrowserWindow(QMainWindow):
     @Slot(int)
     def _on_audition_row(self, row: int) -> None:
         if self.table_model.is_folder_row(row):
+            self._stop_silent_video(reset_pos=True, clear_state=True)
             self.audition.stop()
             self.table_model.set_playing_file(None)
             self.table_view.set_playing_progress(None, None)
@@ -4135,9 +4411,11 @@ class BrowserWindow(QMainWindow):
         if switching:
             if had_prev and self.reset_switch_btn.isChecked():
                 self._reset_tone()
-            if not self._prepare_file_selection(rec):
+            ai_hit = self.table_model.ai_hit_for(rec.id)
+            if not self._prepare_file_selection(rec, ai_hit=ai_hit):
                 return
         elif not rec.is_available or not safe_path_exists(rec.full_path):
+            self._stop_silent_video(reset_pos=True, clear_state=True)
             self.waveform.clear("文件离线或不存在")
             self.audition.stop()
             self.table_model.set_playing_file(None)
@@ -4366,7 +4644,10 @@ class BrowserWindow(QMainWindow):
     @Slot()
     def _open_settings_dialog(self, initial_tab: str = "appearance") -> None:
         dlg = SettingsDialog(self, initial_tab=initial_tab, parent=self)
-        dlg.exec()
+        try:
+            dlg.exec()
+        finally:
+            dlg.deleteLater()
 
     @Slot()
     def _schedule_silent_update_check(self) -> None:
@@ -4405,7 +4686,10 @@ class BrowserWindow(QMainWindow):
         dlg = UpdateDialog(initial_result=self._latest_update_result, parent=self)
         dlg.restartRequested.connect(self._restart_application)
         dlg.cudaUpgradeRestartRequested.connect(self._apply_cuda_upgrade_and_restart)
-        dlg.exec()
+        try:
+            dlg.exec()
+        finally:
+            dlg.deleteLater()
 
     @Slot(str)
     def _apply_cuda_upgrade_and_restart(self, script_path: str) -> None:
@@ -4427,11 +4711,23 @@ class BrowserWindow(QMainWindow):
     @Slot()
     def _restart_application(self) -> None:
         self._flush_saved_settings()
+        cli_args = _strip_one_shot_cli_args(list(sys.argv[1:]))
         if is_frozen():
-            cmd = [sys.executable, *sys.argv[1:]]
+            cmd = [sys.executable, *cli_args]
         else:
-            cmd = [sys.executable, "-m", "audiosearch.browser", *sys.argv[1:]]
-        subprocess.Popen(cmd)  # noqa: S603
+            cmd = [sys.executable, "-m", "audiosearch.browser", *cli_args]
+        released = False
+        if self._on_before_restart is not None:
+            try:
+                self._on_before_restart()
+                released = True
+            except Exception:
+                released = False
+        if released:
+            subprocess.Popen(cmd)  # noqa: S603
+        else:
+            helper_cmd, popen_kwargs = _build_delayed_restart_command(os.getpid(), cmd)
+            subprocess.Popen(helper_cmd, **popen_kwargs)  # noqa: S603
         self.close()
         app = QApplication.instance()
         if app is not None:
@@ -4493,8 +4789,11 @@ class BrowserWindow(QMainWindow):
             ),
             parent=self,
         )
-        dlg.exec()
-        chosen_dir = dlg.selected_reaper_dir()
+        try:
+            dlg.exec()
+            chosen_dir = dlg.selected_reaper_dir()
+        finally:
+            dlg.deleteLater()
         default_dir = default_reaper_resource_dir()
         new_dir = str(chosen_dir) if chosen_dir != default_dir and chosen_dir.is_dir() else ""
         if new_dir != self._reaper_resource_dir:
@@ -4536,6 +4835,8 @@ class BrowserWindow(QMainWindow):
 
     @Slot()
     def _on_thumbnails_ready(self) -> None:
+        if self._closing:
+            return
         ids = self.thumbnail_manager.drain_ready_ids()
         if ids:
             self.table_view.repaint_file_waveforms(ids)
@@ -4556,7 +4857,16 @@ class BrowserWindow(QMainWindow):
     def _on_selection_changed(self, selection: tuple[float, float] | None) -> None:
         self._selection = selection
         self.audition.set_selection(selection)
-        self._update_transport_time(self.audition.position_seconds)
+        if self._is_silent_video(self._current_file):
+            if selection is not None:
+                self._silent_video_start = max(0.0, float(selection[0]))
+                self._silent_video_end = max(
+                    self._silent_video_start + 0.02, float(selection[1])
+                )
+            else:
+                self._silent_video_start = 0.0
+                self._silent_video_end = None
+        self._update_transport_time(self._current_playback_pos())
 
     @Slot(float, float)
     def _on_selection_committed(self, start: float, end: float) -> None:
@@ -4566,14 +4876,28 @@ class BrowserWindow(QMainWindow):
         self._selection = (start, end)
         self.audition.set_selection(self._selection)
         self._update_transport_time(start)
-        if self.autoplay_btn.isChecked() or self.audition.state == "playing":
+        is_silent = self._is_silent_video(rec)
+        is_playing = (
+            self._silent_video_state == "playing"
+            if is_silent
+            else self.audition.state == "playing"
+        )
+        if self.autoplay_btn.isChecked() or is_playing:
             self._play_file(rec, start, end_seconds=end)
+        elif is_silent:
+            self._silent_video_start = start
+            self._silent_video_end = end
+            self._silent_video_pos = start
+            self.inspector.sync_video_time(start)
 
     def _clear_selection(self) -> None:
         self._selection = None
         self.waveform.set_selection(None)
         self.audition.set_selection(None)
-        self._update_transport_time(self.audition.position_seconds)
+        if self._is_silent_video(self._current_file):
+            self._silent_video_start = 0.0
+            self._silent_video_end = None
+        self._update_transport_time(self._current_playback_pos())
 
     @Slot(float, float, bool)
     def _on_selection_drag(self, start: float, end: float, fade_5ms: bool) -> None:
@@ -4594,7 +4918,7 @@ class BrowserWindow(QMainWindow):
             )
             prune_render_dir(self._render_dir, max_files=50)
         except Exception as exc:
-            self.status_audio.setText(f"选区渲染失败: {exc}")
+            self._set_audio_temp_error(f"选区渲染失败: {exc}")
             return
         start_file_drag(self.waveform, rendered)
         self._maybe_show_reaper_copy_reminder()
@@ -4639,7 +4963,12 @@ class BrowserWindow(QMainWindow):
         if self._closing:
             return
         rec = self._current_file
-        if rec is None or self._pending_zoom is None or not rec.is_available:
+        if (
+            rec is None
+            or self._pending_zoom is None
+            or not rec.is_available
+            or self._is_silent_video(rec)
+        ):
             return
         s0, s1 = self._pending_zoom
         self._peak_gen += 1
@@ -4655,7 +4984,7 @@ class BrowserWindow(QMainWindow):
 
     @Slot(int, int, object)
     def _on_peaks_loaded(self, generation: int, file_id: int, peak_data: PeakData) -> None:
-        if generation != self._peak_gen:
+        if self._closing or generation != self._peak_gen:
             return
         if self._current_file is None or self._current_file.id != file_id:
             return
@@ -4678,7 +5007,7 @@ class BrowserWindow(QMainWindow):
 
     @Slot(int, int, str)
     def _on_peaks_failed(self, generation: int, file_id: int, message: str) -> None:
-        if generation != self._peak_gen:
+        if self._closing or generation != self._peak_gen:
             return
         if self._current_file is None or self._current_file.id != file_id:
             return
@@ -4686,6 +5015,8 @@ class BrowserWindow(QMainWindow):
 
     @Slot(int, float)
     def _on_audition_position(self, file_id: int, seconds: float) -> None:
+        if self._closing:
+            return
         if self._current_file is None or self._current_file.id != file_id:
             return
         dur = self._current_file.duration_sec
@@ -4728,6 +5059,8 @@ class BrowserWindow(QMainWindow):
 
     @Slot(str)
     def _on_audition_state(self, state: str) -> None:
+        if self._closing:
+            return
         if state == "playing" and self._current_file is not None:
             self.table_model.set_playing_file(self._current_file.id)
             self._update_play_btn_visual(True)
@@ -4745,9 +5078,20 @@ class BrowserWindow(QMainWindow):
             self.inspector.set_video_playing(False)
         self._update_device_status()
 
+    def _set_audio_temp_error(self, text: str) -> None:
+        tooltip = f"{text}\n点击打开「试听与音频」设置切换输出设备"
+        self._last_device_status_key = ("error", text, tooltip)
+        self.status_audio.setText(text)
+        self.status_audio.setToolTip(tooltip)
+        if self.status_audio.property("statusState") != "error":
+            self.status_audio.setProperty("statusState", "error")
+            self._repolish(self.status_audio)
+
     @Slot(str)
     def _on_audition_failed(self, message: str) -> None:
-        self.status_audio.setText(f"声卡异常: {message}")
+        if self._closing:
+            return
+        self._set_audio_temp_error(f"声卡异常: {message}")
 
     def _update_transport_time(self, pos_sec: float) -> None:
         dur = self._current_file.duration_sec if self._current_file is not None else 0.0
@@ -4802,17 +5146,73 @@ class BrowserWindow(QMainWindow):
         self.add_and_scan_root(Path(chosen))
 
     def add_and_scan_root(self, path: Path) -> None:
-        root = self.store.add_root(path)
+        try:
+            root = self.store.add_root(path)
+        except OSError as exc:
+            QMessageBox.warning(
+                self, "无法添加文件夹", f"无法访问路径：{path}\n{exc}"
+            )
+            return
         self.folder_tree.set_local_roots_expanded(True)
-        self.folder_tree.reload(keep_location=self._location)
+        self.folder_tree.reload(
+            keep_location=self._location, keep_target=self._active_sidebar
+        )
         self._schedule_save_settings()
         self.start_scan_root(root.id)
 
+    def _cancel_scan_for_root(self, root_id: int) -> bool:
+        th = self._scan_thread
+        if th is None or not th.is_alive():
+            return True
+        if self._scan_root_id is not None and self._scan_root_id != int(root_id):
+            return True
+        self._scan_run_token += 1
+        if self._scanner is not None:
+            self._scanner.cancel()
+        th.join(timeout=2.0)
+        if th.is_alive():
+            QMessageBox.warning(
+                self,
+                "正在扫描该目录",
+                "该根目录的后台扫描正在停止，请稍候再执行移除或重定位操作。",
+            )
+            return False
+        self.scan_pause_btn.setVisible(False)
+        self.scan_label.setText("扫描已取消")
+        self._scan_root_id = None
+        return True
+
+    def _prune_history_for_root(self, root_id: int) -> None:
+        rid = int(root_id)
+        kept: list[_NavHistoryEntry] = []
+        new_idx = self._history_idx
+        for idx, entry in enumerate(self._history):
+            matches = entry.location.root_id == rid or (
+                entry.sidebar is not None and entry.sidebar.root_id == rid
+            )
+            if matches:
+                if idx <= self._history_idx:
+                    new_idx -= 1
+                continue
+            kept.append(entry)
+        if not kept:
+            kept = [_NavHistoryEntry(TreeLocation(None, None, "", "全部素材"))]
+            new_idx = 0
+        else:
+            new_idx = max(0, min(new_idx, len(kept) - 1))
+        self._history = kept
+        self._history_idx = new_idx
+
     @Slot(int)
     def start_scan_root(self, root_id: int) -> None:
+        if self._closing:
+            return
         if self._scan_thread is not None and self._scan_thread.is_alive():
             self.scan_label.setText("已有扫描在进行中")
             return
+        self._scan_run_token += 1
+        token = self._scan_run_token
+        self._scan_root_id = int(root_id)
         scanner = LibraryScanner(self.store.db_path, include_videos=self._index_video_files)
         self._scanner = scanner
         self._scan_started_at = time.monotonic()
@@ -4820,15 +5220,28 @@ class BrowserWindow(QMainWindow):
         self.scan_pause_btn.setVisible(True)
         self.scan_label.setText("扫描启动中…")
 
+        def _emit_progress(p: ScanProgress) -> None:
+            if self._closing_event.is_set():
+                return
+            try:
+                self._scan_signals.progress.emit(p, token)
+            except RuntimeError:
+                pass
+
         def run_scan() -> None:
             try:
-                report = scanner.scan_root(
-                    root_id,
-                    on_progress=lambda p: self._scan_signals.progress.emit(p),
-                )
-                self._scan_signals.done.emit(report)
+                report = scanner.scan_root(root_id, on_progress=_emit_progress)
+                if not self._closing_event.is_set():
+                    try:
+                        self._scan_signals.done.emit(report, token)
+                    except RuntimeError:
+                        pass
             except Exception as exc:
-                self._scan_signals.failed.emit(str(exc))
+                if not self._closing_event.is_set():
+                    try:
+                        self._scan_signals.failed.emit(str(exc), token)
+                    except RuntimeError:
+                        pass
 
         self._scan_thread = threading.Thread(target=run_scan, daemon=True)
         self._scan_thread.start()
@@ -4846,25 +5259,48 @@ class BrowserWindow(QMainWindow):
 
     @Slot(int)
     def _remove_root(self, root_id: int) -> None:
+        if not self._cancel_scan_for_root(root_id):
+            return
         removed_ids = self.store.file_ids_for_root(root_id)
+        removed_set = set(removed_ids)
+        if self._current_file is not None and (
+            self._current_file.root_id == root_id
+            or self._current_file.id in removed_set
+        ):
+            self._clear_current_file(stop_playback=True)
         self.store.remove_root(root_id)
         if removed_ids:
             idx = self._ensure_ai_index()
             if idx is not None and hasattr(idx, "deactivate_file_ids"):
                 idx.deactivate_file_ids(removed_ids)
         removed_active = self._location.root_id == root_id
-        if removed_active:
+        removed_sidebar = (
+            self._active_sidebar is not None
+            and self._active_sidebar.kind == KIND_COLLECTION_FOLDER
+            and self._active_sidebar.root_id == root_id
+        )
+        if removed_sidebar:
+            self._active_sidebar = None
+        if removed_active or removed_sidebar:
             self._location = TreeLocation(None, None, "", "全部素材")
             self.path_edit.setText("全部素材")
+        self._prune_history_for_root(root_id)
+        self._update_nav_buttons()
         self.folder_tree.reload(keep_location=self._location, keep_target=self._active_sidebar)
         self._refresh_dirty_status()
         self._refresh_ai_coverage()
         if self._ai_mode and self._similar_request is None and not self.search_input.text().strip():
             self._update_ai_banner_idle()
-        self._refresh_active_view(scroll_to_top=removed_active)
+        self._refresh_active_view(scroll_to_top=removed_active or removed_sidebar)
 
-    @Slot(object)
-    def _on_scan_progress(self, p: ScanProgress) -> None:
+    @Slot(object, int)
+    def _on_scan_progress(
+        self, p: ScanProgress, run_token: int | None = None
+    ) -> None:
+        if self._closing:
+            return
+        if run_token is not None and run_token != self._scan_run_token:
+            return
         state_zh = {
             "scanning": "扫描中",
             "paused": "已暂停",
@@ -4882,8 +5318,15 @@ class BrowserWindow(QMainWindow):
             f"{state_zh}：已扫 {p.scanned:,} · 新增 {p.added:,} · 跳过 {p.skipped:,}{rate_str}{err_str}"
         )
 
-    @Slot(object)
-    def _on_scan_done(self, report: ScanReport) -> None:
+    @Slot(object, int)
+    def _on_scan_done(
+        self, report: ScanReport, run_token: int | None = None
+    ) -> None:
+        if self._closing:
+            return
+        if run_token is not None and run_token != self._scan_run_token:
+            return
+        self._scan_root_id = None
         self.scan_pause_btn.setVisible(False)
         err_str = f" · 异常 {report.errors:,}" if report.errors > 0 else ""
         self.scan_label.setText(
@@ -4900,8 +5343,15 @@ class BrowserWindow(QMainWindow):
         self._refresh_ai_coverage()
         self._refresh_active_view()
 
-    @Slot(str)
-    def _on_scan_failed(self, message: str) -> None:
+    @Slot(str, int)
+    def _on_scan_failed(
+        self, message: str, run_token: int | None = None
+    ) -> None:
+        if self._closing:
+            return
+        if run_token is not None and run_token != self._scan_run_token:
+            return
+        self._scan_root_id = None
         self.scan_pause_btn.setVisible(False)
         self.scan_label.setText(f"扫描失败：{message}")
 
@@ -5407,6 +5857,10 @@ class BrowserWindow(QMainWindow):
             return
         self._start_find_similar(rec.id, None)
 
+    @Slot(int)
+    def _on_find_similar_file(self, file_id: int) -> None:
+        self._start_find_similar(int(file_id), None)
+
     @Slot(object)
     def _on_find_similar_waveform(self, range_sec: object) -> None:
         rec = self._current_file
@@ -5436,15 +5890,15 @@ class BrowserWindow(QMainWindow):
         if not preserve_subquery:
             self._set_search_input_silently("")
             self._similar_subquery_submitted = ""
-            self._similar_base_resp = None
+        self._similar_base_resp = None
         self._similar_request = (file_id, seed_range)
         self._similar_seed_label = self._format_similar_seed_label(file_id, seed_range)
         self._pending_preserve_similar_marks = bool(preserve_subquery)
-        if self._dup_mode:
-            self._dup_mode = False
-            self.dup_banner.setVisible(False)
+        was_dup = self._leave_duplicate_mode_silently(
+            target_layout=None, restore_location_ui=True
+        )
         self._update_search_placeholder()
-        self._apply_col_layout("ai")
+        self._apply_col_layout("ai", snapshot_previous=not was_dup)
         self.ai_banner.setVisible(True)
         self.ai_load_more_btn.setVisible(False)
         self.exclude_same_pkg_btn.setVisible(True)
@@ -5564,7 +6018,7 @@ class BrowserWindow(QMainWindow):
 
     @Slot(int, object)
     def _on_ai_search_finished(self, generation: int, resp: Any) -> None:
-        if generation != self._ai_search_gen:
+        if self._closing or generation != self._ai_search_gen:
             return
         should_scroll_top = self._pending_ai_scroll_top
         self._pending_ai_scroll_top = False
@@ -5644,10 +6098,11 @@ class BrowserWindow(QMainWindow):
             self.table_view.scrollToTop()
 
         count = len(resp.records)
-        if self.search_input.text().strip():
-            self._db_worker.enqueue_search_history(
-                self.search_input.text().strip(), "ai", count
-            )
+        if count == 0 and self._current_file is not None:
+            self._clear_current_file(stop_playback=True)
+        hist_q = str(getattr(resp, "query_text", "") or "").strip()
+        if hist_q:
+            self._db_worker.enqueue_search_history(hist_q, "ai", count)
         has_more = bool(getattr(resp, "has_more", False)) and count < 5000
         self.ai_load_more_btn.setVisible(has_more)
         self.count_label.setText(f"{count:,}+ 条" if has_more else f"{count:,} 条")
@@ -5725,11 +6180,22 @@ class BrowserWindow(QMainWindow):
     @Slot()
     def _record_keyword_history(self) -> None:
         if self._ai_mode or self._dup_mode or self._similar_request is not None:
+            self._pending_keyword_history_query = None
             return
         q = self.search_input.text().strip()
         if not q:
+            self._pending_keyword_history_query = None
             return
-        self._db_worker.enqueue_search_history(q, "keyword", self.table_model.rowCount())
+        if (
+            self._last_finished_query_gen == self._query_gen
+            and self._last_finished_query_text == q
+        ):
+            self._pending_keyword_history_query = None
+            self._db_worker.enqueue_search_history(
+                q, "keyword", self._last_finished_query_total
+            )
+        else:
+            self._pending_keyword_history_query = q
 
     @Slot()
     def _show_history_menu(self) -> None:
@@ -5772,14 +6238,18 @@ class BrowserWindow(QMainWindow):
     def _apply_history_entry(self, entry: Any) -> None:
         self._leave_similar_for_navigation()
         if entry.mode == "ai" and not self._ai_mode:
-            self._set_search_mode(True)
+            self._set_search_mode(True, dispatch=False)
         elif entry.mode == "keyword" and self._ai_mode:
-            self._set_search_mode(False)
-        self.search_input.setText(entry.query)
+            self._set_search_mode(False, dispatch=False)
+        elif self._dup_mode:
+            self._leave_duplicate_mode_silently(
+                target_layout="ai" if self._ai_mode else "keyword",
+                restore_location_ui=True,
+            )
+        self._set_search_input_silently(entry.query)
         if entry.mode == "ai":
             self._dispatch_ai_search()
         else:
-            self._search_timer.stop()
             self._dispatch_query()
 
     @Slot(int)
@@ -5913,12 +6383,19 @@ class BrowserWindow(QMainWindow):
 
     @Slot()
     def _on_import_reaper_shortcuts(self, *, reaper_dir: Path | None = None) -> None:
-        ini_path = default_reaper_ini_path(reaper_dir)
+        resolved_dir = (
+            reaper_dir if reaper_dir is not None else self._resolved_reaper_dir()
+        )
+        ini_path = default_reaper_ini_path(resolved_dir)
         dlg = ReaperShortcutsImportDialog(self.store, ini_path=ini_path, parent=self)
-        if dlg.exec() != QDialog.DialogCode.Accepted or dlg.import_report is None:
-            return
-        report = dlg.import_report
-        if dlg.collapse_after_import() and report.imported_collection_ids:
+        try:
+            if dlg.exec() != QDialog.DialogCode.Accepted or dlg.import_report is None:
+                return
+            report = dlg.import_report
+            should_collapse = dlg.collapse_after_import()
+        finally:
+            dlg.deleteLater()
+        if should_collapse and report.imported_collection_ids:
             collapsed = set(self.folder_tree.collapsed_collection_ids())
             collapsed.update(int(cid) for cid in report.imported_collection_ids)
             self.folder_tree.set_collapsed_collection_ids(sorted(collapsed))
@@ -5935,7 +6412,11 @@ class BrowserWindow(QMainWindow):
         name, ok = QInputDialog.getText(self, "新建合集", "合集名称：")
         if not ok or not name.strip():
             return
-        coll = self.store.create_collection(name.strip())
+        try:
+            coll = self.store.create_collection(name.strip())
+        except (ValueError, sqlite3.IntegrityError) as exc:
+            QMessageBox.warning(self, "无法创建合集", str(exc))
+            return
         self.folder_tree.reload(keep_location=self._location, keep_target=self._active_sidebar)
         self.statusBar().showMessage(f"已创建合集：{coll.name}", 2500)
 
@@ -5948,21 +6429,104 @@ class BrowserWindow(QMainWindow):
         name, ok = QInputDialog.getText(self, "重命名合集", "新的合集名称：", text=old.name)
         if not ok or not name.strip():
             return
-        self.store.rename_collection(collection_id, name.strip())
+        new_name = name.strip()
+        try:
+            self.store.rename_collection(collection_id, new_name)
+        except (ValueError, sqlite3.IntegrityError) as exc:
+            QMessageBox.warning(self, "无法重命名合集", str(exc))
+            return
+        if (
+            self._active_sidebar is not None
+            and self._active_sidebar.kind == KIND_COLLECTION
+            and self._active_sidebar.collection_id == collection_id
+        ):
+            self._active_sidebar = replace(
+                self._active_sidebar, display_path=new_name
+            )
+            self._location = TreeLocation(None, None, "", new_name)
+            self.path_edit.setText(new_name)
+        updated_hist: list[_NavHistoryEntry] = []
+        for entry in self._history:
+            if (
+                entry.sidebar is not None
+                and entry.sidebar.kind == KIND_COLLECTION
+                and entry.sidebar.collection_id == collection_id
+            ):
+                updated_hist.append(
+                    _NavHistoryEntry(
+                        TreeLocation(None, None, "", new_name),
+                        sidebar=replace(entry.sidebar, display_path=new_name),
+                    )
+                )
+            else:
+                updated_hist.append(entry)
+        self._history = updated_hist
+        self._update_nav_buttons()
         self.folder_tree.reload(keep_location=self._location, keep_target=self._active_sidebar)
 
     @Slot(int)
     def _on_delete_collection(self, collection_id: int) -> None:
         self.store.delete_collection(collection_id)
-        if self._active_sidebar is not None and self._active_sidebar.collection_id == collection_id:
+        was_active = (
+            self._active_sidebar is not None
+            and self._active_sidebar.collection_id == collection_id
+        )
+        if was_active:
+            was_coll_root = (
+                self._active_sidebar is not None
+                and self._active_sidebar.kind == KIND_COLLECTION
+            )
             self._active_sidebar = None
+            if was_coll_root or self._location.root_id is None:
+                self._location = TreeLocation(None, None, "", "全部素材")
             self.path_edit.setText(self._location.display_path)
-            self._refresh_active_view(scroll_to_top=True)
+        kept: list[_NavHistoryEntry] = []
+        new_idx = self._history_idx
+        for idx, entry in enumerate(self._history):
+            if (
+                entry.sidebar is not None
+                and entry.sidebar.collection_id == collection_id
+            ):
+                if idx <= self._history_idx:
+                    new_idx -= 1
+                continue
+            kept.append(entry)
+        if not kept:
+            kept = [_NavHistoryEntry(TreeLocation(None, None, "", "全部素材"))]
+            new_idx = 0
+        else:
+            new_idx = max(0, min(new_idx, len(kept) - 1))
+        self._history = kept
+        self._history_idx = new_idx
+        self._update_nav_buttons()
         self.folder_tree.reload(keep_location=self._location, keep_target=self._active_sidebar)
+        if was_active:
+            self._refresh_active_view(scroll_to_top=True)
 
     @Slot(int)
     def _on_remove_collection_folder(self, entry_id: int) -> None:
+        removed_from_active = False
+        if (
+            self._active_sidebar is not None
+            and self._active_sidebar.kind == KIND_COLLECTION_FOLDER
+            and self._active_sidebar.collection_id is not None
+        ):
+            for cf in self.store.list_collection_folders(
+                int(self._active_sidebar.collection_id)
+            ):
+                if cf.id == int(entry_id):
+                    removed_from_active = True
+                    break
         self.store.remove_folder_from_collection(entry_id)
+        if removed_from_active and self._active_sidebar is not None:
+            still_covered = self._collection_covers_location(
+                self._active_sidebar.collection_id,
+                self._location.root_id,
+                self._location.folder_rel_path,
+            )
+            if not still_covered:
+                self._active_sidebar = None
+                self._update_nav_buttons()
         self.folder_tree.reload(keep_location=self._location, keep_target=self._active_sidebar)
         self._refresh_dirty_status()
         self._refresh_active_view()
@@ -5981,6 +6545,26 @@ class BrowserWindow(QMainWindow):
     def _on_collection_folder_moved(
         self, entry_id: int, target_collection_id: int, target_index: int
     ) -> None:
+        was_active_mount = False
+        if (
+            self._active_sidebar is not None
+            and self._active_sidebar.kind == KIND_COLLECTION_FOLDER
+            and self._active_sidebar.collection_id is not None
+        ):
+            cur_rel = str(self._active_sidebar.folder_rel_path or "").strip("/").casefold()
+            for cf in self.store.list_collection_folders(
+                int(self._active_sidebar.collection_id)
+            ):
+                if cf.id == int(entry_id):
+                    cf_rel = str(cf.folder_rel_path or "").strip("/").casefold()
+                    if cf.root_id == self._active_sidebar.root_id and (
+                        not cf_rel
+                        or cur_rel == cf_rel
+                        or cur_rel.startswith(cf_rel + "/")
+                    ):
+                        was_active_mount = True
+                    break
+
         moved = self.store.move_or_reorder_collection_folder(
             int(entry_id), int(target_collection_id), int(target_index)
         )
@@ -5993,30 +6577,19 @@ class BrowserWindow(QMainWindow):
             self.folder_tree.set_collapsed_collection_ids(collapsed)
 
         if (
-            self._active_sidebar is not None
+            was_active_mount
+            and self._active_sidebar is not None
             and self._active_sidebar.kind == KIND_COLLECTION_FOLDER
         ):
             target_cfs = self.store.list_collection_folders(int(target_collection_id))
             matched = next(
-                (
-                    cf
-                    for cf in target_cfs
-                    if cf.id == int(entry_id)
-                    or (
-                        cf.root_id == self._active_sidebar.root_id
-                        and cf.folder_rel_path == self._active_sidebar.folder_rel_path
-                    )
-                ),
+                (cf for cf in target_cfs if cf.id == int(entry_id)),
                 None,
             )
             if matched is not None:
-                self._active_sidebar = SidebarViewTarget(
-                    kind=KIND_COLLECTION_FOLDER,
+                self._active_sidebar = replace(
+                    self._active_sidebar,
                     collection_id=matched.collection_id,
-                    root_id=matched.root_id,
-                    folder_id=matched.folder_id,
-                    folder_rel_path=matched.folder_rel_path,
-                    display_path=self._active_sidebar.display_path,
                 )
 
         self.folder_tree.reload(keep_location=self._location, keep_target=self._active_sidebar)
@@ -6078,18 +6651,39 @@ class BrowserWindow(QMainWindow):
 
     @Slot(int, list)
     def _on_urls_dropped_on_collection(self, coll_id: int, paths: list[str]) -> None:
-        resolved_targets = {str(Path(p).resolve()).lower() for p in paths}
-        by_path = {
-            str(r.full_path.resolve()).lower(): r.id for r in self.table_view.selected_records()
-        }
-        matched_ids = [by_path[k] for k in resolved_targets if k in by_path]
+        raw_paths = [str(p) for p in paths if str(p or "").strip()]
+        if not raw_paths:
+            return
+        resolved_targets: set[str] = set()
+        for p in raw_paths:
+            try:
+                resolved_targets.add(str(Path(p).resolve()).casefold())
+            except (OSError, ValueError):
+                try:
+                    resolved_targets.add(
+                        os.path.normcase(os.path.abspath(p)).casefold()
+                    )
+                except (OSError, ValueError):
+                    continue
+        by_path: dict[str, int] = {}
+        for r in self.table_view.selected_records():
+            try:
+                key = str(r.full_path.resolve()).casefold()
+            except (OSError, ValueError):
+                key = os.path.normcase(str(r.full_path)).casefold()
+            by_path[key] = r.id
+        matched_ids: list[int] = []
+        seen_ids: set[int] = set()
+        for key in resolved_targets:
+            fid = by_path.get(key)
+            if fid is not None and fid not in seen_ids:
+                seen_ids.add(fid)
+                matched_ids.append(fid)
         if len(matched_ids) < len(resolved_targets):
-            for idx in range(self.table_model.rowCount()):
-                rec = self.table_model.peek_record_at(idx)
-                if rec is not None:
-                    key = str(rec.full_path.resolve()).lower()
-                    if key in resolved_targets and rec.id not in matched_ids:
-                        matched_ids.append(rec.id)
+            for fid in self.store.resolve_file_ids_by_paths(raw_paths):
+                if fid not in seen_ids:
+                    seen_ids.add(fid)
+                    matched_ids.append(fid)
         if matched_ids:
             self._on_files_dropped_on_collection(coll_id, matched_ids)
 
@@ -6104,6 +6698,36 @@ class BrowserWindow(QMainWindow):
         self._refresh_active_view()
 
     # -- Duplicate Finder (Read-Only Safe) ---------------------------------
+    def _leave_duplicate_mode_silently(
+        self,
+        *,
+        target_layout: str | None = None,
+        restore_location_ui: bool = True,
+    ) -> bool:
+        if not self._dup_mode:
+            return False
+        self._dup_mode = False
+        self.dup_banner.setVisible(False)
+        if (
+            self._active_sidebar is not None
+            and self._active_sidebar.kind == KIND_DUPLICATES
+        ):
+            self._active_sidebar = None
+            if (
+                self._location.root_id is None
+                and self._location.display_path == "重复文件"
+            ):
+                self._location = TreeLocation(None, None, "", "全部素材")
+            if restore_location_ui:
+                self.folder_tree.select_location(
+                    self._location.root_id, self._location.folder_id
+                )
+                self.path_edit.setText(self._location.display_path)
+                self._update_nav_buttons()
+        if target_layout is not None:
+            self._apply_col_layout(target_layout, snapshot_previous=False)
+        return True
+
     def _enter_duplicate_mode(self) -> None:
         if not self._dup_mode and self._settings_ready:
             self._snapshot_current_col_layout(self._active_col_layout_mode)
@@ -6114,6 +6738,7 @@ class BrowserWindow(QMainWindow):
         self._similar_subquery_submitted = ""
         self._pre_similar_snapshot = None
         self._pending_preserve_similar_marks = False
+        self._query_gen += 1
         self._ai_search_gen += 1
         self._pending_ai_scroll_top = False
         self._pending_query_scroll_top = False
@@ -6130,15 +6755,13 @@ class BrowserWindow(QMainWindow):
 
     @Slot()
     def _exit_duplicate_mode(self) -> None:
-        self._dup_mode = False
-        self.dup_banner.setVisible(False)
-        if self._active_sidebar is not None and self._active_sidebar.kind == KIND_DUPLICATES:
-            self._active_sidebar = None
-            self.folder_tree.select_location(self._location.root_id, self._location.folder_id)
-            self.path_edit.setText(self._location.display_path)
-        self._apply_col_layout(
-            "ai" if (self._ai_mode or self._similar_request is not None) else "keyword",
-            snapshot_previous=False,
+        target_layout = (
+            "ai"
+            if (self._ai_mode or self._similar_request is not None)
+            else "keyword"
+        )
+        self._leave_duplicate_mode_silently(
+            target_layout=target_layout, restore_location_ui=True
         )
         self._refresh_active_view(scroll_to_top=True)
 
@@ -6155,8 +6778,11 @@ class BrowserWindow(QMainWindow):
     def _load_duplicate_table(self, *, scroll_to_top: bool = False) -> None:
         rows = self.store.list_duplicate_rows(mode=self._dup_scan_mode, include_hidden=True)
         self.table_model.apply_duplicate_results(rows)
+        self._sync_sort_indicator("hit_reason", True)
         if scroll_to_top:
             self.table_view.scrollToTop()
+        if not rows and self._current_file is not None:
+            self._clear_current_file(stop_playback=True)
         groups, _tot, redundant, wasted = self.store.duplicate_summary(mode=self._dup_scan_mode)
         self.count_label.setText(f"{len(rows):,} 条")
         self.status_view.setText(f"重复项: {groups:,} 组 / {len(rows):,} 条")
@@ -6173,6 +6799,8 @@ class BrowserWindow(QMainWindow):
 
     @Slot()
     def _toggle_duplicate_scan(self) -> None:
+        if self._closing:
+            return
         if self._dup_thread is not None and self._dup_thread.is_alive():
             if self._dup_scanner is not None:
                 if self._dup_scanner.is_paused:
@@ -6183,25 +6811,47 @@ class BrowserWindow(QMainWindow):
                     self.dup_scan_btn.setText("继续查重")
             return
 
+        self._dup_run_token += 1
+        token = self._dup_run_token
         scanner = DuplicateScanner(self.store.db_path)
         self._dup_scanner = scanner
         mode = self._dup_scan_mode
         self.dup_scan_btn.setText("暂停查重")
         self.dup_banner_label.setText("正在后台执行只读查重扫描…")
 
+        def _emit_dup_progress(p: DuplicateProgress) -> None:
+            if self._closing_event.is_set():
+                return
+            try:
+                self._dup_signals.progress.emit(p, token)
+            except RuntimeError:
+                pass
+
         def run_dup() -> None:
             try:
-                rep = scanner.scan(mode=mode, on_progress=lambda p: self._dup_signals.progress.emit(p))
-                self._dup_signals.done.emit(rep)
+                rep = scanner.scan(mode=mode, on_progress=_emit_dup_progress)
+                if not self._closing_event.is_set():
+                    try:
+                        self._dup_signals.done.emit(rep, token)
+                    except RuntimeError:
+                        pass
             except Exception as exc:
-                self._dup_signals.failed.emit(str(exc))
+                if not self._closing_event.is_set():
+                    try:
+                        self._dup_signals.failed.emit(str(exc), token)
+                    except RuntimeError:
+                        pass
 
         self._dup_thread = threading.Thread(target=run_dup, daemon=True)
         self._dup_thread.start()
 
-    @Slot(object)
-    def _on_dup_scan_progress(self, p: DuplicateProgress) -> None:
-        if not self._dup_mode:
+    @Slot(object, int)
+    def _on_dup_scan_progress(
+        self, p: DuplicateProgress, run_token: int | None = None
+    ) -> None:
+        if self._closing or not self._dup_mode:
+            return
+        if run_token is not None and run_token != self._dup_run_token:
             return
         if p.stage == "paused":
             self.dup_banner_label.setText(p.message or "查重已暂停")
@@ -6210,8 +6860,14 @@ class BrowserWindow(QMainWindow):
             f"查重中：{p.scanned:,}/{p.total:,} · 发现 {p.groups_found:,} 组"
         )
 
-    @Slot(object)
-    def _on_dup_scan_done(self, report: DuplicateScanReport) -> None:
+    @Slot(object, int)
+    def _on_dup_scan_done(
+        self, report: DuplicateScanReport, run_token: int | None = None
+    ) -> None:
+        if self._closing:
+            return
+        if run_token is not None and run_token != self._dup_run_token:
+            return
         self.dup_scan_btn.setText("开始查重")
         self.folder_tree.refresh_quick_counts()
         if self._dup_mode:
@@ -6222,8 +6878,14 @@ class BrowserWindow(QMainWindow):
             4500,
         )
 
-    @Slot(str)
-    def _on_dup_scan_failed(self, message: str) -> None:
+    @Slot(str, int)
+    def _on_dup_scan_failed(
+        self, message: str, run_token: int | None = None
+    ) -> None:
+        if self._closing:
+            return
+        if run_token is not None and run_token != self._dup_run_token:
+            return
         self.dup_scan_btn.setText("开始查重")
         self.dup_banner_label.setText(f"查重失败：{message}")
 
@@ -6346,6 +7008,20 @@ class BrowserWindow(QMainWindow):
             )
             self._refresh_active_view()
 
+    def _refresh_current_file_after_relocate(self, root_id: int) -> None:
+        if self._current_file is None or self._current_file.root_id != root_id:
+            return
+        fresh = self.store.get_file(self._current_file.id)
+        if fresh is None:
+            self._clear_current_file(stop_playback=True)
+            return
+        self._current_file = fresh
+        self.inspector.show_file(
+            fresh,
+            self.store.get_metadata_fields(fresh.id),
+            ai_hit=self.table_model.ai_hit_for(fresh.id),
+        )
+
     @Slot(int)
     def _on_relocate_root(self, root_id: int) -> None:
         root = self.store.get_root(root_id)
@@ -6358,21 +7034,59 @@ class BrowserWindow(QMainWindow):
         )
         if not chosen:
             return
+        if not self._cancel_scan_for_root(root_id):
+            return
         try:
             updated = self.store.relocate_root(root_id, Path(chosen))
         except (ValueError, FileNotFoundError) as exc:
             QMessageBox.warning(self, "重定位失败", str(exc))
             return
         if self._location.root_id == root_id:
-            disp = (
-                str(Path(updated.path) / Path(self._location.folder_rel_path))
-                if self._location.folder_rel_path
-                else str(updated.path)
-            )
+            disp = self._physical_display_path(root_id, self._location.folder_rel_path)
             self._location = TreeLocation(
-                root_id, self._location.folder_id, self._location.folder_rel_path, disp
+                root_id,
+                self._location.folder_id,
+                self._location.folder_rel_path,
+                disp,
             )
             self.path_edit.setText(disp)
+        if (
+            self._active_sidebar is not None
+            and self._active_sidebar.kind == KIND_COLLECTION_FOLDER
+            and self._active_sidebar.root_id == root_id
+        ):
+            sb_disp = self._physical_display_path(
+                root_id, self._active_sidebar.folder_rel_path
+            )
+            self._active_sidebar = replace(
+                self._active_sidebar, display_path=sb_disp
+            )
+        updated_hist: list[_NavHistoryEntry] = []
+        for entry in self._history:
+            loc = entry.location
+            sb = entry.sidebar
+            if loc.root_id == root_id:
+                loc = TreeLocation(
+                    root_id,
+                    loc.folder_id,
+                    loc.folder_rel_path,
+                    self._physical_display_path(root_id, loc.folder_rel_path),
+                )
+            if (
+                sb is not None
+                and sb.kind == KIND_COLLECTION_FOLDER
+                and sb.root_id == root_id
+            ):
+                sb = replace(
+                    sb,
+                    display_path=self._physical_display_path(
+                        root_id, sb.folder_rel_path
+                    ),
+                )
+            updated_hist.append(_NavHistoryEntry(loc, sidebar=sb))
+        self._history = updated_hist
+        self._refresh_current_file_after_relocate(root_id)
+        self._update_nav_buttons()
         self.folder_tree.reload(keep_location=self._location, keep_target=self._active_sidebar)
         self._refresh_dirty_status()
         self._refresh_active_view()
@@ -6384,6 +7098,7 @@ class BrowserWindow(QMainWindow):
         folder = self.store.get_folder(folder_id)
         if root is None or folder is None:
             return
+        old_rel = str(folder.rel_path or "").strip("/")
         old_full = Path(root.path) / Path(folder.rel_path)
         start_dir = str(
             old_full.parent
@@ -6397,6 +7112,8 @@ class BrowserWindow(QMainWindow):
         )
         if not chosen:
             return
+        if not self._cancel_scan_for_root(root_id):
+            return
         try:
             new_rid, new_fid, new_rel, new_disp = self.store.relocate_folder(
                 root_id, folder_id, Path(chosen)
@@ -6404,9 +7121,75 @@ class BrowserWindow(QMainWindow):
         except (ValueError, FileNotFoundError) as exc:
             QMessageBox.warning(self, "重定位失败", str(exc))
             return
-        if self._location.root_id == root_id and self._location.folder_id == folder_id:
-            self._location = TreeLocation(new_rid, new_fid, new_rel, new_disp)
-            self.path_edit.setText(new_disp)
+
+        folder_map = self.store.list_all_folder_paths(new_rid)
+        old_cf = old_rel.casefold()
+
+        def _remap(
+            cur_rid: int | None, cur_fid: int | None, cur_rel: str
+        ) -> tuple[int, int | None, str, str] | None:
+            if cur_rid != root_id:
+                return None
+            cur_clean = str(cur_rel or "").strip("/")
+            cur_cf = cur_clean.casefold()
+            if cur_fid == folder_id or (old_cf and cur_cf == old_cf):
+                return new_rid, new_fid, new_rel, new_disp
+            if old_cf and cur_cf.startswith(old_cf + "/"):
+                suffix = cur_clean[len(old_rel) + 1 :]
+                mapped_rel = f"{new_rel}/{suffix}" if new_rel else suffix
+                hit = folder_map.get(mapped_rel.casefold())
+                mapped_fid = hit[0] if hit is not None else None
+                exact_rel = hit[1] if hit is not None else mapped_rel
+                mapped_disp = self._physical_display_path(new_rid, exact_rel)
+                return new_rid, mapped_fid, exact_rel, mapped_disp
+            return None
+
+        mapped_loc = _remap(
+            self._location.root_id,
+            self._location.folder_id,
+            self._location.folder_rel_path,
+        )
+        if mapped_loc is not None:
+            self._location = TreeLocation(*mapped_loc)
+            self.path_edit.setText(mapped_loc[3])
+        if (
+            self._active_sidebar is not None
+            and self._active_sidebar.kind == KIND_COLLECTION_FOLDER
+        ):
+            mapped_sb = _remap(
+                self._active_sidebar.root_id,
+                self._active_sidebar.folder_id,
+                self._active_sidebar.folder_rel_path,
+            )
+            if mapped_sb is not None:
+                self._active_sidebar = replace(
+                    self._active_sidebar,
+                    root_id=mapped_sb[0],
+                    folder_id=mapped_sb[1],
+                    folder_rel_path=mapped_sb[2],
+                    display_path=mapped_sb[3],
+                )
+        updated_hist: list[_NavHistoryEntry] = []
+        for entry in self._history:
+            loc = entry.location
+            sb = entry.sidebar
+            ml = _remap(loc.root_id, loc.folder_id, loc.folder_rel_path)
+            if ml is not None:
+                loc = TreeLocation(*ml)
+            if sb is not None and sb.kind == KIND_COLLECTION_FOLDER:
+                ms = _remap(sb.root_id, sb.folder_id, sb.folder_rel_path)
+                if ms is not None:
+                    sb = replace(
+                        sb,
+                        root_id=ms[0],
+                        folder_id=ms[1],
+                        folder_rel_path=ms[2],
+                        display_path=ms[3],
+                    )
+            updated_hist.append(_NavHistoryEntry(loc, sidebar=sb))
+        self._history = updated_hist
+        self._refresh_current_file_after_relocate(root_id)
+        self._update_nav_buttons()
         self.folder_tree.reload(keep_location=self._location, keep_target=self._active_sidebar)
         self._refresh_dirty_status()
         self._refresh_active_view()
@@ -6423,6 +7206,8 @@ class BrowserWindow(QMainWindow):
 
     @Slot()
     def _toggle_ai_indexing(self) -> None:
+        if self._closing:
+            return
         if self._ai_index_thread is not None and self._ai_index_thread.is_alive():
             if self._ai_indexer is not None:
                 if self._ai_indexer.is_paused:
@@ -6435,6 +7220,8 @@ class BrowserWindow(QMainWindow):
 
         from audiosearch.ai.indexer import VectorIndexer
 
+        self._ai_index_run_token += 1
+        token = self._ai_index_run_token
         self._ai_warmup_timer.stop()
         self._ai_warmup_cancel.set()
         self._ai_worker.cancel_warmup()
@@ -6447,10 +7234,22 @@ class BrowserWindow(QMainWindow):
         self.ai_index_btn.setText("暂停建库")
         self.status_ai.setText("AI 建库启动中…")
 
+        def _emit_idx_progress(p: Any) -> None:
+            if self._closing_event.is_set():
+                return
+            try:
+                self._ai_index_signals.progress.emit(p, token)
+            except RuntimeError:
+                pass
+
         def run_index() -> None:
             try:
-                report = indexer.run(on_progress=lambda p: self._ai_index_signals.progress.emit(p))
-                self._ai_index_signals.done.emit(report)
+                report = indexer.run(on_progress=_emit_idx_progress)
+                if not self._closing_event.is_set():
+                    try:
+                        self._ai_index_signals.done.emit(report, token)
+                    except RuntimeError:
+                        pass
             except Exception as exc:
                 try:
                     import traceback
@@ -6464,14 +7263,22 @@ class BrowserWindow(QMainWindow):
                         traceback.print_exception(type(exc), exc, exc.__traceback__, file=fh)
                 except OSError:
                     pass
-                self._ai_index_signals.failed.emit(str(exc))
+                if not self._closing_event.is_set():
+                    try:
+                        self._ai_index_signals.failed.emit(str(exc), token)
+                    except RuntimeError:
+                        pass
 
         self._ai_index_thread = threading.Thread(target=run_index, daemon=True)
         self._ai_index_thread.start()
 
-    @Slot(object)
-    def _on_ai_index_progress(self, p: Any) -> None:
+    @Slot(object, int)
+    def _on_ai_index_progress(
+        self, p: Any, run_token: int | None = None
+    ) -> None:
         if self._closing:
+            return
+        if run_token is not None and run_token != self._ai_index_run_token:
             return
         total = max(1, 2 * int(p.total_files))
         pct = min(100, int(round(((p.text_done + p.audio_done) / total) * 100.0)))
@@ -6483,9 +7290,13 @@ class BrowserWindow(QMainWindow):
             f"AI 建库中 {pct}% (文本 {p.text_done:,}/{p.total_files:,} · 声波 {p.audio_done:,}/{p.total_files:,}{rate})"
         )
 
-    @Slot(object)
-    def _on_ai_index_done(self, report: Any) -> None:
+    @Slot(object, int)
+    def _on_ai_index_done(
+        self, report: Any, run_token: int | None = None
+    ) -> None:
         if self._closing:
+            return
+        if run_token is not None and run_token != self._ai_index_run_token:
             return
         self.ai_index_btn.setText("AI 建库")
         self._refresh_ai_coverage()
@@ -6496,9 +7307,13 @@ class BrowserWindow(QMainWindow):
             4500,
         )
 
-    @Slot(str)
-    def _on_ai_index_failed(self, message: str) -> None:
+    @Slot(str, int)
+    def _on_ai_index_failed(
+        self, message: str, run_token: int | None = None
+    ) -> None:
         if self._closing:
+            return
+        if run_token is not None and run_token != self._ai_index_run_token:
             return
         self.ai_index_btn.setText("AI 建库")
         lines = [line.strip() for line in str(message).splitlines() if line.strip()]
@@ -6540,6 +7355,12 @@ class BrowserWindow(QMainWindow):
                 self.title_bar.set_maximized(self.isMaximized())
             if getattr(self, "_settings_ready", False):
                 self._schedule_save_settings()
+
+    def _register_background_thread(self, thread: threading.Thread) -> None:
+        self._external_worker_threads = [
+            th for th in self._external_worker_threads if th.is_alive()
+        ]
+        self._external_worker_threads.append(thread)
 
     # -- Shutdown ----------------------------------------------------------
     def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
@@ -6633,6 +7454,7 @@ class BrowserWindow(QMainWindow):
             self._ai_index_thread,
             self._ai_prune_thread,
             self._update_thread,
+            *self._external_worker_threads,
             agent_ipc_thread,
         ]
         seen_threads: set[int] = set()
@@ -6723,17 +7545,22 @@ class BrowserWindow(QMainWindow):
 
     @Slot(list)
     def _on_edit_metadata_requested(self, file_ids: list[int]) -> None:
-        ids = [int(x) for x in file_ids]
+        ids = self.store.filter_non_video_file_ids([int(x) for x in file_ids])
         if not ids:
+            self.statusBar().showMessage("视频文件暂不支持元数据编辑", 3000)
             return
         dlg = MetadataEditorDialog(self.store, ids, parent=self)
         dlg.metadataSaved.connect(lambda changed: self._refresh_after_metadata_change(changed))
-        dlg.exec()
+        try:
+            dlg.exec()
+        finally:
+            dlg.deleteLater()
 
     @Slot(list)
     def _on_parse_ucs_requested(self, file_ids: list[int]) -> None:
-        ids = [int(x) for x in file_ids]
+        ids = self.store.filter_non_video_file_ids([int(x) for x in file_ids])
         if not ids:
+            self.statusBar().showMessage("视频文件暂不支持 UCS 元数据解析", 3000)
             return
         recs = self.store.get_files_by_ids(ids)
         updated: list[int] = []
@@ -6787,7 +7614,7 @@ class BrowserWindow(QMainWindow):
 
     @Slot(list)
     def _on_write_back_requested(self, file_ids: list[int]) -> None:
-        ids = [int(x) for x in file_ids]
+        ids = self.store.filter_non_video_file_ids([int(x) for x in file_ids])
         if not ids:
             self.statusBar().showMessage("所选文件无待写回修改", 3500)
             return
@@ -6803,26 +7630,36 @@ class BrowserWindow(QMainWindow):
             self.store,
             file_ids,
             before_disk_write=self._prepare_files_for_disk_write,
+            async_preview=True,
+            on_worker_started=self._register_background_thread,
             parent=self,
         )
         dlg.libraryChanged.connect(lambda: self._refresh_after_metadata_change(None))
-        dlg.exec()
+        try:
+            dlg.exec()
+        finally:
+            dlg.deleteLater()
 
     # -- R5b: AI Enrichment, Batch Rename & CSV Tools ----------------------
     @Slot(object, object)
     def _on_custom_ai_done(self, callback: Any, result: Any) -> None:
+        if self._closing:
+            return
         if callable(callback):
             callback(result)
 
     @Slot(object, str)
     def _on_custom_ai_failed(self, callback: Any, message: str) -> None:
+        if self._closing:
+            return
         if callable(callback):
             callback(message)
 
     @Slot(list)
     def _on_ai_enrich_requested(self, file_ids: list[int]) -> None:
-        ids = [int(x) for x in file_ids]
+        ids = self.store.filter_non_video_file_ids([int(x) for x in file_ids])
         if not ids:
+            self.statusBar().showMessage("视频文件暂不支持 AI 元数据增强", 3000)
             return
         idx = self._ensure_ai_index()
         dlg = AiEnrichDialog(
@@ -6831,10 +7668,14 @@ class BrowserWindow(QMainWindow):
             run_ai_job=self._ai_worker.run_custom,
             ai_index=idx,
             ai_engine_provider=self._ensure_ai_engine,
+            parent_cancel_event=self._closing_event,
             parent=self,
         )
         dlg.metadataSaved.connect(lambda changed: self._refresh_after_metadata_change(changed))
-        dlg.exec()
+        try:
+            dlg.exec()
+        finally:
+            dlg.deleteLater()
 
     @Slot(list)
     def _on_batch_rename_requested(self, file_ids: list[int]) -> None:
@@ -6848,26 +7689,45 @@ class BrowserWindow(QMainWindow):
             parent=self,
         )
         dlg.libraryChanged.connect(lambda: self._refresh_after_metadata_change(None))
-        dlg.exec()
+        try:
+            dlg.exec()
+        finally:
+            dlg.deleteLater()
 
     @Slot(list)
     def _on_csv_metadata_requested(self, file_ids: list[int]) -> None:
         ids = [int(x) for x in file_ids]
         dlg = CsvMetadataDialog(self.store, ids, parent=self)
         dlg.libraryChanged.connect(lambda: self._refresh_after_metadata_change(None))
-        dlg.exec()
+        try:
+            dlg.exec()
+        finally:
+            dlg.deleteLater()
 
 
 def _fmt_clock(seconds: float) -> str:
-    seconds = max(0.0, seconds)
-    mins, rem = divmod(seconds, 60.0)
-    return f"{int(mins)}:{rem:06.3f}"
+    try:
+        val = float(seconds)
+    except (TypeError, ValueError):
+        return "0:00.000"
+    if not math.isfinite(val) or val <= 0.0:
+        return "0:00.000"
+    total_ms = int(round(val * 1000.0))
+    total_sec, ms = divmod(total_ms, 1000)
+    mins, sec = divmod(total_sec, 60)
+    return f"{mins}:{sec:02d}.{ms:03d}"
 
 
 def _fmt_short_clock(seconds: float) -> str:
-    seconds = max(0.0, seconds)
-    mins, rem = divmod(seconds, 60.0)
-    return f"{int(mins)}:{int(rem):02d}"
+    try:
+        val = float(seconds)
+    except (TypeError, ValueError):
+        return "0:00"
+    if not math.isfinite(val) or val <= 0.0:
+        return "0:00"
+    total_sec = int(round(val))
+    mins, sec = divmod(total_sec, 60)
+    return f"{mins}:{sec:02d}"
 
 
 def create_app(argv: list[str] | None = None) -> QApplication:

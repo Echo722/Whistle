@@ -176,7 +176,7 @@ class MetadataEditorDialog(QDialog):
 
         for spec in EDITABLE_FIELDS:
             cur_val, _src, _dirty = canonical.get(spec.key, ("", "embedded", False))
-            self._single_initial[spec.key] = cur_val
+            self._single_initial[spec.key] = cur_val.strip()
             if spec.multiline:
                 w: QWidget = QPlainTextEdit()
                 w.setPlainText(cur_val)
@@ -313,7 +313,12 @@ class MetadataEditorDialog(QDialog):
         root.addWidget(self.batch_error_label)
 
         self.preview_table = QTableWidget(0, 3)
-        self.preview_table.setHorizontalHeaderLabels(["文件名", "当前值", "修改后预览"])
+        preview_hdr = (
+            f"修改后预览（前 50 / {len(self.file_ids):,} 条）"
+            if len(self.file_ids) > 50
+            else "修改后预览"
+        )
+        self.preview_table.setHorizontalHeaderLabels(["文件名", "当前值", preview_hdr])
         self.preview_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
         self.preview_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
         self.preview_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
@@ -360,7 +365,7 @@ class MetadataEditorDialog(QDialog):
             try:
                 nxt = apply_field_transform(
                     cur, op, val, find=find, replace_with=repl, case_sensitive=cs
-                )
+                ).strip()
             except ValueError as exc:
                 self.batch_error_label.setText(str(exc))
                 nxt = cur
@@ -369,10 +374,16 @@ class MetadataEditorDialog(QDialog):
             self.preview_table.setItem(row_idx, 2, QTableWidgetItem(nxt or "—"))
 
     def _on_apply_ucs_batch(self) -> None:
+        typed = self.batch_ucs_combo.currentText().strip()
         idx = self.batch_ucs_combo.currentIndex()
-        entry = self.batch_ucs_combo.itemData(idx) if idx >= 0 else None
-        if not isinstance(entry, UcsEntry):
-            matches = search_ucs(self.batch_ucs_combo.currentText(), limit=1)
+        cand = self.batch_ucs_combo.itemData(idx) if idx >= 0 else None
+        entry: UcsEntry | None = (
+            cand
+            if isinstance(cand, UcsEntry) and cand.display_label == typed
+            else None
+        )
+        if entry is None:
+            matches = search_ucs(typed, limit=1) if typed else []
             entry = matches[0] if matches else None
         if entry is None:
             QMessageBox.warning(self, "UCS 分类", "请先从下拉框选择有效 UCS 分类。")
@@ -451,6 +462,8 @@ class WriteBackDialog(QDialog):
     _writeFailSig = Signal(str)
     _undoDoneSig = Signal(object)
     _undoFailSig = Signal(str)
+    _previewDoneSig = Signal(int, object)
+    _previewFailSig = Signal(int, str)
 
     def __init__(
         self,
@@ -458,13 +471,21 @@ class WriteBackDialog(QDialog):
         file_ids: list[int] | None = None,
         *,
         before_disk_write: Callable[[list[int]], None] | None = None,
+        async_preview: bool = False,
+        on_worker_started: Callable[[threading.Thread], None] | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self.store = store
         self.file_ids = list(dict.fromkeys(int(x) for x in file_ids)) if file_ids else None
         self._before_disk_write = before_disk_write
+        self._async_preview = bool(async_preview)
+        self._on_worker_started = on_worker_started
         self._worker_thread: threading.Thread | None = None
+        self._preview_thread: threading.Thread | None = None
+        self._preview_gen = 0
+        self._op_running = False
+        self._closed = False
         self._preview: WriteBackPreview | None = None
 
         self.setWindowTitle("安全写回源文件与批次撤销")
@@ -474,6 +495,8 @@ class WriteBackDialog(QDialog):
         self._writeFailSig.connect(self._on_write_failed)
         self._undoDoneSig.connect(self._on_undo_done)
         self._undoFailSig.connect(self._on_undo_failed)
+        self._previewDoneSig.connect(self._on_preview_done)
+        self._previewFailSig.connect(self._on_preview_failed)
         self._build_ui()
         self.refresh_all()
 
@@ -572,33 +595,47 @@ class WriteBackDialog(QDialog):
         bottom.addWidget(self.close_btn)
         root.addLayout(bottom)
 
-    def refresh_all(self) -> None:
-        self._preview = build_write_back_preview(self.store, self.file_ids)
-        items = self._preview.items
-        skipped = self._preview.skipped
-        self.preview_summary_label.setText(
-            f"可写回 {len(items):,} 条 · 跳过 {len(skipped):,} 条"
+    def _has_scoped_dirty(self) -> bool:
+        return self.store.dirty_file_count(self.file_ids) > 0
+
+    def _is_operation_running(self) -> bool:
+        return self._op_running or (
+            self._worker_thread is not None and self._worker_thread.is_alive()
         )
-        self.preview_table.setRowCount(len(items) + len(skipped))
-        row = 0
-        for item in items:
-            diff_text = "；".join(
-                f"{d.label}: {d.before or '(空)'} → {d.after or '(空)'}" for d in item.diffs
-            )
-            self.preview_table.setItem(row, 0, QTableWidgetItem(item.filename))
-            self.preview_table.setItem(row, 1, QTableWidgetItem(diff_text or "待写回"))
-            self.preview_table.setItem(row, 2, QTableWidgetItem(f"就绪 ({item.ext.upper()})"))
-            row += 1
-        for sk in skipped:
-            self.preview_table.setItem(row, 0, QTableWidgetItem(sk.filename))
-            self.preview_table.setItem(row, 1, QTableWidgetItem(sk.path))
-            self.preview_table.setItem(row, 2, QTableWidgetItem(f"跳过: {sk.reason}"))
-            row += 1
 
-        self.execute_btn.setEnabled(len(items) > 0)
-        self.discard_btn.setEnabled(store_has_dirty := (self.store.dirty_file_count() > 0))
-        _ = store_has_dirty
+    def accept(self) -> None:
+        if self._is_operation_running():
+            self.status_label.setText("正在写回或撤销源文件，请等待当前操作完成后再关闭。")
+            return
+        self._closed = True
+        self._preview_gen += 1
+        super().accept()
 
+    def reject(self) -> None:
+        if self._is_operation_running():
+            self.status_label.setText("正在写回或撤销源文件，请等待当前操作完成后再关闭。")
+            return
+        self._closed = True
+        self._preview_gen += 1
+        super().reject()
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        if self._is_operation_running():
+            self.status_label.setText("正在写回或撤销源文件，请等待当前操作完成后再关闭。")
+            event.ignore()
+            return
+        self._closed = True
+        self._preview_gen += 1
+        super().closeEvent(event)
+
+    def _register_thread(self, thread: threading.Thread) -> None:
+        if self._on_worker_started is not None:
+            try:
+                self._on_worker_started(thread)
+            except Exception:
+                pass
+
+    def _refresh_batches(self) -> None:
         batches = self.store.list_write_batches(limit=30)
         self.batches_table.setRowCount(len(batches))
         status_map = {
@@ -615,18 +652,116 @@ class WriteBackDialog(QDialog):
             self.batches_table.setItem(b_idx, 0, id_item)
             self.batches_table.setItem(b_idx, 1, QTableWidgetItem(t_str))
             self.batches_table.setItem(b_idx, 2, QTableWidgetItem(f"{b.file_count:,}"))
-            self.batches_table.setItem(b_idx, 3, QTableWidgetItem(status_map.get(b.status, b.status)))
+            self.batches_table.setItem(
+                b_idx, 3, QTableWidgetItem(status_map.get(b.status, b.status))
+            )
+
+    def _apply_preview(self, preview: WriteBackPreview) -> None:
+        self._preview = preview
+        items = preview.items
+        skipped = preview.skipped
+        self.preview_summary_label.setText(
+            f"可写回 {len(items):,} 条 · 跳过 {len(skipped):,} 条"
+        )
+        self.preview_table.setRowCount(len(items) + len(skipped))
+        row = 0
+        for item in items:
+            diff_text = "；".join(
+                f"{d.label}: {d.before or '(空)'} → {d.after or '(空)'}"
+                for d in item.diffs
+            )
+            self.preview_table.setItem(row, 0, QTableWidgetItem(item.filename))
+            self.preview_table.setItem(row, 1, QTableWidgetItem(diff_text or "待写回"))
+            self.preview_table.setItem(
+                row, 2, QTableWidgetItem(f"就绪 ({item.ext.upper()})")
+            )
+            row += 1
+        for sk in skipped:
+            self.preview_table.setItem(row, 0, QTableWidgetItem(sk.filename))
+            self.preview_table.setItem(row, 1, QTableWidgetItem(sk.path))
+            self.preview_table.setItem(row, 2, QTableWidgetItem(f"跳过: {sk.reason}"))
+            row += 1
+
+        busy = self._is_operation_running()
+        self.execute_btn.setEnabled((not busy) and len(items) > 0)
+        self.discard_btn.setEnabled((not busy) and self._has_scoped_dirty())
+
+    def refresh_all(self, *, async_preview: bool | None = None) -> None:
+        if self._closed:
+            return
+        self._refresh_batches()
+        self._preview_gen += 1
+        gen = self._preview_gen
+        use_async = (
+            self._async_preview if async_preview is None else bool(async_preview)
+        )
+        if not use_async:
+            preview = build_write_back_preview(self.store, self.file_ids)
+            self._apply_preview(preview)
+            return
+
+        self._preview = None
+        self.execute_btn.setEnabled(False)
+        self.discard_btn.setEnabled(
+            (not self._is_operation_running()) and self._has_scoped_dirty()
+        )
+        self.preview_table.setRowCount(0)
+        self.preview_summary_label.setText("正在计算写回预览与音频校验哈希…")
+        ids_copy = list(self.file_ids) if self.file_ids is not None else None
+
+        def _build_preview() -> None:
+            try:
+                prev = build_write_back_preview(self.store, ids_copy)
+                try:
+                    self._previewDoneSig.emit(gen, prev)
+                except RuntimeError:
+                    pass
+            except Exception as exc:
+                try:
+                    self._previewFailSig.emit(gen, str(exc))
+                except RuntimeError:
+                    pass
+            finally:
+                self.store.close_current_thread()
+
+        th = threading.Thread(
+            target=_build_preview, name="WhistleWritePreview", daemon=True
+        )
+        self._preview_thread = th
+        self._register_thread(th)
+        th.start()
+
+    @Slot(int, object)
+    def _on_preview_done(self, gen: int, preview: WriteBackPreview) -> None:
+        if self._closed or gen != self._preview_gen:
+            return
+        self._apply_preview(preview)
+
+    @Slot(int, str)
+    def _on_preview_failed(self, gen: int, msg: str) -> None:
+        if self._closed or gen != self._preview_gen:
+            return
+        self._preview = None
+        self.preview_summary_label.setText(f"写回预览失败：{msg}")
+        self.execute_btn.setEnabled(False)
+        self.discard_btn.setEnabled(
+            (not self._is_operation_running()) and self._has_scoped_dirty()
+        )
 
     def _set_busy(self, busy: bool, total: int = 0) -> None:
+        self._op_running = bool(busy)
         self.execute_btn.setEnabled(not busy and bool(self._preview and self._preview.items))
-        self.discard_btn.setEnabled(not busy and self.store.dirty_file_count() > 0)
+        self.discard_btn.setEnabled(not busy and self._has_scoped_dirty())
         self.undo_btn.setEnabled(not busy)
+        self.close_btn.setEnabled(not busy)
         self.progress_bar.setVisible(busy)
         if busy:
             self.progress_bar.setRange(0, max(1, total))
             self.progress_bar.setValue(0)
 
     def _on_discard_dirty(self) -> None:
+        if self._is_operation_running():
+            return
         n = self.store.discard_dirty_metadata(self.file_ids)
         self.status_label.setText(f"已放弃 {n:,} 个文件的待写回修改（恢复库内原内嵌状态）")
         self.libraryChanged.emit()
@@ -635,7 +770,7 @@ class WriteBackDialog(QDialog):
     def _on_execute_write(self) -> None:
         if self._preview is None or not self._preview.items:
             return
-        if self._worker_thread is not None and self._worker_thread.is_alive():
+        if self._is_operation_running():
             return
         target_ids = [item.file_id for item in self._preview.items]
         if self._before_disk_write is not None:
@@ -644,22 +779,38 @@ class WriteBackDialog(QDialog):
         self.status_label.setText("正在备份并安全写回源文件…")
         ids_copy = list(self.file_ids) if self.file_ids is not None else None
 
+        def _emit_progress(i: int, t: int, fn: str) -> None:
+            try:
+                self._progressSig.emit(i, t, fn)
+            except RuntimeError:
+                pass
+
         def _work() -> None:
             try:
                 res = execute_write_back(
                     self.store,
                     ids_copy,
-                    on_progress=lambda i, t, fn: self._progressSig.emit(i, t, fn),
+                    on_progress=_emit_progress,
                 )
-                self._writeDoneSig.emit(res)
+                try:
+                    self._writeDoneSig.emit(res)
+                except RuntimeError:
+                    pass
             except Exception as exc:
-                self._writeFailSig.emit(str(exc))
+                try:
+                    self._writeFailSig.emit(str(exc))
+                except RuntimeError:
+                    pass
+            finally:
+                self.store.close_current_thread()
 
-        self._worker_thread = threading.Thread(target=_work, daemon=True)
-        self._worker_thread.start()
+        th = threading.Thread(target=_work, name="WhistleWriteBack", daemon=True)
+        self._worker_thread = th
+        self._register_thread(th)
+        th.start()
 
     def _on_undo_selected(self) -> None:
-        if self._worker_thread is not None and self._worker_thread.is_alive():
+        if self._is_operation_running():
             return
         row = self.batches_table.currentRow()
         if row < 0 and self.batches_table.selectionModel() is not None:
@@ -679,28 +830,49 @@ class WriteBackDialog(QDialog):
         self._set_busy(True, total=max(1, batch.file_count))
         self.status_label.setText(f"正在撤销批次 {batch.batch_id}…")
 
+        def _emit_progress(i: int, t: int, fn: str) -> None:
+            try:
+                self._progressSig.emit(i, t, fn)
+            except RuntimeError:
+                pass
+
         def _work() -> None:
             try:
                 res = undo_write_batch(
                     self.store,
                     batch.batch_id,
-                    on_progress=lambda i, t, fn: self._progressSig.emit(i, t, fn),
+                    on_progress=_emit_progress,
                 )
-                self._undoDoneSig.emit(res)
+                try:
+                    self._undoDoneSig.emit(res)
+                except RuntimeError:
+                    pass
             except Exception as exc:
-                self._undoFailSig.emit(str(exc))
+                try:
+                    self._undoFailSig.emit(str(exc))
+                except RuntimeError:
+                    pass
+            finally:
+                self.store.close_current_thread()
 
-        self._worker_thread = threading.Thread(target=_work, daemon=True)
-        self._worker_thread.start()
+        th = threading.Thread(target=_work, name="WhistleUndoWriteBack", daemon=True)
+        self._worker_thread = th
+        self._register_thread(th)
+        th.start()
 
     @Slot(int, int, str)
     def _on_worker_progress(self, idx: int, total: int, filename: str) -> None:
+        if self._closed:
+            return
         self.progress_bar.setMaximum(max(1, total))
         self.progress_bar.setValue(idx)
         self.status_label.setText(f"处理中 ({idx}/{total})：{filename}")
 
     @Slot(object)
     def _on_write_done(self, res: Any) -> None:
+        self._op_running = False
+        if self._closed:
+            return
         self._set_busy(False)
         msg = f"写回完成：成功 {len(res.succeeded):,} 条"
         if res.failed:
@@ -713,11 +885,17 @@ class WriteBackDialog(QDialog):
 
     @Slot(str)
     def _on_write_failed(self, msg: str) -> None:
+        self._op_running = False
+        if self._closed:
+            return
         self._set_busy(False)
         self.status_label.setText(f"写回失败：{msg}")
 
     @Slot(object)
     def _on_undo_done(self, res: Any) -> None:
+        self._op_running = False
+        if self._closed:
+            return
         self._set_busy(False)
         msg = f"批次 {res.batch_id} 已撤销：恢复 {len(res.restored):,} 条"
         if res.failed:
@@ -728,6 +906,9 @@ class WriteBackDialog(QDialog):
 
     @Slot(str)
     def _on_undo_failed(self, msg: str) -> None:
+        self._op_running = False
+        if self._closed:
+            return
         self._set_busy(False)
         self.status_label.setText(f"撤销失败：{msg}")
 

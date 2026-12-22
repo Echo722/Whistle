@@ -678,8 +678,8 @@ class VideoPopoutDialog(QDialog):
         super().keyPressEvent(event)
 
     def closeEvent(self, event) -> None:  # noqa: N802
-        self.closed.emit()
         super().closeEvent(event)
+        self.closed.emit()
 
 
 __all__ = ["VideoCanvasWidget", "VideoFrameWorker", "VideoPopoutDialog"]

@@ -228,7 +228,7 @@ class InspectorPanel(QFrame):
         self._note_timer.setSingleShot(True)
         self._note_timer.setInterval(500)
         self._note_timer.timeout.connect(self.flush_pending_note)
-        self._signals = _CoverSignals()
+        self._signals = _CoverSignals(self)
         self._signals.resolved.connect(self._on_cover_resolved)
         self._cover_worker = _CoverWorker(self._resolver, self._signals)
 
@@ -267,6 +267,7 @@ class InspectorPanel(QFrame):
         outer.addWidget(self.media_stack)
 
         self.title_label = QLabel("未选择素材")
+        self.title_label.setTextFormat(Qt.TextFormat.PlainText)
         self.title_label.setWordWrap(True)
         self.title_label.setProperty("role", "inspectorTitle")
         outer.addWidget(self.title_label)
@@ -331,6 +332,7 @@ class InspectorPanel(QFrame):
         card_layout.addWidget(self.path_breadcrumb_label)
 
         self.path_value_label = QLabel("")
+        self.path_value_label.setTextFormat(Qt.TextFormat.PlainText)
         self.path_value_label.setWordWrap(True)
         self.path_value_label.setProperty("role", "inspectorPath")
         self.path_value_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
@@ -434,6 +436,7 @@ class InspectorPanel(QFrame):
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
         self.detail_label = QLabel("")
+        self.detail_label.setTextFormat(Qt.TextFormat.PlainText)
         self.detail_label.setWordWrap(True)
         self.detail_label.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
         self.detail_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
@@ -455,6 +458,7 @@ class InspectorPanel(QFrame):
         key_lbl.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
         key_lbl.setProperty("role", "inspectorKey")
         val_lbl = QLabel("")
+        val_lbl.setTextFormat(Qt.TextFormat.PlainText)
         val_lbl.setWordWrap(True)
         val_lbl.setProperty("role", value_role)
         val_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
@@ -562,7 +566,8 @@ class InspectorPanel(QFrame):
         *,
         ai_hit: Any | None = None,
     ) -> None:
-        if rec is None or rec.id != self._current_file_id:
+        same_file = rec is not None and rec.id == self._current_file_id
+        if not same_file:
             self.flush_pending_note()
         self._cover_gen += 1
         if rec is None:
@@ -570,7 +575,11 @@ class InspectorPanel(QFrame):
             self._current_title = ""
             self._current_video_meta = ""
             self._last_video_time = 0.0
+            self._video_gen = 0
+            self._cover_worker.invalidate(self._cover_gen)
             self._video_worker.clear()
+            if self._popout_dialog is not None and self._popout_dialog.isVisible():
+                self._popout_dialog.close()
             self.video_canvas.clear("未选择素材")
             self.media_stack.setCurrentIndex(0)
             self.media_stack.setFixedHeight(COVER_SIZE)
@@ -614,12 +623,15 @@ class InspectorPanel(QFrame):
         )
         self.dirty_pill.setVisible(bool(getattr(rec, "is_dirty", False)))
         self._update_fav_btn_visual(rec.favorite)
-        self._suppress_note = True
-        if self.note_edit.toPlainText() != rec.note:
-            self.note_edit.setPlainText(rec.note)
-        self.note_edit.setEnabled(True)
-        self._note_dirty = False
-        self._suppress_note = False
+        if not (same_file and self._note_dirty):
+            self._suppress_note = True
+            if self.note_edit.toPlainText() != rec.note:
+                self.note_edit.setPlainText(rec.note)
+            self.note_edit.setEnabled(True)
+            self._note_dirty = False
+            self._suppress_note = False
+        else:
+            self.note_edit.setEnabled(True)
 
         self.title_label.setText(rec.filename)
         status = "在线" if rec.is_available else "离线"
@@ -705,6 +717,7 @@ class InspectorPanel(QFrame):
                 self._popout_dialog.set_header_info(rec.filename, self._current_video_meta)
                 self._popout_dialog.canvas.clear("加载视频帧…")
         else:
+            self._video_gen = 0
             self._video_worker.clear()
             self.video_canvas.clear("未选择视频")
             self.media_stack.setCurrentIndex(0)
@@ -738,12 +751,20 @@ class InspectorPanel(QFrame):
             parts.append("无音轨")
         return " · ".join(parts)
 
-    def _should_decode_video(self) -> bool:
-        pop_vis = self._popout_dialog is not None and self._popout_dialog.isVisible()
+    def _should_decode_video(self, *, ignore_popout: bool = False) -> bool:
+        pop_vis = (
+            False
+            if ignore_popout
+            else (self._popout_dialog is not None and self._popout_dialog.isVisible())
+        )
         return self.isVisible() or pop_vis
 
-    def _target_video_decode_size(self) -> tuple[int, int]:
-        if self._popout_dialog is not None and self._popout_dialog.isVisible():
+    def _target_video_decode_size(self, *, ignore_popout: bool = False) -> tuple[int, int]:
+        if (
+            not ignore_popout
+            and self._popout_dialog is not None
+            and self._popout_dialog.isVisible()
+        ):
             cw = max(640, self._popout_dialog.canvas.width())
             ch = max(360, self._popout_dialog.canvas.height())
             return min(1280, cw), min(720, ch)
@@ -780,13 +801,15 @@ class InspectorPanel(QFrame):
 
     @Slot()
     def _on_popout_closed(self) -> None:
-        max_w, max_h = self._target_video_decode_size()
+        if self._closed:
+            return
+        max_w, max_h = self._target_video_decode_size(ignore_popout=True)
         self._video_worker.set_max_size(max_w, max_h)
-        self._video_worker.set_active(self._should_decode_video())
+        self._video_worker.set_active(self._should_decode_video(ignore_popout=True))
 
     @Slot(int, object)
     def _on_video_loaded(self, generation: int, info: VideoProbeInfo) -> None:
-        if generation != self._video_gen:
+        if self._closed or generation != self._video_gen:
             return
         parts: list[str] = []
         if info.width > 0 and info.height > 0:
@@ -802,7 +825,7 @@ class InspectorPanel(QFrame):
 
     @Slot(int, float, object)
     def _on_video_frame_ready(self, generation: int, _pts_sec: float, image: QImage) -> None:
-        if generation != self._video_gen:
+        if self._closed or generation != self._video_gen:
             return
         self.video_canvas.set_image(image)
         if self._popout_dialog is not None and self._popout_dialog.isVisible():
@@ -810,7 +833,7 @@ class InspectorPanel(QFrame):
 
     @Slot(int, str)
     def _on_video_failed(self, generation: int, message: str) -> None:
-        if generation != self._video_gen:
+        if self._closed or generation != self._video_gen:
             return
         self.video_canvas.set_image(None)
         self.video_canvas.set_status_text(f"视频解码失败：{message}")
@@ -854,6 +877,8 @@ class InspectorPanel(QFrame):
     def begin_shutdown(self) -> list[threading.Thread]:
         """Cancel pending cover/video work and return worker threads without blocking."""
         self._closed = True
+        self._cover_gen += 1
+        self._video_gen = 0
         self._cancel_event.set()
         self._note_timer.stop()
         if self._popout_dialog is not None:
@@ -884,7 +909,7 @@ class InspectorPanel(QFrame):
         image: QImage | None,
         cache_key: tuple[str, int, int] | None = None,
     ) -> None:
-        if generation != self._cover_gen:
+        if self._closed or generation != self._cover_gen:
             return
         if image is None or image.isNull():
             self.cover_label.setText("")

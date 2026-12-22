@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import os
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
 from uuid import uuid4
 
+from audiosearch.browser.reaper_setup import default_reaper_resource_dir
 from audiosearch.integrations.reaper.channel import atomic_write, decode_message, encode_message
 
 SPOT_PROTOCOL = "spot1"
@@ -43,8 +45,10 @@ class SpotResult:
 
 
 def default_spot_channel_dir() -> Path:
-    base = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
-    return Path(base) / "AudioSearchTool" / "reaper-spot"
+    local = os.environ.get("LOCALAPPDATA", "").strip()
+    if local:
+        return Path(local) / "AudioSearchTool" / "reaper-spot"
+    return default_reaper_resource_dir() / "AudioSearchTool" / "reaper-spot"
 
 
 class ReaperSpotClient:
@@ -58,6 +62,9 @@ class ReaperSpotClient:
     ) -> None:
         self._dir = Path(channel_dir) if channel_dir is not None else default_spot_channel_dir()
         self._heartbeat_ttl = max(0.5, float(heartbeat_ttl))
+        self._seq = 0
+        self._seq_lock = threading.Lock()
+        self._last_outbox_sweep = 0.0
 
     @property
     def channel_dir(self) -> Path:
@@ -67,16 +74,48 @@ class ReaperSpotClient:
     def heartbeat_path(self) -> Path:
         return self._dir / "heartbeat.txt"
 
-    def status(self) -> SpotBridgeStatus:
-        hb = self.heartbeat_path
-        if not hb.exists():
-            return SpotBridgeStatus(connected=False)
+    def _sweep_stale_outbox(self, outbox: Path, *, max_age_sec: float = 60.0) -> None:
+        now_mono = time.monotonic()
+        if (now_mono - self._last_outbox_sweep) < 30.0:
+            return
+        self._last_outbox_sweep = now_mono
+        if not outbox.is_dir():
+            return
+        now_wall = time.time()
         try:
-            stat = hb.stat()
-            fields = decode_message(hb.read_bytes())
+            entries = list(outbox.iterdir())
         except OSError:
+            return
+        for entry in entries:
+            if entry.suffix not in (".rcpt", ".tmp"):
+                continue
+            try:
+                if (now_wall - entry.stat().st_mtime) > max_age_sec:
+                    entry.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def status(self, *, retries: int = 3, retry_pause_sec: float = 0.01) -> SpotBridgeStatus:
+        hb = self.heartbeat_path
+        if not self._dir.is_dir():
             return SpotBridgeStatus(connected=False)
-        if not fields or fields.get("protocol") != SPOT_PROTOCOL:
+
+        stat = None
+        fields: dict[str, str] | None = None
+        attempts = max(1, int(retries))
+        for attempt in range(attempts):
+            try:
+                stat = hb.stat()
+                fields = decode_message(hb.read_bytes())
+            except OSError:
+                stat = None
+                fields = None
+            if fields is not None:
+                break
+            if attempt + 1 < attempts:
+                time.sleep(retry_pause_sec)
+
+        if stat is None or not fields or fields.get("protocol") != SPOT_PROTOCOL:
             return SpotBridgeStatus(connected=False)
 
         now = time.time()
@@ -84,7 +123,10 @@ class ReaperSpotClient:
             hb_epoch = float(fields.get("epoch", "0"))
         except ValueError:
             hb_epoch = 0.0
-        fresh = abs(now - hb_epoch) <= self._heartbeat_ttl or abs(now - stat.st_mtime) <= self._heartbeat_ttl
+        fresh = (
+            abs(now - hb_epoch) <= self._heartbeat_ttl
+            or abs(now - stat.st_mtime) <= self._heartbeat_ttl
+        )
         if not fresh:
             return SpotBridgeStatus(connected=False)
 
@@ -99,6 +141,37 @@ class ReaperSpotClient:
             cursor_sec=cursor,
             copyimpmedia=_parse_optional_int(fields.get("copyimpmedia")),
             miscopts=_parse_optional_int(fields.get("miscopts")),
+        )
+
+    @staticmethod
+    def _consume_receipt(rcpt_path: Path) -> SpotResult | None:
+        if not rcpt_path.exists():
+            return None
+        try:
+            data = decode_message(rcpt_path.read_bytes())
+        except OSError:
+            return None
+        if data is None:
+            return None
+        try:
+            rcpt_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        ok = data.get("ok") == "1"
+        try:
+            pos = float(data.get("position", "0"))
+        except ValueError:
+            pos = 0.0
+        try:
+            length = float(data.get("length", "0"))
+        except ValueError:
+            length = 0.0
+        return SpotResult(
+            ok=ok,
+            message=data.get("message", ""),
+            track_name=data.get("track_name", ""),
+            position=pos,
+            length=length,
         )
 
     def spot(
@@ -121,8 +194,12 @@ class ReaperSpotClient:
 
         inbox = self._dir / "inbox"
         outbox = self._dir / "outbox"
+        self._sweep_stale_outbox(outbox)
         req_id = uuid4().hex
-        cmd_path = inbox / f"{int(time.time() * 1000):013d}-{req_id}.cmd"
+        with self._seq_lock:
+            self._seq += 1
+            seq = self._seq
+        cmd_path = inbox / f"{time.time_ns():020d}-{seq:06d}-{req_id}.cmd"
         rcpt_path = outbox / f"{req_id}.rcpt"
 
         fields: dict[str, object] = {
@@ -146,45 +223,37 @@ class ReaperSpotClient:
         except PermissionError as exc:
             return SpotResult(
                 ok=False,
-                message=f"无权限写入 REAPER 通道目录（可能是当前进程处于低完整性/沙箱权限）：{exc.filename or self._dir}",
+                message=(
+                    "无权限写入 REAPER 通道目录（可能是当前进程处于低完整性/沙箱权限）："
+                    f"{exc.filename or self._dir}"
+                ),
             )
         except OSError as exc:
             return SpotResult(ok=False, message=f"写入 REAPER 通道失败：{exc}")
 
         deadline = time.monotonic() + max(0.05, float(timeout))
         while time.monotonic() < deadline:
-            if rcpt_path.exists():
-                try:
-                    data = decode_message(rcpt_path.read_bytes())
-                except OSError:
-                    data = None
-                if data is not None:
-                    try:
-                        rcpt_path.unlink(missing_ok=True)
-                    except OSError:
-                        pass
-                    ok = data.get("ok") == "1"
-                    try:
-                        pos = float(data.get("position", "0"))
-                    except ValueError:
-                        pos = 0.0
-                    try:
-                        length = float(data.get("length", "0"))
-                    except ValueError:
-                        length = 0.0
-                    return SpotResult(
-                        ok=ok,
-                        message=data.get("message", ""),
-                        track_name=data.get("track_name", ""),
-                        position=pos,
-                        length=length,
-                    )
+            res = self._consume_receipt(rcpt_path)
+            if res is not None:
+                return res
             time.sleep(0.015)
 
+        claimed_by_bridge = False
         try:
-            cmd_path.unlink(missing_ok=True)
+            cmd_path.unlink()
+        except FileNotFoundError:
+            claimed_by_bridge = True
         except OSError:
-            pass
+            claimed_by_bridge = True
+
+        if claimed_by_bridge:
+            grace_deadline = time.monotonic() + 0.18
+            while time.monotonic() < grace_deadline:
+                res = self._consume_receipt(rcpt_path)
+                if res is not None:
+                    return res
+                time.sleep(0.015)
+
         return SpotResult(
             ok=False,
             message="未检测到 REAPER 响应（请确认 REAPER 已启动并加载 audiosearch_spot_bridge.lua）",

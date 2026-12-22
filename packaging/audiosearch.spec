@@ -38,7 +38,7 @@ if _av_spec and _av_spec.origin:
             binaries.append((str(_dll), "av.libs"))
 
 if WITH_AI:
-    for pkg in ("torch", "soxr", "tokenizers", "safetensors"):
+    for pkg in ("torch", "torchvision", "soxr", "tokenizers", "safetensors"):
         d, b, h = collect_all(pkg)
         datas += d
         binaries += b
@@ -60,6 +60,7 @@ if WITH_AI:
         "httpcore2",
         "safetensors",
         "torch",
+        "torchvision",
         "open-clip-torch",
     ):
         datas += copy_metadata(meta_pkg)
@@ -93,6 +94,12 @@ a = Analysis(  # noqa: F821
     excludes=excludes,
     noarchive=False,
     optimize=0,
+    module_collection_mode={
+        "torch": "py",
+        "torchvision": "py",
+        "functorch": "py",
+        "torchgen": "py",
+    },
 )
 
 pyz = PYZ(a.pure)  # noqa: F821

@@ -443,6 +443,138 @@ def _resolve_profile_for_dir(
     return "large"
 
 
+def _build_portable_cmd_shim(runner_exe: Path) -> str:
+    """Build a Windows ``.cmd`` shim with GUID temps, spaces, ``$``, ``-``, stdin & UTF-8."""
+    escaped_runner = str(runner_exe).replace("%", "%%")
+    invoke_prefix = "call " if runner_exe.suffix.lower() in (".cmd", ".bat") else ""
+    ps_id_and_stdin = (
+        "$id=[guid]::NewGuid().ToString('N'); "
+        "if ([Console]::IsInputRedirected) { "
+        "$p=Join-Path $env:TEMP ('wcli-in-' + $id + '.bin'); "
+        "$fs=[IO.File]::Create($p); "
+        "try { [Console]::OpenStandardInput().CopyTo($fs) } finally { $fs.Dispose() } }; "
+        "Write-Output $id"
+    )
+    lines = [
+        "@echo off",
+        "setlocal",
+        "chcp 65001 >nul 2>nul",
+        f'set "WCLI_RUNNER={escaped_runner}"',
+        'set "WHISTLE_CLI_STDIN_FILE="',
+        'set "WCLI_ID="',
+        (
+            'for /f "usebackq delims=" %%G in (`'
+            "powershell -NoProfile -ExecutionPolicy Bypass -Command "
+            f'"{ps_id_and_stdin}"`) do set "WCLI_ID=%%G"'
+        ),
+        'if not defined WCLI_ID set "WCLI_ID=%RANDOM%_%RANDOM%_%RANDOM%"',
+        'set "WCLI_OUT=%TEMP%\\wcli-out-%WCLI_ID%.txt"',
+        'set "WCLI_ERR=%TEMP%\\wcli-err-%WCLI_ID%.txt"',
+        'set "WCLI_IN=%TEMP%\\wcli-in-%WCLI_ID%.bin"',
+        'if exist "%WCLI_IN%" set "WHISTLE_CLI_STDIN_FILE=%WCLI_IN%"',
+        'set "PYTHONUTF8=1"',
+        'set "PYTHONIOENCODING=utf-8"',
+        f'{invoke_prefix}"%WCLI_RUNNER%" --cli-redirect "%WCLI_OUT%" "%WCLI_ERR%" %*',
+        'set "WCLI_RC=%ERRORLEVEL%"',
+        'if exist "%WCLI_OUT%" type "%WCLI_OUT%"',
+        'if exist "%WCLI_ERR%" type "%WCLI_ERR%" 1>&2',
+        'del /f /q "%WCLI_OUT%" "%WCLI_ERR%" "%WCLI_IN%" >nul 2>nul',
+        "exit /b %WCLI_RC%",
+    ]
+    return "\r\n".join(lines) + "\r\n"
+
+
+def _build_portable_ps1_shim(runner_exe: Path) -> str:
+    """Build a Windows PowerShell 5.1+ shim with CRT arg quoting, pipeline stdin/stdout & UTF-8."""
+    ps_runner = str(runner_exe).replace("'", "''")
+    lines = [
+        "function Quote-WinArg([string]$s) {",
+        "  if ($null -eq $s -or $s.Length -eq 0) { return '\"\"' }",
+        "  if ($s -notmatch '[\\s\"]') { return $s }",
+        "  $sb = New-Object System.Text.StringBuilder",
+        "  [void]$sb.Append('\"')",
+        "  $bs = 0",
+        "  for ($i = 0; $i -lt $s.Length; $i++) {",
+        "    $ch = $s[$i]",
+        "    if ($ch -eq '\\') {",
+        "      $bs++",
+        "    } elseif ($ch -eq '\"') {",
+        "      if ($bs -gt 0) { [void]$sb.Append('\\', $bs * 2); $bs = 0 }",
+        "      [void]$sb.Append('\\\"')",
+        "    } else {",
+        "      if ($bs -gt 0) { [void]$sb.Append('\\', $bs); $bs = 0 }",
+        "      [void]$sb.Append($ch)",
+        "    }",
+        "  }",
+        "  if ($bs -gt 0) { [void]$sb.Append('\\', $bs * 2) }",
+        "  [void]$sb.Append('\"')",
+        "  return $sb.ToString()",
+        "}",
+        f"$runner = '{ps_runner}'",
+        '$id = [guid]::NewGuid().ToString("N")',
+        '$out = Join-Path $env:TEMP "wcli-out-$id.txt"',
+        '$err = Join-Path $env:TEMP "wcli-err-$id.txt"',
+        "$inFile = $null",
+        "$utf8NoBom = New-Object System.Text.UTF8Encoding($false)",
+        "try {",
+        "  $psi = New-Object System.Diagnostics.ProcessStartInfo",
+        "  $psi.FileName = $runner",
+        '  $allArgs = @("--cli-redirect", $out, $err)',
+        "  foreach ($a in $args) { $allArgs += [string]$a }",
+        "  $quoted = foreach ($a in $allArgs) { Quote-WinArg $a }",
+        "  $psi.Arguments = ($quoted -join ' ')",
+        "  $psi.UseShellExecute = $false",
+        "  $psi.CreateNoWindow = $true",
+        '  $psi.EnvironmentVariables["PYTHONUTF8"] = "1"',
+        '  $psi.EnvironmentVariables["PYTHONIOENCODING"] = "utf-8"',
+        '  [void]$psi.EnvironmentVariables.Remove("WHISTLE_CLI_STDIN_FILE")',
+        "  if ($MyInvocation.ExpectingInput) {",
+        '    $inFile = Join-Path $env:TEMP "wcli-in-$id.bin"',
+        "    $piped = @($input)",
+        '    $joined = ($piped | ForEach-Object { [string]$_ }) -join "`n"',
+        "    [IO.File]::WriteAllText($inFile, $joined, $utf8NoBom)",
+        '    $psi.EnvironmentVariables["WHISTLE_CLI_STDIN_FILE"] = $inFile',
+        "  } elseif ([Console]::IsInputRedirected) {",
+        '    $inFile = Join-Path $env:TEMP "wcli-in-$id.bin"',
+        "    $inStream = [Console]::OpenStandardInput()",
+        "    $fs = [IO.File]::Create($inFile)",
+        "    try { $inStream.CopyTo($fs) } finally { $fs.Dispose() }",
+        '    $psi.EnvironmentVariables["WHISTLE_CLI_STDIN_FILE"] = $inFile',
+        "  }",
+        "  $p = [System.Diagnostics.Process]::Start($psi)",
+        "  $p.WaitForExit()",
+        "  [Console]::OutputEncoding = $utf8NoBom",
+        "  if (Test-Path -LiteralPath $out) {",
+        "    $text = [IO.File]::ReadAllText($out, $utf8NoBom)",
+        "    if ($text.Length -gt 0) {",
+        '      $text = $text -replace "`r`n", "`n"',
+        '      if ($text.EndsWith("`n")) { $text = $text.Substring(0, $text.Length - 1) }',
+        "      Write-Output $text",
+        "    }",
+        "  }",
+        "  if (Test-Path -LiteralPath $err) {",
+        "    $errText = [IO.File]::ReadAllText($err, $utf8NoBom)",
+        "    if ($errText.Length -gt 0) {",
+        "      [Console]::Error.Write($errText)",
+        "      [Console]::Error.Flush()",
+        "    }",
+        "  }",
+        "  exit $p.ExitCode",
+        "} finally {",
+        "  if (Test-Path -LiteralPath $out) {",
+        "    Remove-Item -LiteralPath $out -Force -ErrorAction SilentlyContinue",
+        "  }",
+        "  if (Test-Path -LiteralPath $err) {",
+        "    Remove-Item -LiteralPath $err -Force -ErrorAction SilentlyContinue",
+        "  }",
+        "  if ($null -ne $inFile -and (Test-Path -LiteralPath $inFile)) {",
+        "    Remove-Item -LiteralPath $inFile -Force -ErrorAction SilentlyContinue",
+        "  }",
+        "}",
+    ]
+    return "\r\n".join(lines) + "\r\n"
+
+
 def deploy_cli_and_skills(
     db_path: str | Path,
     *,
@@ -500,27 +632,8 @@ def deploy_cli_and_skills(
             local_bin.mkdir(parents=True, exist_ok=True)
             ps_shim = local_bin / "whistle-cli.ps1"
             cmd_shim = local_bin / "whistle-cli.cmd"
-            ps_shim.write_text(
-                '$id = [guid]::NewGuid().ToString("N")\r\n'
-                '$out = Join-Path $env:TEMP "wcli-out-$id.txt"\r\n'
-                '$err = Join-Path $env:TEMP "wcli-err-$id.txt"\r\n'
-                "try {\r\n"
-                f'  $p = Start-Process -FilePath "{runner_exe}" '
-                '-ArgumentList (@("--cli-redirect", $out, $err) + $args) -Wait -PassThru\r\n'
-                "  if (Test-Path $out) { [Console]::Out.Write([IO.File]::ReadAllText($out)) }\r\n"
-                "  if (Test-Path $err) { [Console]::Error.Write([IO.File]::ReadAllText($err)) }\r\n"
-                "  exit $p.ExitCode\r\n"
-                "} finally {\r\n"
-                "  Remove-Item -Force -ErrorAction SilentlyContinue $out, $err\r\n"
-                "}\r\n",
-                encoding="utf-8",
-            )
-            cmd_shim.write_text(
-                "@echo off\r\n"
-                "powershell -NoProfile -ExecutionPolicy Bypass "
-                '-File "%~dp0whistle-cli.ps1" %*\r\n',
-                encoding="utf-8",
-            )
+            ps_shim.write_text(_build_portable_ps1_shim(runner_exe), encoding="utf-8-sig")
+            cmd_shim.write_text(_build_portable_cmd_shim(runner_exe), encoding="utf-8")
             cli_bin_dir = local_bin
             cli_exe_path = str(cmd_shim)
             notes.append("已为在线热更新版自动生成 whistle-cli 命令行桥接器")
@@ -581,11 +694,14 @@ def deploy_cli_and_skills(
             local_bin.mkdir(parents=True, exist_ok=True)
             if os.name == "nt":
                 shim = local_bin / "whistle-cli.cmd"
-                pp = f"{src_dir}{os.pathsep}{pkg_dir}"
+                pp = f"{src_dir}{os.pathsep}{pkg_dir}".replace("%", "%%")
+                runner_escaped = str(runner_exe).replace("%", "%%")
                 shim.write_text(
                     "@echo off\r\n"
+                    "set PYTHONUTF8=1\r\n"
+                    "set PYTHONIOENCODING=utf-8\r\n"
                     f'set "PYTHONPATH={pp};%PYTHONPATH%"\r\n'
-                    f'"{runner_exe}" -m whistle_cli %*\r\n',
+                    f'"{runner_escaped}" -m whistle_cli %*\r\n',
                     encoding="utf-8",
                 )
                 cli_exe_path = str(shim)

@@ -390,23 +390,103 @@ def resolve_runtime_config(explicit_db: str | Path | None = None) -> RuntimeConf
     )
 
 
+_KERNEL32: Any | None = None
+
+
+def _win32_kernel32():
+    global _KERNEL32
+    if _KERNEL32 is not None:
+        return _KERNEL32
+    from ctypes import wintypes
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    k32.OpenProcess.restype = wintypes.HANDLE
+    k32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    k32.GetExitCodeProcess.restype = wintypes.BOOL
+    k32.GetProcessTimes.argtypes = [
+        wintypes.HANDLE,
+        ctypes.POINTER(wintypes.FILETIME),
+        ctypes.POINTER(wintypes.FILETIME),
+        ctypes.POINTER(wintypes.FILETIME),
+        ctypes.POINTER(wintypes.FILETIME),
+    ]
+    k32.GetProcessTimes.restype = wintypes.BOOL
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    k32.CloseHandle.restype = wintypes.BOOL
+    _KERNEL32 = k32
+    return k32
+
+
+def _norm_path_key(path: str | Path) -> str:
+    resolved = str(Path(path).resolve())
+    return resolved.casefold() if os.name == "nt" else resolved
+
+
+def get_process_create_time(pid: int) -> int | None:
+    if pid <= 0:
+        return None
+    if os.name == "nt":
+        from ctypes import wintypes
+
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        try:
+            k32 = _win32_kernel32()
+            handle = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+            if not handle:
+                return None
+            try:
+                creation = wintypes.FILETIME()
+                exit_t = wintypes.FILETIME()
+                kernel_t = wintypes.FILETIME()
+                user_t = wintypes.FILETIME()
+                ok = k32.GetProcessTimes(
+                    handle,
+                    ctypes.byref(creation),
+                    ctypes.byref(exit_t),
+                    ctypes.byref(kernel_t),
+                    ctypes.byref(user_t),
+                )
+                if not ok:
+                    return None
+                return (int(creation.dwHighDateTime) << 32) | int(creation.dwLowDateTime)
+            finally:
+                k32.CloseHandle(handle)
+        except Exception:
+            return None
+    proc_stat = Path(f"/proc/{pid}/stat")
+    if proc_stat.is_file():
+        try:
+            raw = proc_stat.read_text(encoding="utf-8", errors="replace")
+            rparen = raw.rfind(")")
+            if rparen != -1:
+                fields = raw[rparen + 2 :].split()
+                if len(fields) > 19:
+                    return int(fields[19])
+        except (OSError, ValueError):
+            return None
+    return None
+
+
 def pid_is_alive(pid: int) -> bool:
     if pid <= 0:
         return False
     if os.name == "nt":
         PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
         STILL_ACTIVE = 259
-        handle = ctypes.windll.kernel32.OpenProcess(
-            PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid)
-        )
-        if not handle:
-            return False
         try:
-            code = ctypes.c_ulong(0)
-            ok = ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(code))
-            return bool(ok and code.value == STILL_ACTIVE)
-        finally:
-            ctypes.windll.kernel32.CloseHandle(handle)
+            k32 = _win32_kernel32()
+            handle = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+            if not handle:
+                return False
+            try:
+                code = ctypes.c_ulong(0)
+                ok = k32.GetExitCodeProcess(handle, ctypes.byref(code))
+                return bool(ok and code.value == STILL_ACTIVE)
+            finally:
+                k32.CloseHandle(handle)
+        except Exception:
+            return False
     try:
         os.kill(pid, 0)
         return True
@@ -416,8 +496,34 @@ def pid_is_alive(pid: int) -> bool:
         return True
 
 
+def pid_matches_identity(pid: int, expected_create_time: object = None) -> bool:
+    if not pid_is_alive(pid):
+        return False
+    if expected_create_time is None:
+        return True
+    try:
+        expected = int(expected_create_time)
+    except (TypeError, ValueError):
+        return True
+    actual = get_process_create_time(pid)
+    if actual is None:
+        return True
+    return actual == expected
+
+
 def ipc_dir_for(cfg: RuntimeConfig) -> Path:
     return cfg.data_dir / IPC_DIRNAME
+
+
+def _read_worker_log_tail(cfg: RuntimeConfig, *, max_lines: int = 15) -> str:
+    log_p = cfg.data_dir / "logs" / "whistle-cli-worker.log"
+    if not log_p.is_file():
+        return ""
+    try:
+        lines = log_p.read_text(encoding="utf-8", errors="replace").splitlines()
+        return "\n".join(lines[-max_lines:])
+    except OSError:
+        return ""
 
 
 def get_worker_heartbeat(cfg: RuntimeConfig, *, max_age_sec: float = 8.0) -> dict[str, Any] | None:
@@ -426,11 +532,16 @@ def get_worker_heartbeat(cfg: RuntimeConfig, *, max_age_sec: float = 8.0) -> dic
         return None
     try:
         data = json.loads(hb_file.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return None
+        hb_db = str(data.get("db_path") or "").strip()
+        if hb_db and _norm_path_key(hb_db) != _norm_path_key(cfg.db_path):
+            return None
         pid = int(data.get("pid") or 0)
         hb_at = float(data.get("heartbeat_at") or 0.0)
         if (time.time() - hb_at) > max_age_sec:
             return None
-        if not pid_is_alive(pid):
+        if not pid_matches_identity(pid, data.get("proc_create_time")):
             return None
         return data
     except (OSError, ValueError, TypeError, json.JSONDecodeError):
@@ -519,7 +630,7 @@ def spawn_headless_worker(
         popen_kwargs["start_new_session"] = True
 
     try:
-        subprocess.Popen(cmd, **popen_kwargs)
+        proc = subprocess.Popen(cmd, **popen_kwargs)
     finally:
         log_fh.close()
 
@@ -528,6 +639,18 @@ def spawn_headless_worker(
         hb = get_worker_heartbeat(cfg)
         if hb is not None:
             return hb
+        rc = proc.poll()
+        if rc is not None:
+            hb = get_worker_heartbeat(cfg)
+            if hb is not None:
+                return hb
+            if rc != 0:
+                tail = _read_worker_log_tail(cfg)
+                detail = f"\n--- worker log ---\n{tail}" if tail else ""
+                raise WorkerError(
+                    f"Whistle background worker exited immediately with code {rc} "
+                    f"(runner: {cfg.runner_exe}).{detail}"
+                )
         time.sleep(0.05)
 
     raise WorkerError(
@@ -545,64 +668,88 @@ def call_worker(
     auto_spawn: bool = True,
 ) -> Any:
     """Send a File IPC request to the active Whistle worker and wait for ``<id>.res.json``."""
-    hb = get_worker_heartbeat(cfg)
-    if hb is None:
-        if not auto_spawn:
-            raise WorkerError("Whistle worker is not running.")
-        hb = spawn_headless_worker(cfg)
-    worker_pid = int(hb.get("pid") or 0)
-
     ipc_dir = ipc_dir_for(cfg)
     ipc_dir.mkdir(parents=True, exist_ok=True)
-    req_id = uuid.uuid4().hex
-    req_path = ipc_dir / f"{req_id}.req.json"
-    res_path = ipc_dir / f"{req_id}.res.json"
-
-    payload = {"id": req_id, "action": action, "params": params or {}}
-    _atomic_write_text(req_path, json.dumps(payload, ensure_ascii=False))
-
     deadline = time.monotonic() + timeout
-    next_alive_check = time.monotonic() + 1.0
-    while True:
-        if res_path.is_file():
-            try:
-                raw = res_path.read_text(encoding="utf-8")
-                data = json.loads(raw)
-            except (OSError, json.JSONDecodeError):
-                time.sleep(POLL_INTERVAL_SEC)
-                continue
-            try:
-                res_path.unlink(missing_ok=True)
-            except OSError:
-                pass
-            if not data.get("ok"):
-                err = data.get("error") or "Unknown Whistle worker error"
-                raise WorkerError(str(err))
-            return data.get("result")
 
-        now = time.monotonic()
-        if worker_pid > 0 and now >= next_alive_check:
-            next_alive_check = now + 1.0
-            if not pid_is_alive(worker_pid) and not res_path.is_file():
-                req_path.unlink(missing_ok=True)
-                log_p = cfg.data_dir / "logs" / "whistle-cli-worker.log"
-                tail = ""
-                if log_p.is_file():
+    for attempt in range(2):
+        hb = get_worker_heartbeat(cfg)
+        if hb is None:
+            if not auto_spawn:
+                raise WorkerError("Whistle worker is not running.")
+            hb = spawn_headless_worker(cfg)
+        worker_pid = int(hb.get("pid") or 0)
+        worker_create_time = hb.get("proc_create_time")
+        worker_token = hb.get("instance_token")
+
+        req_id = uuid.uuid4().hex
+        req_path = ipc_dir / f"{req_id}.req.json"
+        res_path = ipc_dir / f"{req_id}.res.json"
+
+        payload = {"id": req_id, "action": action, "params": params or {}}
+        _atomic_write_text(req_path, json.dumps(payload, ensure_ascii=False))
+
+        next_alive_check = time.monotonic() + 0.25
+        retry_once = False
+        while True:
+            if res_path.is_file():
+                try:
+                    raw = res_path.read_text(encoding="utf-8")
+                    data = json.loads(raw)
+                except (OSError, json.JSONDecodeError):
+                    time.sleep(POLL_INTERVAL_SEC)
+                    continue
+                try:
+                    res_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                if not data.get("ok"):
+                    err = data.get("error") or "Unknown Whistle worker error"
+                    raise WorkerError(str(err))
+                return data.get("result")
+
+            now = time.monotonic()
+            if worker_pid > 0 and now >= next_alive_check:
+                next_alive_check = now + 0.5
+                still_alive = pid_matches_identity(worker_pid, worker_create_time)
+                if not still_alive and not res_path.is_file():
+                    new_hb = get_worker_heartbeat(cfg)
+                    if new_hb is not None and (
+                        int(new_hb.get("pid") or 0) != worker_pid
+                        or new_hb.get("instance_token") != worker_token
+                    ):
+                        worker_pid = int(new_hb.get("pid") or 0)
+                        worker_create_time = new_hb.get("proc_create_time")
+                        worker_token = new_hb.get("instance_token")
+                        continue
                     try:
-                        lines = log_p.read_text(encoding="utf-8", errors="replace").splitlines()
-                        tail = "\n".join(lines[-15:])
+                        req_path.unlink()
+                        unclaimed = True
+                    except FileNotFoundError:
+                        unclaimed = False
                     except OSError:
-                        pass
-                detail = f"\n--- worker log ---\n{tail}" if tail else ""
-                raise WorkerError(
-                    f"Whistle worker (pid={worker_pid}) exited unexpectedly "
-                    f"during {action!r}.{detail}"
-                )
+                        unclaimed = False
+                    if not unclaimed and res_path.is_file():
+                        continue
+                    if unclaimed and attempt == 0 and auto_spawn and now < deadline:
+                        retry_once = True
+                        break
+                    tail = _read_worker_log_tail(cfg)
+                    detail = f"\n--- worker log ---\n{tail}" if tail else ""
+                    raise WorkerError(
+                        f"Whistle worker (pid={worker_pid}) exited unexpectedly "
+                        f"during {action!r}.{detail}"
+                    )
 
-        if now > deadline:
-            req_path.unlink(missing_ok=True)
-            raise WorkerError(
-                f"Timed out after {timeout:.1f}s waiting for Whistle worker "
-                f"response (action={action!r})."
-            )
-        time.sleep(POLL_INTERVAL_SEC)
+            if now > deadline:
+                req_path.unlink(missing_ok=True)
+                raise WorkerError(
+                    f"Timed out after {timeout:.1f}s waiting for Whistle worker "
+                    f"response (action={action!r})."
+                )
+            time.sleep(POLL_INTERVAL_SEC)
+
+        if retry_once:
+            continue
+
+    raise WorkerError(f"Whistle worker request failed after retry (action={action!r}).")

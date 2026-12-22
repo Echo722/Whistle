@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import Qt, Signal, Slot
+from PySide6.QtCore import Qt, QTimer, Signal, Slot
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -43,7 +44,7 @@ from audiosearch.library.metadata_csv import (
     export_metadata_csv,
     preview_metadata_csv_import,
 )
-from audiosearch.library.store import LibraryStore
+from audiosearch.library.store import LibraryStore, safe_path_exists
 
 
 class BatchRenameDialog(QDialog):
@@ -64,6 +65,10 @@ class BatchRenameDialog(QDialog):
         self.file_ids = list(dict.fromkeys(int(fid) for fid in file_ids))
         self._before_disk_rename = before_disk_rename
         self._preview = None
+        self._preview_timer = QTimer(self)
+        self._preview_timer.setSingleShot(True)
+        self._preview_timer.setInterval(160)
+        self._preview_timer.timeout.connect(self.refresh_preview)
 
         self.setWindowTitle(f"模板批量改名 ({len(self.file_ids):,} 条)")
         self.resize(940, 620)
@@ -205,10 +210,25 @@ class BatchRenameDialog(QDialog):
         footer.addWidget(self.close_btn)
         root.addLayout(footer)
 
-        self.template_edit.textChanged.connect(self.refresh_preview)
+        self.template_edit.textChanged.connect(self._schedule_preview)
         self.space_combo.currentIndexChanged.connect(self.refresh_preview)
         self.collision_combo.currentIndexChanged.connect(self.refresh_preview)
         self.start_spin.valueChanged.connect(self.refresh_preview)
+
+    def _schedule_preview(self) -> None:
+        self._preview_timer.start()
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        self._preview_timer.stop()
+        super().closeEvent(event)
+
+    def accept(self) -> None:
+        self._preview_timer.stop()
+        super().accept()
+
+    def reject(self) -> None:
+        self._preview_timer.stop()
+        super().reject()
 
     def _insert_token(self, token: str) -> None:
         cur = self.template_edit.text()
@@ -269,20 +289,35 @@ class BatchRenameDialog(QDialog):
             self.batches_table.setItem(idx, 3, QTableWidgetItem(status_map.get(b.status, b.status)))
 
     def _on_execute(self) -> None:
+        if self._preview_timer.isActive():
+            self._preview_timer.stop()
+            self.refresh_preview()
         if self._preview is None or self._preview.ready_count == 0:
             return
         if self._before_disk_rename is not None:
-            self._before_disk_rename([x.file_id for x in self._preview.items if x.status == "ready"])
-        res = execute_batch_rename(
-            self.store,
-            self.file_ids,
-            self.template_edit.text(),
-            space_mode=str(self.space_combo.currentData() or "keep"),
-            collision_policy=str(self.collision_combo.currentData() or "auto_suffix"),
-            start_index=int(self.start_spin.value()),
-        )
+            self._before_disk_rename(
+                [x.file_id for x in self._preview.items if x.status == "ready"]
+            )
+        try:
+            res = execute_batch_rename(
+                self.store,
+                self.file_ids,
+                self.template_edit.text(),
+                space_mode=str(self.space_combo.currentData() or "keep"),
+                collision_policy=str(
+                    self.collision_combo.currentData() or "auto_suffix"
+                ),
+                start_index=int(self.start_spin.value()),
+            )
+        except Exception as exc:
+            self.status_label.setText(f"批量改名失败：{exc}")
+            QMessageBox.warning(self, "批量改名失败", str(exc))
+            self.refresh_all()
+            return
         if res.status == "committed":
-            self.status_label.setText(f"已安全重命名 {len(res.renamed):,} 个文件（批次 {res.batch_id}，支持撤销）")
+            self.status_label.setText(
+                f"已安全重命名 {len(res.renamed):,} 个文件（批次 {res.batch_id}，支持撤销）"
+            )
             self.libraryChanged.emit()
             self.refresh_all()
         else:
@@ -446,12 +481,22 @@ class CsvMetadataDialog(QDialog):
             return
         scope = str(self.export_scope_combo.currentData() or "all")
         fids = self.selected_ids if scope == "selected" and self.selected_ids else None
-        res = export_metadata_csv(self.store, Path(chosen), fids)
-        self.export_result_label.setText(f"导出完成：共写入 {res.row_count:,} 行 → {res.path}")
+        try:
+            res = export_metadata_csv(self.store, Path(chosen), fids)
+        except (OSError, ValueError) as exc:
+            self.export_result_label.setText(f"导出失败：{exc}")
+            self.status_label.setText(f"导出 CSV 失败：{exc}")
+            QMessageBox.warning(self, "导出 CSV 失败", str(exc))
+            return
+        self.export_result_label.setText(
+            f"导出完成：共写入 {res.row_count:,} 行 → {res.path}"
+        )
         self.status_label.setText(f"已导出 {res.row_count:,} 条到 {res.path.name}")
 
     def _on_pick_import_csv(self) -> None:
-        chosen, _ = QFileDialog.getOpenFileName(self, "选择元数据 CSV", "", "CSV 文件 (*.csv);;所有文件 (*.*)")
+        chosen, _ = QFileDialog.getOpenFileName(
+            self, "选择元数据 CSV", "", "CSV 文件 (*.csv);;所有文件 (*.*)"
+        )
         if not chosen:
             return
         self.load_import_file(Path(chosen))
@@ -461,10 +506,15 @@ class CsvMetadataDialog(QDialog):
         self.import_path_edit.setText(str(path))
         self._refresh_import_preview()
 
+    def _clear_import_preview(self, summary: str) -> None:
+        self._import_preview = None
+        self.import_table.setRowCount(0)
+        self.import_summary_label.setText(summary)
+        self.apply_import_btn.setEnabled(False)
+
     def _refresh_import_preview(self) -> None:
-        if self._import_path is None or not self._import_path.exists():
-            self._import_preview = None
-            self.apply_import_btn.setEnabled(False)
+        if self._import_path is None or not safe_path_exists(self._import_path):
+            self._clear_import_preview("CSV 文件不存在或尚未选择。")
             return
         try:
             prev = preview_metadata_csv_import(
@@ -473,26 +523,31 @@ class CsvMetadataDialog(QDialog):
                 overwrite_empty=self.overwrite_empty_cb.isChecked(),
             )
         except Exception as exc:
-            self.import_summary_label.setText(f"CSV 解析失败：{exc}")
-            self.apply_import_btn.setEnabled(False)
+            self._clear_import_preview(f"CSV 解析失败：{exc}")
             return
 
         self._import_preview = prev
         self.import_summary_label.setText(
-            f"共 {prev.total_rows:,} 行 · 有变更 {len(prev.matched):,} 条 · 跳过 {len(prev.skipped):,} 条"
+            f"共 {prev.total_rows:,} 行 · 有变更 {len(prev.matched):,} 条 · "
+            f"跳过 {len(prev.skipped):,} 条"
         )
         self.import_table.setRowCount(len(prev.matched) + len(prev.skipped))
         row = 0
         for item in prev.matched:
             diff_txt = "；".join(
-                f"{c.label}: {c.before or '(空)'} → {c.after or '(空)'}" for c in item.changes
+                f"{c.label}: {c.before or '(空)'} → {c.after or '(空)'}"
+                for c in item.changes
             )
-            self.import_table.setItem(row, 0, QTableWidgetItem(f"#{item.row_num} {item.filename}"))
+            self.import_table.setItem(
+                row, 0, QTableWidgetItem(f"#{item.row_num} {item.filename}")
+            )
             self.import_table.setItem(row, 1, QTableWidgetItem(diff_txt))
             self.import_table.setItem(row, 2, QTableWidgetItem("待导入"))
             row += 1
         for sk in prev.skipped:
-            self.import_table.setItem(row, 0, QTableWidgetItem(f"#{sk.row_num} {sk.identifier}"))
+            self.import_table.setItem(
+                row, 0, QTableWidgetItem(f"#{sk.row_num} {sk.identifier}")
+            )
             self.import_table.setItem(row, 1, QTableWidgetItem(sk.reason))
             self.import_table.setItem(row, 2, QTableWidgetItem("跳过"))
             row += 1
@@ -501,13 +556,20 @@ class CsvMetadataDialog(QDialog):
     def _on_apply_import(self) -> None:
         if self._import_path is None:
             return
-        res = apply_metadata_csv_import(
-            self.store,
-            self._import_path,
-            overwrite_empty=self.overwrite_empty_cb.isChecked(),
-        )
+        try:
+            res = apply_metadata_csv_import(
+                self.store,
+                self._import_path,
+                overwrite_empty=self.overwrite_empty_cb.isChecked(),
+            )
+        except Exception as exc:
+            self.status_label.setText(f"CSV 导入失败：{exc}")
+            QMessageBox.warning(self, "导入 CSV 失败", str(exc))
+            self._refresh_import_preview()
+            return
         self.status_label.setText(
-            f"CSV 导入完成：更新 {res.updated_files:,} 个文件（共 {res.updated_fields:,} 项字段，仅存工具库）"
+            f"CSV 导入完成：更新 {res.updated_files:,} 个文件"
+            f"（共 {res.updated_fields:,} 项字段，仅存工具库）"
         )
         self.libraryChanged.emit()
         self._refresh_import_preview()
@@ -524,9 +586,12 @@ class AiEnrichDialog(QDialog):
         store: LibraryStore,
         file_ids: list[int],
         *,
-        run_ai_job: Callable[[Callable[[], Any], Callable[[Any], None], Callable[[str], None]], None],
+        run_ai_job: Callable[
+            [Callable[[], Any], Callable[[Any], None], Callable[[str], None]], None
+        ],
         ai_index: Any | None,
         ai_engine_provider: Callable[[], Any | None],
+        parent_cancel_event: threading.Event | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -535,6 +600,13 @@ class AiEnrichDialog(QDialog):
         self._run_ai_job = run_ai_job
         self._ai_index = ai_index
         self._ai_engine_provider = ai_engine_provider
+        self._parent_cancel_event = parent_cancel_event
+        self._closed = False
+        self._cancel_event = threading.Event()
+        self._run_token = 0
+        self._analysis_opts: tuple[bool, bool, bool, str] = (True, True, True, "none")
+        self._initial_cell_texts: list[tuple[str, str]] = []
+        self._initial_ucs_indices: list[int] = []
         self._suggestions: list[AiMetadataSuggestion] = []
         self._row_checks: list[QCheckBox] = []
         self._row_ucs_combos: list[QComboBox] = []
@@ -543,6 +615,20 @@ class AiEnrichDialog(QDialog):
         self.resize(980, 620)
         self._progressSig.connect(self._on_progress)
         self._build_ui()
+
+    def _cancel_active_run(self) -> None:
+        self._cancel_event.set()
+        self._run_token += 1
+
+    def reject(self) -> None:
+        self._closed = True
+        self._cancel_active_run()
+        super().reject()
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        self._closed = True
+        self._cancel_active_run()
+        super().closeEvent(event)
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
@@ -612,6 +698,14 @@ class AiEnrichDialog(QDialog):
 
     @Slot()
     def start_analysis(self) -> None:
+        if self._closed:
+            return
+        self._cancel_event.set()
+        cancel_ev = threading.Event()
+        self._cancel_event = cancel_ev
+        self._run_token += 1
+        run_token = self._run_token
+
         self.analyze_btn.setEnabled(False)
         self.apply_btn.setEnabled(False)
         self.progress_bar.setVisible(True)
@@ -623,34 +717,83 @@ class AiEnrichDialog(QDialog):
         fill_desc = self.fill_desc_cb.isChecked()
         only_empty = self.only_empty_cb.isChecked()
         translate_mode = str(self.translate_combo.currentData() or "none")
-        engine = self._ai_engine_provider()
-        enricher = AiMetadataEnricher(self.store, self._ai_index, engine)
+        run_opts = (fill_ucs, fill_desc, only_empty, translate_mode)
+        try:
+            engine = self._ai_engine_provider()
+            enricher = AiMetadataEnricher(self.store, self._ai_index, engine)
+        except Exception as exc:
+            self._on_analysis_failed(str(exc))
+            return
         ids = list(self.file_ids)
+        parent_cancel = self._parent_cancel_event
 
-        def _work() -> list[AiMetadataSuggestion]:
-            return enricher.enrich_files(
-                ids,
-                fill_ucs=fill_ucs,
-                fill_desc=fill_desc,
-                translate_mode=translate_mode,
-                only_empty=only_empty,
-                on_progress=lambda i, t, fn: self._progressSig.emit(i, t, fn),
+        def _is_cancelled() -> bool:
+            return cancel_ev.is_set() or (
+                parent_cancel is not None and parent_cancel.is_set()
             )
 
-        self._run_ai_job(_work, self._on_analysis_done, self._on_analysis_failed)
+        def _work() -> list[AiMetadataSuggestion]:
+            out: list[AiMetadataSuggestion] = []
+            total = len(ids)
+            for idx, fid in enumerate(ids, start=1):
+                if _is_cancelled():
+                    return []
+                sug = enricher.enrich_file(
+                    fid,
+                    fill_ucs=fill_ucs,
+                    fill_desc=fill_desc,
+                    translate_mode=translate_mode,
+                    only_empty=only_empty,
+                )
+                if _is_cancelled():
+                    return []
+                out.append(sug)
+                try:
+                    self._progressSig.emit(idx, total, sug.filename)
+                except RuntimeError:
+                    return []
+            return out
+
+        def _done(suggestions: Any) -> None:
+            if self._closed or _is_cancelled() or run_token != self._run_token:
+                return
+            self._on_analysis_done(suggestions, run_opts=run_opts)
+
+        def _failed(msg: str) -> None:
+            if self._closed or _is_cancelled() or run_token != self._run_token:
+                return
+            self._on_analysis_failed(msg)
+
+        try:
+            self._run_ai_job(_work, _done, _failed)
+        except Exception as exc:
+            self._on_analysis_failed(str(exc))
 
     @Slot(int, int, str)
     def _on_progress(self, idx: int, total: int, filename: str) -> None:
+        if self._closed:
+            return
         self.progress_bar.setMaximum(max(1, total))
         self.progress_bar.setValue(idx)
         self.status_label.setText(f"分析中 ({idx}/{total})：{filename}")
 
-    def _on_analysis_done(self, suggestions: Any) -> None:
+    def _on_analysis_done(
+        self,
+        suggestions: Any,
+        *,
+        run_opts: tuple[bool, bool, bool, str] | None = None,
+    ) -> None:
+        if self._closed:
+            return
+        if run_opts is not None:
+            self._analysis_opts = run_opts
         self.progress_bar.setVisible(False)
         self.analyze_btn.setEnabled(True)
         self._suggestions = list(suggestions or [])
         self._row_checks.clear()
         self._row_ucs_combos.clear()
+        self._initial_cell_texts.clear()
+        self._initial_ucs_indices.clear()
 
         self.results_table.setRowCount(len(self._suggestions))
         has_any_change = False
@@ -665,37 +808,50 @@ class AiEnrichDialog(QDialog):
             ucs_combo = QComboBox()
             for cand in sug.top_ucs:
                 ucs_combo.addItem(
-                    f"{cand.entry.cat_id} · {cand.entry.category_zh}/{cand.entry.subcategory_zh} ({cand.score:.2f})",
+                    f"{cand.entry.cat_id} · {cand.entry.category_zh}/"
+                    f"{cand.entry.subcategory_zh} ({cand.score:.2f})",
                     cand.entry,
                 )
             if ucs_combo.count() == 0:
                 ucs_combo.addItem("（无推荐 UCS）", None)
                 ucs_combo.setEnabled(False)
             self._row_ucs_combos.append(ucs_combo)
+            self._initial_ucs_indices.append(ucs_combo.currentIndex())
             self.results_table.setCellWidget(row_idx, 2, ucs_combo)
 
-            desc_val = sug.suggested_fields.get("description", sug.current_fields.get("description", ""))
-            kw_val = sug.suggested_fields.get("keywords", sug.current_fields.get("keywords", ""))
-            self.results_table.setItem(row_idx, 3, QTableWidgetItem(desc_val or "—"))
-            self.results_table.setItem(row_idx, 4, QTableWidgetItem(kw_val or "—"))
-            self.results_table.setItem(row_idx, 5, QTableWidgetItem(f"{sug.confidence:.2f} · {sug.note}"))
+            desc_val = sug.suggested_fields.get(
+                "description", sug.current_fields.get("description", "")
+            )
+            kw_val = sug.suggested_fields.get(
+                "keywords", sug.current_fields.get("keywords", "")
+            )
+            desc_txt = desc_val or "—"
+            kw_txt = kw_val or "—"
+            self._initial_cell_texts.append((desc_txt, kw_txt))
+            self.results_table.setItem(row_idx, 3, QTableWidgetItem(desc_txt))
+            self.results_table.setItem(row_idx, 4, QTableWidgetItem(kw_txt))
+            self.results_table.setItem(
+                row_idx, 5, QTableWidgetItem(f"{sug.confidence:.2f} · {sug.note}")
+            )
             if sug.suggested_fields or sug.top_ucs:
                 has_any_change = True
 
         self.apply_btn.setEnabled(has_any_change)
         self.status_label.setText(
-            f"分析完成：{len(self._suggestions):,} 条（请勾选后采纳到工具库，可随时编辑或写回）"
+            f"分析完成：{len(self._suggestions):,} 条"
+            "（请勾选后采纳到工具库，可随时编辑或写回）"
         )
 
     def _on_analysis_failed(self, msg: str) -> None:
+        if self._closed:
+            return
         self.progress_bar.setVisible(False)
         self.analyze_btn.setEnabled(True)
         self.status_label.setText(f"AI 分析异常：{msg}")
 
     def _on_apply(self) -> None:
         applied_ids: list[int] = []
-        only_empty = self.only_empty_cb.isChecked()
-        fill_ucs = self.fill_ucs_cb.isChecked()
+        fill_ucs, _fill_desc, only_empty, _translate_mode = self._analysis_opts
 
         for row_idx, sug in enumerate(self._suggestions):
             if row_idx >= len(self._row_checks) or not self._row_checks[row_idx].isChecked():
@@ -703,29 +859,50 @@ class AiEnrichDialog(QDialog):
             updates = dict(sug.suggested_fields)
             # Respect user's selected UCS candidate from Top-3 dropdown
             if fill_ucs and row_idx < len(self._row_ucs_combos):
-                chosen_entry = self._row_ucs_combos[row_idx].currentData()
+                combo = self._row_ucs_combos[row_idx]
+                chosen_entry = combo.currentData()
+                init_ucs_idx = (
+                    self._initial_ucs_indices[row_idx]
+                    if row_idx < len(self._initial_ucs_indices)
+                    else 0
+                )
+                user_changed_ucs = combo.currentIndex() != init_ucs_idx
                 if chosen_entry is not None:
                     for k, v in (
                         ("cat_id", chosen_entry.cat_id),
                         ("category", chosen_entry.category),
                         ("subcategory", chosen_entry.subcategory),
                     ):
-                        if not only_empty or not sug.current_fields.get(k, "").strip():
+                        cur_k = sug.current_fields.get(k, "").strip()
+                        if (user_changed_ucs or not only_empty or not cur_k) and v != cur_k:
                             updates[k] = v
+                        else:
+                            updates.pop(k, None)
 
-            # Read any direct edits in Desc/Keywords cells
+            # Read any direct edits in Desc/Keywords cells against initial snapshot
+            init_desc, init_kw = (
+                self._initial_cell_texts[row_idx]
+                if row_idx < len(self._initial_cell_texts)
+                else ("—", "—")
+            )
             desc_item = self.results_table.item(row_idx, 3)
             kw_item = self.results_table.item(row_idx, 4)
-            if desc_item is not None:
-                d_txt = desc_item.text().strip()
-                if d_txt and d_txt != "—":
-                    if not only_empty or not sug.current_fields.get("description", "").strip() or "description" in updates:
-                        updates["description"] = d_txt
-            if kw_item is not None:
-                k_txt = kw_item.text().strip()
-                if k_txt and k_txt != "—":
-                    if not only_empty or not sug.current_fields.get("keywords", "").strip() or "keywords" in updates:
-                        updates["keywords"] = k_txt
+            for field_key, cell_item, init_txt in (
+                ("description", desc_item, init_desc),
+                ("keywords", kw_item, init_kw),
+            ):
+                if cell_item is None:
+                    continue
+                txt = cell_item.text().strip()
+                if not txt or txt == "—":
+                    updates.pop(field_key, None)
+                    continue
+                if txt != init_txt:
+                    cur_v = sug.current_fields.get(field_key, "").strip()
+                    if txt != cur_v:
+                        updates[field_key] = txt
+                    else:
+                        updates.pop(field_key, None)
 
             if updates:
                 self.store.update_file_metadata(sug.file_id, updates, source="ai")
@@ -733,6 +910,8 @@ class AiEnrichDialog(QDialog):
 
         if applied_ids:
             self.metadataSaved.emit(applied_ids)
+        self._closed = True
+        self._cancel_active_run()
         self.accept()
 
 

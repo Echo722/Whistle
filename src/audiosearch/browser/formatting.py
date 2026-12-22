@@ -2,17 +2,25 @@
 
 from __future__ import annotations
 
+import math
+
 
 def format_duration(seconds: float) -> str:
-    if seconds <= 0:
+    try:
+        val = float(seconds)
+    except (TypeError, ValueError):
         return "0.00s"
-    if seconds < 60:
-        return f"{seconds:.2f}s"
-    mins, rem = divmod(seconds, 60)
+    if not math.isfinite(val) or val <= 0.0:
+        return "0.00s"
+    total_cs = int(round(val * 100.0))
+    if total_cs < 6000:
+        return f"{total_cs / 100.0:.2f}s"
+    total_secs, cs = divmod(total_cs, 100)
+    mins, rem_secs = divmod(total_secs, 60)
     if mins < 60:
-        return f"{int(mins)}:{rem:05.2f}"
-    hours, mins = divmod(int(mins), 60)
-    return f"{hours}:{mins:02d}:{rem:05.2f}"
+        return f"{mins}:{rem_secs:02d}.{cs:02d}"
+    hours, mins = divmod(mins, 60)
+    return f"{hours}:{mins:02d}:{rem_secs:02d}.{cs:02d}"
 
 
 def format_sample_rate(rate_hz: int) -> str:
@@ -52,10 +60,25 @@ def format_size(size_bytes: int) -> str:
 
 
 def format_axis_time(seconds: float, span: float) -> str:
-    seconds = max(0.0, seconds)
-    mins, rem = divmod(seconds, 60.0)
-    if span < 10.0:
-        return f"{int(mins)}:{rem:06.3f}"
-    if span < 60.0:
-        return f"{int(mins)}:{rem:05.2f}"
-    return f"{int(mins)}:{rem:02.0f}"
+    try:
+        val = float(seconds)
+        sp = float(span)
+    except (TypeError, ValueError):
+        return "0:00"
+    if not math.isfinite(val) or val <= 0.0:
+        val = 0.0
+    if not math.isfinite(sp):
+        sp = 60.0
+    if sp < 10.0:
+        total_ms = int(round(val * 1000.0))
+        total_s, ms = divmod(total_ms, 1000)
+        mins, rem_s = divmod(total_s, 60)
+        return f"{mins}:{rem_s:02d}.{ms:03d}"
+    if sp < 60.0:
+        total_cs = int(round(val * 100.0))
+        total_s, cs = divmod(total_cs, 100)
+        mins, rem_s = divmod(total_s, 60)
+        return f"{mins}:{rem_s:02d}.{cs:02d}"
+    total_s = int(round(val))
+    mins, rem_s = divmod(total_s, 60)
+    return f"{mins}:{rem_s:02d}"

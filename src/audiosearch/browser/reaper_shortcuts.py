@@ -6,12 +6,13 @@ import ntpath
 import os
 import posixpath
 import re
+import threading
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Iterable
 
 from audiosearch.browser.reaper_setup import default_reaper_resource_dir
-from audiosearch.library.store import LibraryStore
+from audiosearch.library.store import LibraryStore, safe_path_exists
 
 _DIVIDER_RE = re.compile(r"^\s*[-—–─_=~*]{3,}\s*(.*?)\s*[-—–─_=~*]{3,}\s*$")
 _SHORTCUT_KEY_RE = re.compile(r"^Shortcut(T)?(\d+)$")
@@ -75,6 +76,7 @@ class ReaperShortcutsPlan:
     groups: list[ReaperShortcutGroup]
     skipped_special: list[tuple[int, str, str]]
     skipped_databases: list[tuple[int, str, str]]
+    read_error: str = ""
 
     @property
     def total_matched(self) -> int:
@@ -113,10 +115,72 @@ def _path_basename(raw_path: str) -> str:
     return posixpath.basename(cleaned) or os.path.basename(cleaned)
 
 
+def _strip_outer_quotes(raw: str) -> str:
+    cleaned = raw.strip()
+    if len(cleaned) >= 2 and (
+        (cleaned[0] == '"' and cleaned[-1] == '"')
+        or (cleaned[0] == "'" and cleaned[-1] == "'")
+    ):
+        return cleaned[1:-1].strip()
+    return cleaned
+
+
+def _read_ini_text(path: Path) -> str:
+    raw = path.read_bytes()
+    if raw.startswith(b"\xef\xbb\xbf"):
+        try:
+            return raw.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            pass
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        pass
+    if os.name == "nt":
+        try:
+            return raw.decode("mbcs")
+        except UnicodeDecodeError:
+            pass
+    for enc in ("gb18030", "gbk"):
+        try:
+            return raw.decode(enc)
+        except UnicodeDecodeError:
+            pass
+    return raw.decode("utf-8", errors="replace")
+
+
+def _safe_dir_exists(raw_path: str, *, unc_timeout_sec: float = 0.25) -> bool:
+    """Check if ``raw_path`` is an existing directory without hanging on offline/UNC paths."""
+    if not raw_path:
+        return False
+    is_unc = raw_path.startswith(("\\\\", "//"))
+    if is_unc:
+        result = [False]
+        done = threading.Event()
+
+        def _probe() -> None:
+            try:
+                if safe_path_exists(raw_path):
+                    result[0] = Path(raw_path).is_dir()
+            except OSError:
+                result[0] = False
+            finally:
+                done.set()
+
+        th = threading.Thread(target=_probe, name="ReaperUncProbe", daemon=True)
+        th.start()
+        return bool(done.wait(timeout=unc_timeout_sec) and result[0])
+
+    if not safe_path_exists(raw_path):
+        return False
+    try:
+        return Path(raw_path).is_dir()
+    except OSError:
+        return False
+
+
 def _clean_shortcut_label(raw_title: str, raw_path: str) -> str:
-    title = raw_title.strip()
-    if len(title) >= 2 and title.startswith('"') and title.endswith('"'):
-        title = title[1:-1].strip()
+    title = _strip_outer_quotes(raw_title)
     if title:
         return title
     base = _path_basename(raw_path).strip()
@@ -124,7 +188,7 @@ def _clean_shortcut_label(raw_title: str, raw_path: str) -> str:
 
 
 def _normalize_abs_dir(path_str: str) -> str:
-    raw = path_str.strip()
+    raw = _strip_outer_quotes(path_str)
     if not raw:
         return ""
     is_win_style = "\\" in raw or (len(raw) >= 2 and raw[1] == ":")
@@ -148,10 +212,23 @@ def parse_reaper_ini_shortcuts(
 ]:
     """Read REAPER ``[reaper_explorer]`` shortcuts read-only into ordered divider groups."""
     path = Path(ini_path)
-    if not path.is_file():
+    try:
+        if not path.is_file():
+            return (0, [], [], [])
+        text = _read_ini_text(path)
+    except OSError:
         return (0, [], [], [])
+    return _parse_reaper_ini_text(text)
 
-    text = path.read_text(encoding="utf-8-sig", errors="replace")
+
+def _parse_reaper_ini_text(
+    text: str,
+) -> tuple[
+    int,
+    list[tuple[str, bool, list[tuple[int, str, str, str]]]],
+    list[tuple[int, str, str]],
+    list[tuple[int, str, str]],
+]:
     in_explorer = False
     raw_entries: dict[int, dict[str, str]] = {}
     for raw_line in text.splitlines():
@@ -188,12 +265,15 @@ def parse_reaper_ini_shortcuts(
 
     for idx in sorted(raw_entries):
         entry = raw_entries[idx]
-        raw_path = entry.get("path", "").strip()
+        raw_path = _strip_outer_quotes(entry.get("path", ""))
         raw_title = entry.get("title", "").strip()
-        if not raw_path and not raw_title:
+        unquoted_title = _strip_outer_quotes(raw_title)
+        if not raw_path and not unquoted_title:
             continue
 
-        div_match = _DIVIDER_RE.match(raw_title) or _DIVIDER_RE.match(_path_basename(raw_path))
+        div_match = _DIVIDER_RE.match(unquoted_title) or _DIVIDER_RE.match(
+            _path_basename(raw_path)
+        )
         if div_match is not None:
             gname = div_match.group(1).strip()
             if gname:
@@ -207,7 +287,7 @@ def parse_reaper_ini_shortcuts(
             skipped_special.append((idx, raw_path, raw_title))
             continue
 
-        if low_path.endswith(".reaperfilelist") or raw_title.startswith("DB:"):
+        if low_path.endswith(".reaperfilelist") or unquoted_title.upper().startswith("DB:"):
             skipped_databases.append((idx, raw_path, raw_title))
             continue
 
@@ -229,7 +309,13 @@ def parse_reaper_ini_shortcuts(
 def build_reaper_import_plan(ini_path: Path, store: LibraryStore) -> ReaperShortcutsPlan:
     """Match parsed REAPER shortcuts against indexed roots and folders without mutating DB."""
     path = Path(ini_path)
-    total_raw, parsed_groups, skipped_special, skipped_databases = parse_reaper_ini_shortcuts(path)
+    try:
+        if not path.is_file():
+            return ReaperShortcutsPlan(path, 0, [], [], [])
+        ini_text = _read_ini_text(path)
+    except OSError as exc:
+        return ReaperShortcutsPlan(path, 0, [], [], [], read_error=str(exc))
+    total_raw, parsed_groups, skipped_special, skipped_databases = _parse_reaper_ini_text(ini_text)
 
     roots = store.list_roots()
     root_entries = sorted(
@@ -282,13 +368,13 @@ def build_reaper_import_plan(ini_path: Path, store: LibraryStore) -> ReaperShort
                         matched_rel_path = hit[1]
                     else:
                         match_status = (
-                            "unindexed_under_root" if Path(raw_path).is_dir() else "missing"
+                            "unindexed_under_root" if _safe_dir_exists(raw_path) else "missing"
                         )
                     matched_under_root = True
                     break
 
             if not matched_under_root:
-                match_status = "outside_root" if Path(raw_path).is_dir() else "missing"
+                match_status = "outside_root" if _safe_dir_exists(raw_path) else "missing"
 
             if matched_root_id is not None:
                 dedup_key = (matched_root_id, matched_rel_path.casefold())

@@ -15,6 +15,7 @@ _MANIFEST_NAME = "patch_manifest.json"
 
 def _activate_patch_read_only(exe_dir: Path, *, runtime_abi: int = _RUNTIME_ABI) -> Path | None:
     """Attach valid ``exe_dir/app_patch`` to ``sys.path`` without touching GUI boot sentinels."""
+    os.environ.pop("WHISTLE_PATCH_DIR", None)
     os.environ["WHISTLE_LAUNCHER_TOUCHED_SENTINEL"] = "0"
     patch_dir = exe_dir / _PATCH_DIR_NAME
     if not patch_dir.is_dir():
@@ -39,6 +40,7 @@ def _activate_patch_read_only(exe_dir: Path, *, runtime_abi: int = _RUNTIME_ABI)
 
 
 def _run_cli_with_patch_fallback() -> int:
+    os.environ.pop("WHISTLE_PATCH_DIR", None)
     exe_dir = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path.cwd()
     active_patch = (
         _activate_patch_read_only(exe_dir) if getattr(sys, "frozen", False) else None

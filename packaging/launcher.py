@@ -19,19 +19,109 @@ _PATCH_PREV_DIR_NAME = "app_patch.prev"
 _PATCH_FAILED_DIR_NAME = "app_patch.failed"
 _MANIFEST_NAME = "patch_manifest.json"
 _SENTINEL_NAME = ".boot_attempt"
+_SENTINEL_PID_NAME = ".boot_attempt.pid"
 
 _ERROR_ALREADY_EXISTS = 183
 _EVENT_MODIFY_STATE = 0x0002
+_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+_STILL_ACTIVE = 259
 _SW_RESTORE = 9
 _NON_GUI_FLAGS = {"--smoke-test", "-h", "--help"}
 _NON_GUI_SUBMODES = {"--worker-daemon", "--cli-redirect"}
+
+_KERNEL32 = None
+_USER32 = None
+_SHELL32 = None
+
+
+def _win32_kernel32():
+    global _KERNEL32
+    if _KERNEL32 is not None:
+        return _KERNEL32
+    from ctypes import wintypes
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
+    k32.CreateMutexW.restype = wintypes.HANDLE
+    k32.OpenEventW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
+    k32.OpenEventW.restype = wintypes.HANDLE
+    k32.SetEvent.argtypes = [wintypes.HANDLE]
+    k32.SetEvent.restype = wintypes.BOOL
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    k32.CloseHandle.restype = wintypes.BOOL
+    k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    k32.OpenProcess.restype = wintypes.HANDLE
+    k32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    k32.GetExitCodeProcess.restype = wintypes.BOOL
+    _KERNEL32 = k32
+    return k32
+
+
+def _win32_user32():
+    global _USER32
+    if _USER32 is not None:
+        return _USER32
+    from ctypes import wintypes
+
+    u32 = ctypes.WinDLL("user32", use_last_error=True)
+    u32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    u32.GetWindowThreadProcessId.restype = wintypes.DWORD
+    u32.AllowSetForegroundWindow.argtypes = [wintypes.DWORD]
+    u32.AllowSetForegroundWindow.restype = wintypes.BOOL
+    u32.IsIconic.argtypes = [wintypes.HWND]
+    u32.IsIconic.restype = wintypes.BOOL
+    u32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+    u32.ShowWindow.restype = wintypes.BOOL
+    u32.SetForegroundWindow.argtypes = [wintypes.HWND]
+    u32.SetForegroundWindow.restype = wintypes.BOOL
+    _USER32 = u32
+    return u32
+
+
+def _win32_shell32():
+    global _SHELL32
+    if _SHELL32 is not None:
+        return _SHELL32
+    from ctypes import wintypes
+
+    s32 = ctypes.WinDLL("shell32", use_last_error=True)
+    s32.SetCurrentProcessExplicitAppUserModelID.argtypes = [wintypes.LPCWSTR]
+    s32.SetCurrentProcessExplicitAppUserModelID.restype = ctypes.c_long
+    _SHELL32 = s32
+    return s32
+
+
+def _pid_is_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        try:
+            k32 = _win32_kernel32()
+            handle = k32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+            if not handle:
+                return False
+            try:
+                code = ctypes.c_ulong(0)
+                ok = k32.GetExitCodeProcess(handle, ctypes.byref(code))
+                return bool(ok and code.value == _STILL_ACTIVE)
+            finally:
+                k32.CloseHandle(handle)
+        except Exception:
+            return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
 
 
 def _set_windows_app_id() -> None:
     if os.name != "nt":
         return
     try:
-        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("Whistle.Desktop.1")
+        _win32_shell32().SetCurrentProcessExplicitAppUserModelID("Whistle.Desktop.1")
     except Exception:
         pass
 
@@ -151,7 +241,7 @@ def _notify_existing_gui_early(db_path: Path, key: str, add_root: Path | None) -
                     pass
             time.sleep(0.025)
         if info is not None:
-            user32 = ctypes.WinDLL("user32", use_last_error=True)
+            user32 = _win32_user32()
             pid = int(info.get("pid") or 0)
             hwnd = int(info.get("hwnd") or 0)
             hwnd_ok = False
@@ -168,7 +258,7 @@ def _notify_existing_gui_early(db_path: Path, key: str, add_root: Path | None) -
         pass
 
     try:
-        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32 = _win32_kernel32()
         ev = k32.OpenEventW(_EVENT_MODIFY_STATE, False, f"Local\\WhistleActivate_{key}")
         if ev:
             try:
@@ -189,11 +279,14 @@ def _acquire_gui_mutex_early(db_path: Path, add_root: Path | None) -> bool:
         return True
     key = _instance_key_for_db(db_path)
     try:
-        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32 = _win32_kernel32()
         ctypes.set_last_error(0)
         handle = k32.CreateMutexW(None, False, f"Local\\WhistleDesktop_{key}")
         err = ctypes.get_last_error()
         if not handle:
+            if err == _ERROR_ALREADY_EXISTS:
+                _notify_existing_gui_early(db_path, key, add_root)
+                return False
             return True
         if err == _ERROR_ALREADY_EXISTS:
             k32.CloseHandle(handle)
@@ -220,7 +313,7 @@ def _release_unconsumed_early_mutex() -> None:
             pass
         if os.name == "nt":
             try:
-                ctypes.WinDLL("kernel32", use_last_error=True).CloseHandle(int(early[1]))
+                _win32_kernel32().CloseHandle(int(early[1]))
             except Exception:
                 pass
 
@@ -243,6 +336,32 @@ def _rename_dir_with_retry(
             time.sleep(base_delay * (idx + 1))
 
 
+def _read_boot_sentinel_pid(patch_dir: Path) -> int:
+    pid_file = patch_dir / _SENTINEL_PID_NAME
+    if not pid_file.is_file():
+        return 0
+    try:
+        return int(pid_file.read_text(encoding="utf-8", errors="replace").strip())
+    except (OSError, ValueError):
+        return 0
+
+
+def _restore_boot_sentinel_if_owned(patch_dir: Path) -> None:
+    sentinel = patch_dir / _SENTINEL_NAME
+    pid_file = patch_dir / _SENTINEL_PID_NAME
+    if not sentinel.is_file():
+        return
+    owner_pid = _read_boot_sentinel_pid(patch_dir)
+    if owner_pid > 0 and owner_pid != os.getpid() and _pid_is_alive(owner_pid):
+        return
+    try:
+        if sentinel.read_text(encoding="utf-8", errors="replace").strip() == "1":
+            sentinel.write_text("0", encoding="utf-8")
+        pid_file.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 def _rollback_patch_dirs(exe_dir: Path) -> None:
     patch_dir = exe_dir / _PATCH_DIR_NAME
     prev_dir = exe_dir / _PATCH_PREV_DIR_NAME
@@ -254,7 +373,7 @@ def _rollback_patch_dirs(exe_dir: Path) -> None:
             _rename_dir_with_retry(patch_dir, failed_dir)
         except OSError:
             shutil.rmtree(patch_dir, ignore_errors=True)
-    if prev_dir.exists():
+    if prev_dir.exists() and not patch_dir.exists():
         try:
             _rename_dir_with_retry(prev_dir, patch_dir)
         except OSError:
@@ -268,6 +387,7 @@ def _prepare_patch_sys_path(
     touch_boot_sentinel: bool = True,
 ) -> Path | None:
     """Activate ``exe_dir/app_patch`` on ``sys.path`` if valid and auto-rollback on failed boot."""
+    os.environ.pop("WHISTLE_PATCH_DIR", None)
     os.environ["WHISTLE_LAUNCHER_TOUCHED_SENTINEL"] = "1" if touch_boot_sentinel else "0"
     patch_dir = exe_dir / _PATCH_DIR_NAME
     if not patch_dir.is_dir():
@@ -275,19 +395,34 @@ def _prepare_patch_sys_path(
 
     if touch_boot_sentinel:
         sentinel = patch_dir / _SENTINEL_NAME
+        pid_file = patch_dir / _SENTINEL_PID_NAME
         if sentinel.is_file():
             try:
                 state = sentinel.read_text(encoding="utf-8", errors="replace").strip()
             except OSError:
                 state = "1"
             if state == "1":
-                # Previous startup with this patch crashed before marking healthy -> rollback once.
-                _rollback_patch_dirs(exe_dir)
-                if not patch_dir.is_dir():
-                    return None
+                owner_pid = _read_boot_sentinel_pid(patch_dir)
+                if owner_pid > 0 and owner_pid != os.getpid() and _pid_is_alive(owner_pid):
+                    # Another live Whistle instance is booting this patch; skip rollback.
+                    pass
+                else:
+                    # Previous startup crashed before marking healthy -> rollback once.
+                    _rollback_patch_dirs(exe_dir)
+                    if not patch_dir.is_dir():
+                        return None
+                    # Arm crash sentinel on restored app_patch.prev to prevent secondary crash loop.
+                    try:
+                        (patch_dir / _SENTINEL_NAME).write_text("1", encoding="utf-8")
+                        (patch_dir / _SENTINEL_PID_NAME).write_text(
+                            str(os.getpid()), encoding="utf-8"
+                        )
+                    except OSError:
+                        pass
             else:
                 try:
                     sentinel.write_text("1", encoding="utf-8")
+                    pid_file.write_text(str(os.getpid()), encoding="utf-8")
                 except OSError:
                     pass
 
@@ -309,7 +444,8 @@ def _prepare_patch_sys_path(
 
 
 def _run_with_patch_fallback(argv: list[str] | None = None) -> int:
-    os.environ.setdefault("WHISTLE_LAUNCH_MONO", str(time.perf_counter()))
+    os.environ["WHISTLE_LAUNCH_MONO"] = str(time.perf_counter())
+    os.environ.pop("WHISTLE_PATCH_DIR", None)
     os.environ.pop("WHISTLE_BOOT_HEALTHY", None)
     eff_argv = list(sys.argv[1:] if argv is None else argv)
     exe_dir = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path.cwd()
@@ -330,6 +466,15 @@ def _run_with_patch_fallback(argv: list[str] | None = None) -> int:
             from audiosearch.browser.__main__ import main
 
             return main(eff_argv)
+        except SystemExit as exc:
+            if (
+                active_patch is not None
+                and is_gui
+                and os.environ.get("WHISTLE_BOOT_HEALTHY") != "1"
+                and exc.code in (0, 2, None)
+            ):
+                _restore_boot_sentinel_if_owned(active_patch)
+            raise
         except Exception:
             boot_healthy = os.environ.get("WHISTLE_BOOT_HEALTHY") == "1"
             if active_patch is not None and is_gui and not boot_healthy:
@@ -337,7 +482,10 @@ def _run_with_patch_fallback(argv: list[str] | None = None) -> int:
                 while patch_str in sys.path:
                     sys.path.remove(patch_str)
                 for mod_name in [
-                    k for k in sys.modules if k == "audiosearch" or k.startswith("audiosearch.")
+                    k
+                    for k in sys.modules
+                    if k in ("audiosearch", "whistle_cli")
+                    or k.startswith(("audiosearch.", "whistle_cli."))
                 ]:
                     sys.modules.pop(mod_name, None)
                 os.environ.pop("WHISTLE_PATCH_DIR", None)

@@ -10,6 +10,7 @@ import os
 import sys
 import threading
 import traceback
+from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -101,7 +102,15 @@ def run_smoke_test(db_path: Path | None = None) -> tuple[int, dict[str, Any]]:
     icon_path = resolve_app_icon_path()
     report["app_icon"] = bool(icon_path is not None and icon_path.is_file())
 
-    core_mods = ("PySide6", "sounddevice", "soundfile", "pedalboard", "mutagen", "av")
+    core_mods = (
+        "PySide6",
+        "sounddevice",
+        "soundfile",
+        "pedalboard",
+        "mutagen",
+        "av",
+        "whistle_cli",
+    )
     for mod in core_mods:
         try:
             importlib.import_module(mod)
@@ -109,11 +118,14 @@ def run_smoke_test(db_path: Path | None = None) -> tuple[int, dict[str, Any]]:
         except Exception as exc:
             report["core"][mod] = f"{type(exc).__name__}: {exc}"
 
-    for mod in ("torch", "transformers", "open_clip", "soxr"):
+    for mod in ("torch", "torchvision", "transformers", "open_clip", "soxr"):
         try:
             imported = importlib.import_module(mod)
             if mod == "torch":
-                report["ai"]["torch"] = str(getattr(imported, "__version__", True))
+                ver = str(getattr(imported, "__version__", "") or "")
+                report["ai"]["torch_ok"] = True
+                report["ai"]["torch_version"] = ver
+                report["ai"]["torch"] = ver or True
                 try:
                     report["ai"]["cuda_available"] = bool(imported.cuda.is_available())
                 except Exception:
@@ -135,7 +147,14 @@ def run_smoke_test(db_path: Path | None = None) -> tuple[int, dict[str, Any]]:
             else:
                 report["ai"][mod] = True
         except Exception as exc:
-            report["ai"][mod] = f"{type(exc).__name__}: {exc}"
+            err_text = f"{type(exc).__name__}: {exc}"
+            if mod == "torch":
+                report["ai"]["torch_ok"] = False
+                report["ai"]["torch_version"] = ""
+                report["ai"]["torch_error"] = err_text
+                report["ai"]["torch"] = err_text
+            else:
+                report["ai"][mod] = err_text
 
     core_all_ok = (
         report["store_ok"]
@@ -195,11 +214,12 @@ def launch_browser(
     profiler.mark("single_instance_ok")
 
     log_path = resolved_db.parent / "logs" / "browser-crash.log"
-    cleanup = _install_crash_logging(log_path)
+    cleanup: Callable[[], None] | None = None
     window: Any | None = None
     force_exit = False
     rc = 0
     try:
+        cleanup = _install_crash_logging(log_path)
         from PySide6.QtCore import QObject, Signal
 
         from audiosearch.browser.main_window import BrowserWindow, create_app
@@ -207,7 +227,11 @@ def launch_browser(
         profiler.mark("import_main_window")
         app = create_app(argv)
         profiler.mark("create_app")
-        window = BrowserWindow(db_path=resolved_db, startup_profiler=profiler)
+        window = BrowserWindow(
+            db_path=resolved_db,
+            startup_profiler=profiler,
+            on_before_restart=guard.release if guard is not None else None,
+        )
 
         class _ActivateBridge(QObject):
             activated = Signal(object)
@@ -242,7 +266,8 @@ def launch_browser(
     finally:
         if guard is not None:
             guard.release()
-        cleanup()
+        if cleanup is not None:
+            cleanup()
         if force_exit:
             for stream in (sys.stdout, sys.stderr):
                 if stream is not None:
@@ -265,16 +290,27 @@ def main(argv: list[str] | None = None) -> int:
         out_p, err_p = Path(eff_argv[1]), Path(eff_argv[2])
         from whistle_cli.cli import main as whistle_cli_main
 
-        with (
-            out_p.open("w", encoding="utf-8", errors="replace") as out_fh,
-            err_p.open("w", encoding="utf-8", errors="replace") as err_fh,
-        ):
-            old_out, old_err = sys.stdout, sys.stderr
-            sys.stdout, sys.stderr = out_fh, err_fh
-            try:
+        in_file_raw = os.environ.get("WHISTLE_CLI_STDIN_FILE", "").strip()
+        in_p = Path(in_file_raw) if in_file_raw else None
+        in_fh = None
+        old_out, old_err, old_in = sys.stdout, sys.stderr, sys.stdin
+        try:
+            if in_p is not None and in_p.is_file():
+                in_fh = in_p.open("r", encoding="utf-8", errors="replace")
+                sys.stdin = in_fh
+            with (
+                out_p.open("w", encoding="utf-8", errors="replace") as out_fh,
+                err_p.open("w", encoding="utf-8", errors="replace") as err_fh,
+            ):
+                sys.stdout, sys.stderr = out_fh, err_fh
                 return int(whistle_cli_main(eff_argv[3:]))
-            finally:
-                sys.stdout, sys.stderr = old_out, old_err
+        finally:
+            sys.stdout, sys.stderr, sys.stdin = old_out, old_err, old_in
+            if in_fh is not None:
+                try:
+                    in_fh.close()
+                except OSError:
+                    pass
 
     parser = argparse.ArgumentParser(prog="audiosearch-browser")
     parser.add_argument("--db", type=Path, default=None)

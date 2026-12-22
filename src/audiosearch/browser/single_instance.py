@@ -65,12 +65,72 @@ def _read_json(path: Path) -> dict[str, Any] | None:
         return None
 
 
+_KERNEL32_LOCK = threading.Lock()
+_KERNEL32: Any | None = None
+_USER32: Any | None = None
+
+
 def _win32_kernel32():
-    return ctypes.WinDLL("kernel32", use_last_error=True)
+    global _KERNEL32
+    if _KERNEL32 is not None:
+        return _KERNEL32
+    with _KERNEL32_LOCK:
+        if _KERNEL32 is not None:
+            return _KERNEL32
+        from ctypes import wintypes
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
+        k32.CreateMutexW.restype = wintypes.HANDLE
+        k32.CreateEventW.argtypes = [
+            wintypes.LPVOID,
+            wintypes.BOOL,
+            wintypes.BOOL,
+            wintypes.LPCWSTR,
+        ]
+        k32.CreateEventW.restype = wintypes.HANDLE
+        k32.OpenEventW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
+        k32.OpenEventW.restype = wintypes.HANDLE
+        k32.SetEvent.argtypes = [wintypes.HANDLE]
+        k32.SetEvent.restype = wintypes.BOOL
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.CloseHandle.restype = wintypes.BOOL
+        k32.WaitForMultipleObjects.argtypes = [
+            wintypes.DWORD,
+            ctypes.POINTER(wintypes.HANDLE),
+            wintypes.BOOL,
+            wintypes.DWORD,
+        ]
+        k32.WaitForMultipleObjects.restype = wintypes.DWORD
+        _KERNEL32 = k32
+        return k32
 
 
 def _win32_user32():
-    return ctypes.WinDLL("user32", use_last_error=True)
+    global _USER32
+    if _USER32 is not None:
+        return _USER32
+    with _KERNEL32_LOCK:
+        if _USER32 is not None:
+            return _USER32
+        from ctypes import wintypes
+
+        u32 = ctypes.WinDLL("user32", use_last_error=True)
+        u32.GetWindowThreadProcessId.argtypes = [
+            wintypes.HWND,
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        u32.GetWindowThreadProcessId.restype = wintypes.DWORD
+        u32.AllowSetForegroundWindow.argtypes = [wintypes.DWORD]
+        u32.AllowSetForegroundWindow.restype = wintypes.BOOL
+        u32.IsIconic.argtypes = [wintypes.HWND]
+        u32.IsIconic.restype = wintypes.BOOL
+        u32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+        u32.ShowWindow.restype = wintypes.BOOL
+        u32.SetForegroundWindow.argtypes = [wintypes.HWND]
+        u32.SetForegroundWindow.restype = wintypes.BOOL
+        _USER32 = u32
+        return u32
 
 
 def _hwnd_matches_pid(user32, hwnd: int, pid: int) -> bool:
@@ -180,6 +240,7 @@ class SingleInstanceGuard:
         self._win_activate_event: int | None = None
         self._win_stop_event: int | None = None
         self._stop_event = threading.Event()
+        self._release_lock = threading.Lock()
         self._listener_thread: threading.Thread | None = None
         self._on_activate: Callable[[dict[str, Any]], None] | None = None
 
@@ -203,7 +264,14 @@ class SingleInstanceGuard:
             handle = k32.CreateMutexW(None, False, mutex_name_for_key(self.key))
             err = ctypes.get_last_error()
             if not handle:
-                return False
+                if err == _ERROR_ALREADY_EXISTS:
+                    return False
+                # Match launcher._acquire_gui_mutex_early: non-ALREADY_EXISTS OS/ACL failure
+                # degrades to allowing launch instead of silently exiting with code 0.
+                self._mutex_handle = None
+                self._acquired = True
+                self._clear_stale_instance_info()
+                return True
             if err == _ERROR_ALREADY_EXISTS:
                 k32.CloseHandle(handle)
                 return False
@@ -331,8 +399,10 @@ class SingleInstanceGuard:
 
     def _listen_loop(self) -> None:
         if os.name == "nt" and self._win_activate_event and self._win_stop_event:
+            from ctypes import wintypes
+
             k32 = _win32_kernel32()
-            handles = (ctypes.c_void_p * 2)(self._win_stop_event, self._win_activate_event)
+            handles = (wintypes.HANDLE * 2)(self._win_stop_event, self._win_activate_event)
             while not self._stop_event.is_set():
                 res = k32.WaitForMultipleObjects(2, handles, False, 500)
                 if res == _WAIT_OBJECT_0:
@@ -348,50 +418,52 @@ class SingleInstanceGuard:
                 self._dispatch_activate(from_event=False)
 
     def release(self) -> None:
-        self._stop_event.set()
-        if os.name == "nt" and self._win_stop_event:
-            try:
-                _win32_kernel32().SetEvent(self._win_stop_event)
-            except Exception:
-                pass
-        if self._listener_thread is not None and self._listener_thread.is_alive():
-            self._listener_thread.join(timeout=0.5)
-        self._listener_thread = None
+        with self._release_lock:
+            self._stop_event.set()
+            if os.name == "nt" and self._win_stop_event:
+                try:
+                    _win32_kernel32().SetEvent(self._win_stop_event)
+                except Exception:
+                    pass
+            th = self._listener_thread
+            self._listener_thread = None
+            if th is not None and th.is_alive() and th is not threading.current_thread():
+                th.join(timeout=0.5)
 
-        if os.name == "nt":
-            k32 = _win32_kernel32()
-            for attr in ("_win_activate_event", "_win_stop_event"):
-                h = getattr(self, attr)
-                setattr(self, attr, None)
-                if h:
-                    try:
-                        k32.CloseHandle(h)
-                    except Exception:
-                        pass
+            if os.name == "nt":
+                k32 = _win32_kernel32()
+                for attr in ("_win_activate_event", "_win_stop_event"):
+                    h = getattr(self, attr)
+                    setattr(self, attr, None)
+                    if h:
+                        try:
+                            k32.CloseHandle(h)
+                        except Exception:
+                            pass
 
-        info_path = self.ipc_dir / INSTANCE_INFO_FILENAME
-        info = _read_json(info_path)
-        if info is not None and int(info.get("pid") or -1) == os.getpid():
-            try:
-                info_path.unlink(missing_ok=True)
-            except OSError:
-                pass
+            info_path = self.ipc_dir / INSTANCE_INFO_FILENAME
+            info = _read_json(info_path)
+            if info is not None and int(info.get("pid") or -1) == os.getpid():
+                try:
+                    info_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
-        if self._mutex_handle is not None:
-            h = self._mutex_handle
-            self._mutex_handle = None
-            try:
-                _win32_kernel32().CloseHandle(h)
-            except Exception:
-                pass
-        if self._lock_fh is not None:
-            fh = self._lock_fh
-            self._lock_fh = None
-            try:
-                fh.close()
-            except OSError:
-                pass
-        self._acquired = False
+            if self._mutex_handle is not None:
+                h = self._mutex_handle
+                self._mutex_handle = None
+                try:
+                    _win32_kernel32().CloseHandle(h)
+                except Exception:
+                    pass
+            if self._lock_fh is not None:
+                fh = self._lock_fh
+                self._lock_fh = None
+                try:
+                    fh.close()
+                except OSError:
+                    pass
+            self._acquired = False
 
 
 __all__ = [

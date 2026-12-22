@@ -16,13 +16,32 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent
 _UPDATER_PY = _REPO_ROOT / "src" / "audiosearch" / "browser" / "updater.py"
 _EXCLUDED_DIR_NAMES = {"__pycache__", ".pytest_cache"}
 _EXCLUDED_SUFFIXES = {".pyc", ".pyo"}
+_VALID_VERSION_RE = re.compile(
+    r"^[0-9]+(?:\.[0-9]+)*(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$"
+)
 
 
-def _read_default_metadata() -> tuple[str, int]:
+def _validate_version(raw: str) -> str:
+    clean_ver = str(raw or "").strip().lstrip("vV")
+    if not clean_ver:
+        raise ValueError("Version 不能为空。")
+    if "/" in clean_ver or "\\" in clean_ver or ".." in clean_ver:
+        raise ValueError(f"非法版本号（包含路径字符）：{raw!r}")
+    if not _VALID_VERSION_RE.fullmatch(clean_ver):
+        raise ValueError(f"非法版本号格式：{raw!r}")
+    return clean_ver
+
+
+def _read_default_metadata(repo_root: Path | None = None) -> tuple[str, int]:
     version = "0.1.0"
     min_abi = 1
-    if _UPDATER_PY.is_file():
-        text = _UPDATER_PY.read_text(encoding="utf-8")
+    updater_py = (
+        (repo_root / "src" / "audiosearch" / "browser" / "updater.py")
+        if repo_root is not None
+        else _UPDATER_PY
+    )
+    if updater_py.is_file():
+        text = updater_py.read_text(encoding="utf-8")
         m_ver = re.search(r'^APP_VERSION\s*=\s*"([^"]+)"', text, re.MULTILINE)
         if m_ver:
             version = m_ver.group(1).strip().lstrip("vV") or version
@@ -43,11 +62,9 @@ def build_patch(
 ) -> tuple[Path, Path]:
     """Build ``whistle-patch-vX.Y.Z.zip`` and ``latest.json`` cleanly with stdlib only."""
     root = (repo_root or _REPO_ROOT).resolve()
-    default_ver, default_abi = _read_default_metadata()
+    default_ver, default_abi = _read_default_metadata(root)
 
-    clean_ver = (version if version is not None else default_ver).strip().lstrip("vV")
-    if not clean_ver:
-        raise ValueError("Version 不能为空。")
+    clean_ver = _validate_version(version if version is not None else default_ver)
     abi = default_abi if min_runtime_abi is None else int(min_runtime_abi)
 
     out_path = Path(out_dir)
@@ -71,7 +88,9 @@ def build_patch(
     )
 
     zip_name = f"whistle-patch-v{clean_ver}.zip"
-    zip_path = out_abs / zip_name
+    zip_path = (out_abs / zip_name).resolve()
+    if zip_path.parent != out_abs.resolve():
+        raise ValueError(f"非法补丁输出路径：{zip_path}")
     tmp_zip = out_abs / f".{zip_name}.{os.getpid()}.tmp"
     if tmp_zip.exists():
         tmp_zip.unlink()

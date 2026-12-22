@@ -51,7 +51,21 @@ jobs:
           else
             RELEASE_TAG="v${RAW_TAG#?}"
           fi
+          if [[ ! "${RELEASE_TAG}" =~ ^v[0-9]+(\.[0-9]+)*(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid RELEASE_TAG format: ${RELEASE_TAG}" >&2
+            exit 1
+          fi
           VERSION="${RELEASE_TAG#v}"
+          if [[ "${VERSION}" == *-* ]]; then
+            IS_PRERELEASE="true"
+          else
+            IS_PRERELEASE="false"
+          fi
+
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            git fetch origin --force "refs/tags/${RELEASE_TAG}:refs/tags/${RELEASE_TAG}"
+            git checkout --detach "refs/tags/${RELEASE_TAG}"
+          fi
 
           NOTES="${INPUT_NOTES}"
           if [ -z "${NOTES}" ]; then
@@ -72,19 +86,21 @@ jobs:
           LATEST_FILE="dist-patch/latest.json"
           test -f "${ZIP_FILE}"
           test -f "${LATEST_FILE}"
-          python -c "import json; json.load(open('${LATEST_FILE}', encoding='utf-8'))"
+          python -c 'import json, sys; json.load(open(sys.argv[1], encoding="utf-8"))' "${LATEST_FILE}"
 
           {
             echo "RELEASE_TAG=${RELEASE_TAG}"
             echo "VERSION=${VERSION}"
+            echo "IS_PRERELEASE=${IS_PRERELEASE}"
             echo "ZIP_FILE=${ZIP_FILE}"
             echo "LATEST_FILE=${LATEST_FILE}"
           } >> "${GITHUB_ENV}"
 
+          NOTES_DELIM="EOF_WHISTLE_NOTES_$(python -c 'import secrets; print(secrets.token_hex(16))')"
           {
-            echo "NOTES<<EOF_WHISTLE_NOTES"
+            echo "NOTES<<${NOTES_DELIM}"
             printf '%s\n' "${NOTES}"
-            echo "EOF_WHISTLE_NOTES"
+            echo "${NOTES_DELIM}"
           } >> "${GITHUB_ENV}"
 
       - name: Create or update GitHub Release
@@ -92,12 +108,18 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
+          RELEASE_FLAGS=()
+          if [ "${IS_PRERELEASE}" = "true" ]; then
+            RELEASE_FLAGS+=(--prerelease)
+          else
+            RELEASE_FLAGS+=(--latest)
+          fi
           if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
             gh release upload "${RELEASE_TAG}" "${ZIP_FILE}" "${LATEST_FILE}" --clobber
-            gh release edit "${RELEASE_TAG}" --title "Whistle ${RELEASE_TAG}" --notes "${NOTES}" --latest
+            gh release edit "${RELEASE_TAG}" --title "Whistle ${RELEASE_TAG}" --notes "${NOTES}" "${RELEASE_FLAGS[@]}"
           else
             gh release create "${RELEASE_TAG}" "${ZIP_FILE}" "${LATEST_FILE}" \
               --title "Whistle ${RELEASE_TAG}" \
               --notes "${NOTES}" \
-              --latest
+              "${RELEASE_FLAGS[@]}"
           fi

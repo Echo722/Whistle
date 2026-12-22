@@ -10,7 +10,6 @@ from typing import Any
 from PySide6.QtCore import QPoint, QPointF, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import (
     QColor,
-    QCursor,
     QIcon,
     QMouseEvent,
     QPainter,
@@ -73,6 +72,26 @@ if sys.platform == "win32":
     _USER32.GetSystemMetrics.argtypes = [ctypes.c_int]
     _USER32.GetSystemMetrics.restype = ctypes.c_int
 
+    _USER32.ScreenToClient.argtypes = [ctypes.c_void_p, ctypes.POINTER(_wintypes.POINT)]
+    _USER32.ScreenToClient.restype = _wintypes.BOOL
+
+    _GET_DPI_FOR_WINDOW = getattr(_USER32, "GetDpiForWindow", None)
+    if _GET_DPI_FOR_WINDOW is not None:
+        _GET_DPI_FOR_WINDOW.argtypes = [ctypes.c_void_p]
+        _GET_DPI_FOR_WINDOW.restype = ctypes.c_uint
+
+    _GET_SYSTEM_METRICS_FOR_DPI = getattr(_USER32, "GetSystemMetricsForDpi", None)
+    if _GET_SYSTEM_METRICS_FOR_DPI is not None:
+        _GET_SYSTEM_METRICS_FOR_DPI.argtypes = [ctypes.c_int, ctypes.c_uint]
+        _GET_SYSTEM_METRICS_FOR_DPI.restype = ctypes.c_int
+
+    def _get_system_metric_for_hwnd(hwnd: Any, index: int) -> int:
+        if _GET_DPI_FOR_WINDOW is not None and _GET_SYSTEM_METRICS_FOR_DPI is not None:
+            dpi = int(_GET_DPI_FOR_WINDOW(hwnd) or 0)
+            if dpi > 0:
+                return int(_GET_SYSTEM_METRICS_FOR_DPI(index, dpi))
+        return int(_USER32.GetSystemMetrics(index))
+
     _DWMAPI.DwmExtendFrameIntoClientArea.argtypes = [ctypes.c_void_p, ctypes.POINTER(_MARGINS)]
     _DWMAPI.DwmExtendFrameIntoClientArea.restype = ctypes.c_long
 
@@ -134,9 +153,9 @@ def handle_win32_native_event(
             if msg.wParam:
                 if _USER32.IsZoomed(hwnd):
                     params = _NCCALCSIZE_PARAMS.from_address(msg.lParam)
-                    pad = _USER32.GetSystemMetrics(92)  # SM_CXPADDEDBORDER
-                    fx = _USER32.GetSystemMetrics(32) + pad  # SM_CXSIZEFRAME
-                    fy = _USER32.GetSystemMetrics(33) + pad  # SM_CYSIZEFRAME
+                    pad = _get_system_metric_for_hwnd(hwnd, 92)  # SM_CXPADDEDBORDER
+                    fx = _get_system_metric_for_hwnd(hwnd, 32) + pad  # SM_CXSIZEFRAME
+                    fy = _get_system_metric_for_hwnd(hwnd, 33) + pad  # SM_CYSIZEFRAME
                     params.rgrc[0].left += fx
                     params.rgrc[0].top += fy
                     params.rgrc[0].right -= fx
@@ -174,7 +193,16 @@ def handle_win32_native_event(
                     return True, 15  # HTBOTTOM
 
             if title_bar.isVisible():
-                local_pos = title_bar.mapFromGlobal(QCursor.pos())
+                dpr = max(0.5, float(window.devicePixelRatioF()))
+                pt = _wintypes.POINT(x, y)
+                if _USER32.ScreenToClient(hwnd, ctypes.byref(pt)):
+                    win_pt = QPoint(int(round(pt.x / dpr)), int(round(pt.y / dpr)))
+                else:
+                    win_pt = QPoint(
+                        int(round((x - rect.left) / dpr)),
+                        int(round((y - rect.top) / dpr)),
+                    )
+                local_pos = title_bar.mapFrom(window, win_pt)
                 if title_bar.rect().contains(local_pos):
                     if title_bar.is_interactive_child(local_pos):
                         return True, 1  # HTCLIENT
