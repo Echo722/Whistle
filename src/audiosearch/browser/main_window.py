@@ -1601,6 +1601,9 @@ class BrowserWindow(QMainWindow):
         self._last_device_status_key: tuple[str, str, str] | None = None
 
         self._spot_client = spot_client or ReaperSpotClient()
+        from audiosearch.inference.coordinator import InferenceCoordinator
+
+        self._ai_coordinator = InferenceCoordinator()
         self._ai_index = ai_index
         self._ai_engine = ai_engine
         self._ai_init_lock = threading.Lock()
@@ -1812,18 +1815,23 @@ class BrowserWindow(QMainWindow):
             from audiosearch.agent.search_service import WhistleAgentService
 
             db_path = self.store.db_path
+            ai_profile = self._settings.ai_profile
             svc = WhistleAgentService(
                 db_path,
-                profile=self._settings.ai_profile,
+                profile=ai_profile,
                 store=self.store,
                 engine_getter=self._ensure_ai_engine,
                 index_getter=self._ensure_ai_index,
+                engine_peek=lambda: self._ai_engine,
+                index_peek=lambda: self._ai_index,
                 owner="desktop",
             )
             self._agent_ipc_server = WhistleIpcServer(svc)
             self._agent_ipc_server.start_background(
                 wait_ready=False,
-                pre_start=lambda: write_global_cli_config(db_path=db_path),
+                pre_start=lambda: write_global_cli_config(
+                    db_path=db_path, profile=ai_profile
+                ),
             )
             self._startup_profiler.mark("ipc_spawned")
         except Exception:
@@ -4899,9 +4907,13 @@ class BrowserWindow(QMainWindow):
 
     # -- AI Semantic Search, Find Similar & Background Indexing -------------
     def _ensure_ai_index(self) -> Any | None:
+        if self._closing:
+            return None
         if self._ai_index is not None:
             return self._ai_index
         with self._ai_init_lock:
+            if self._closing:
+                return None
             if self._ai_index is not None:
                 return self._ai_index
             try:
@@ -4914,17 +4926,23 @@ class BrowserWindow(QMainWindow):
                 return None
 
     def _ensure_ai_engine(self) -> Any | None:
+        if self._closing:
+            return None
         if self._ai_engine is not None:
             return self._ai_engine
         idx = self._ensure_ai_index()
-        if idx is None:
+        if idx is None or self._closing:
             return None
         with self._ai_init_lock:
+            if self._closing:
+                return None
             if self._ai_engine is not None:
                 return self._ai_engine
             from audiosearch.ai.search_engine import AiSearchEngine
 
-            self._ai_engine = AiSearchEngine(self.store, idx)
+            self._ai_engine = AiSearchEngine(
+                self.store, idx, coordinator=self._ai_coordinator
+            )
             return self._ai_engine
 
     @Slot()
@@ -5007,16 +5025,24 @@ class BrowserWindow(QMainWindow):
         if self._closing:
             return
         self._ai_coverage_initialized = True
-        self._apply_ai_coverage(cov, int(total))
+        indexing_active = (
+            self._ai_index_thread is not None and self._ai_index_thread.is_alive()
+        )
+        if indexing_active:
+            self._last_ai_coverage = cov
+        else:
+            self._apply_ai_coverage(cov, int(total))
         if not self._startup_ai_cov_logged:
             self._startup_ai_cov_logged = True
             self._startup_profiler.mark("post_show_ai_cov_done")
             self._maybe_flush_startup_profile()
-        if self._ai_warmup_pending and not self._ai_warmup_started:
+        if self._ai_warmup_pending and not self._ai_warmup_started and not indexing_active:
             self._ai_warmup_pending = False
             self._schedule_ai_warmup()
 
     def _refresh_ai_coverage(self) -> None:
+        if self._closing:
+            return
         idx = self._ensure_ai_index()
         if idx is None:
             self._apply_ai_coverage(None, 0)
@@ -5028,12 +5054,18 @@ class BrowserWindow(QMainWindow):
     @Slot()
     def _on_ai_coverage_reconciled(self) -> None:
         self._ai_prune_running = False
+        if self._closing:
+            return
+        if self._ai_index_thread is not None and self._ai_index_thread.is_alive():
+            return
         self._refresh_ai_coverage()
         if self._ai_mode and self._similar_request is None and not self.search_input.text().strip():
             self._update_ai_banner_idle()
 
     def _schedule_ai_orphan_prune(self) -> None:
         if self._closing or self._ai_prune_running:
+            return
+        if self._ai_index_thread is not None and self._ai_index_thread.is_alive():
             return
         idx = self._ensure_ai_index()
         if idx is None or not hasattr(idx, "prune_missing_file_ids"):
@@ -6382,7 +6414,7 @@ class BrowserWindow(QMainWindow):
 
     @Slot(int, str)
     def _on_ai_search_failed(self, generation: int, message: str) -> None:
-        if generation != self._ai_search_gen:
+        if self._closing or generation != self._ai_search_gen:
             return
         self._pending_ai_scroll_top = False
         self.ai_banner.setVisible(True)
@@ -6406,7 +6438,11 @@ class BrowserWindow(QMainWindow):
         self._ai_warmup_timer.stop()
         self._ai_warmup_cancel.set()
         self._ai_worker.cancel_warmup()
-        indexer = VectorIndexer(self.store.db_path, profile=self._settings.ai_profile)
+        indexer = VectorIndexer(
+            self.store.db_path,
+            profile=self._settings.ai_profile,
+            coordinator=self._ai_coordinator,
+        )
         self._ai_indexer = indexer
         self.ai_index_btn.setText("暂停建库")
         self.status_ai.setText("AI 建库启动中…")
@@ -6435,6 +6471,8 @@ class BrowserWindow(QMainWindow):
 
     @Slot(object)
     def _on_ai_index_progress(self, p: Any) -> None:
+        if self._closing:
+            return
         total = max(1, 2 * int(p.total_files))
         pct = min(100, int(round(((p.text_done + p.audio_done) / total) * 100.0)))
         if p.status == "paused":
@@ -6447,6 +6485,8 @@ class BrowserWindow(QMainWindow):
 
     @Slot(object)
     def _on_ai_index_done(self, report: Any) -> None:
+        if self._closing:
+            return
         self.ai_index_btn.setText("AI 建库")
         self._refresh_ai_coverage()
         if self._ai_mode and self._similar_request is None and not self.search_input.text().strip():
@@ -6458,6 +6498,8 @@ class BrowserWindow(QMainWindow):
 
     @Slot(str)
     def _on_ai_index_failed(self, message: str) -> None:
+        if self._closing:
+            return
         self.ai_index_btn.setText("AI 建库")
         lines = [line.strip() for line in str(message).splitlines() if line.strip()]
         summary = lines[0] if lines else "未知错误"
@@ -6549,8 +6591,6 @@ class BrowserWindow(QMainWindow):
             if self._agent_ipc_server is not None
             else None
         )
-        engine_to_close = self._ai_engine if self._ai_owns_engine else None
-        ai_worker_thread = self._ai_worker.begin_shutdown(engine_to_close=engine_to_close)
         query_thread = self._query_worker.begin_shutdown()
         peak_thread = self._peak_worker.begin_shutdown()
         online_thread = self._online_worker.begin_shutdown()
@@ -6558,15 +6598,28 @@ class BrowserWindow(QMainWindow):
         table_threads = self.table_model.begin_shutdown()
         thumb_threads = self.thumbnail_manager.begin_shutdown()
         self.store.interrupt_all()
+        with self._ai_init_lock:
+            idx_for_interrupt = self._ai_index
         if (
             self._ai_owns_index
-            and self._ai_index is not None
-            and hasattr(self._ai_index, "interrupt_all")
+            and idx_for_interrupt is not None
+            and hasattr(idx_for_interrupt, "interrupt_all")
         ):
-            self._ai_index.interrupt_all()
+            idx_for_interrupt.interrupt_all()
 
-        # Phase 2: converge all workers under one shared short deadline.
+        # Phase 2: stop & join embedded IPC first before closing AI engine/index/store.
         deadline = time.monotonic() + 0.5
+        if agent_ipc_thread is not None and agent_ipc_thread.is_alive():
+            rem = max(0.0, deadline - time.monotonic())
+            agent_ipc_thread.join(timeout=rem)
+
+        ipc_lingering = bool(agent_ipc_thread is not None and agent_ipc_thread.is_alive())
+        with self._ai_init_lock:
+            engine_to_close = (
+                self._ai_engine if (self._ai_owns_engine and not ipc_lingering) else None
+            )
+        ai_worker_thread = self._ai_worker.begin_shutdown(engine_to_close=engine_to_close)
+
         fast_candidates = [
             *table_threads,
             *thumb_threads,
@@ -6608,13 +6661,22 @@ class BrowserWindow(QMainWindow):
         }
         self._has_lingering_workers = bool(lingering_tids)
 
-        # Phase 3: close SQLite connections safely without blocking on lingering threads.
-        if self._ai_owns_index and self._ai_index is not None and hasattr(self._ai_index, "close"):
+        # Phase 3: close shared AI encoders & SQLite connections safely.
+        ai_threads_lingering = any(
+            th is not None and th.is_alive()
+            for th in (agent_ipc_thread, self._ai_index_thread, ai_worker_thread)
+        )
+        if not ai_threads_lingering:
+            self._ai_coordinator.close_all()
+
+        with self._ai_init_lock:
+            idx_to_close = self._ai_index
+        if self._ai_owns_index and idx_to_close is not None and hasattr(idx_to_close, "close"):
             try:
-                self._ai_index.close(skip_thread_ids=lingering_tids)
+                idx_to_close.close(skip_thread_ids=lingering_tids)
             except TypeError:
                 if not lingering_tids:
-                    self._ai_index.close()
+                    idx_to_close.close()
         self.store.close(skip_thread_ids=lingering_tids)
 
         event.accept()

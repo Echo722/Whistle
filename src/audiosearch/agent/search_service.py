@@ -219,6 +219,8 @@ class WhistleAgentService:
         store: LibraryStore | None = None,
         engine_getter: Callable[[], AiSearchEngine | None] | None = None,
         index_getter: Callable[[], LibraryVectorIndex | None] | None = None,
+        engine_peek: Callable[[], AiSearchEngine | None] | None = None,
+        index_peek: Callable[[], LibraryVectorIndex | None] | None = None,
         owner: str = "headless",
     ) -> None:
         self.db_path = Path(db_path).resolve()
@@ -232,6 +234,10 @@ class WhistleAgentService:
         self.store = store if store is not None else LibraryStore(self.db_path)
         self._external_engine_getter = engine_getter
         self._external_index_getter = index_getter
+        self._external_engine_peek = engine_peek
+        self._external_index_peek = index_peek
+        self._cached_external_engine: AiSearchEngine | None = None
+        self._cached_external_index: LibraryVectorIndex | None = None
 
         self._index: LibraryVectorIndex | None = None
         self._engine: AiSearchEngine | None = None
@@ -247,13 +253,13 @@ class WhistleAgentService:
     def _get_index(self) -> LibraryVectorIndex:
         if self._external_index_getter is not None:
             ext_idx = self._external_index_getter()
-            if ext_idx is not None:
-                return ext_idx
+            if ext_idx is None:
+                raise RuntimeError("Desktop AI index is unavailable or shutting down.")
+            self._cached_external_index = ext_idx
+            return ext_idx
         with self._lock:
             cur_mtime = self._index_db_mtime_ns()
-            if self._index is None or (
-                self._index_mtime_ns >= 0 and cur_mtime != self._index_mtime_ns
-            ):
+            if self._index is None or cur_mtime != self._index_mtime_ns:
                 if self._index is not None and hasattr(self._index, "close"):
                     try:
                         self._index.close()
@@ -263,14 +269,16 @@ class WhistleAgentService:
                 self._index = LibraryVectorIndex(vec_dir, profile=self.profile)
                 if self._engine is not None:
                     self._engine.index = self._index
-                self._index_mtime_ns = cur_mtime
+                self._index_mtime_ns = self._index_db_mtime_ns()
             return self._index
 
     def _get_engine(self) -> AiSearchEngine:
         if self._external_engine_getter is not None:
             ext_eng = self._external_engine_getter()
-            if ext_eng is not None:
-                return ext_eng
+            if ext_eng is None:
+                raise RuntimeError("Desktop AI engine is unavailable or shutting down.")
+            self._cached_external_engine = ext_eng
+            return ext_eng
         with self._lock:
             idx = self._get_index()
             if self._engine is None:
@@ -282,11 +290,13 @@ class WhistleAgentService:
             return self._engine
 
     def loaded_models(self) -> list[str]:
-        eng = (
-            self._external_engine_getter()
-            if self._external_engine_getter is not None
-            else self._engine
-        )
+        """Pure read-only inspection of loaded models; never initializes AI engine or index."""
+        if self._external_engine_peek is not None:
+            eng = self._external_engine_peek()
+        elif self._external_engine_getter is not None:
+            eng = self._cached_external_engine
+        else:
+            eng = self._engine
         if eng is None:
             return []
         loaded: list[str] = []
@@ -294,7 +304,42 @@ class WhistleAgentService:
             loaded.append("text")
         if getattr(eng, "_audio_loaded", False):
             loaded.append("audio")
+        coord = getattr(eng, "_coordinator", None)
+        if coord is not None and hasattr(coord, "loaded_towers"):
+            for tower in coord.loaded_towers():
+                if tower not in loaded:
+                    loaded.append(tower)
         return loaded
+
+    def close_current_thread(self) -> None:
+        """Close the calling thread's SQLite connections on store and any opened vector index."""
+        if hasattr(self.store, "close_current_thread"):
+            try:
+                self.store.close_current_thread()
+            except Exception:
+                pass
+        indices: list[Any] = []
+        if self._index is not None:
+            indices.append(self._index)
+        if self._cached_external_index is not None:
+            indices.append(self._cached_external_index)
+        if self._external_index_peek is not None:
+            try:
+                peeked = self._external_index_peek()
+            except Exception:
+                peeked = None
+            if peeked is not None:
+                indices.append(peeked)
+        seen: set[int] = set()
+        for idx in indices:
+            if id(idx) in seen:
+                continue
+            seen.add(id(idx))
+            if hasattr(idx, "close_current_thread"):
+                try:
+                    idx.close_current_thread()
+                except Exception:
+                    pass
 
     def unload_gpu_models(self) -> None:
         """Unload owned GPU encoders (never closes an engine borrowed from BrowserWindow)."""
@@ -705,7 +750,8 @@ class WhistleAgentService:
         if not plans:
             return
         cov = engine.index.coverage(self.store.total_file_count())
-        with engine._lock:
+        slot = engine.inference_slot() if hasattr(engine, "inference_slot") else engine._lock
+        with slot:
             if cov.text_files > 0:
                 uncached_texts = list(
                     dict.fromkeys(

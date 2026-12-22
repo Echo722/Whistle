@@ -92,13 +92,18 @@ class ModelFingerprint:
 
 
 def l2_normalize(matrix, *, eps: float = 1e-12):
-    """Row-wise L2 normalization; raises instead of returning a zero row."""
+    """Row-wise L2 normalization; raises on zero or non-finite rows."""
     import numpy as np
 
-    norms = np.linalg.norm(matrix, axis=1, keepdims=True)
+    arr = np.asarray(matrix, dtype=np.float32)
+    if not np.all(np.isfinite(arr)):
+        raise ValueError("cannot normalize non-finite vector (contains NaN or Inf)")
+    norms = np.linalg.norm(arr, axis=1, keepdims=True)
+    if not np.all(np.isfinite(norms)):
+        raise ValueError("cannot normalize vector with non-finite norm")
     if np.any(norms < eps):
         raise ValueError("cannot normalize a zero vector")
-    return (matrix / norms).astype(np.float32)
+    return (arr / norms).astype(np.float32)
 
 
 __all__ = [

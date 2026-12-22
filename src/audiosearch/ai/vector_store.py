@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import sqlite3
 import threading
-from collections.abc import Callable, Iterable
+import time
+import uuid
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -17,7 +21,132 @@ from audiosearch.inference.clap2_encoder import DEFAULT_CLAP2_MODEL, SMALL_CLAP2
 from audiosearch.inference.qwen3_encoder import DEFAULT_QWEN3_MODEL, DEFAULT_QWEN3_MRL_DIM
 
 _CHUNK_ROWS = 65_536
+_LOCK_TIMEOUT_SEC = 60.0
 _CUDA_TORCH_CACHE: tuple[bool, Any | None] | None = None
+
+
+@dataclass
+class _PathLockState:
+    rlock: threading.RLock
+    depth: int = 0
+    fh: Any = None
+
+
+_PROCESS_FILE_LOCKS_GUARD = threading.Lock()
+_PROCESS_FILE_LOCKS: dict[str, _PathLockState] = {}
+
+
+def _process_lock_state(lock_path: Path) -> _PathLockState:
+    try:
+        key = os.path.normcase(str(lock_path.resolve()))
+    except OSError:
+        key = os.path.normcase(str(lock_path))
+    with _PROCESS_FILE_LOCKS_GUARD:
+        state = _PROCESS_FILE_LOCKS.get(key)
+        if state is None:
+            state = _PathLockState(rlock=threading.RLock())
+            _PROCESS_FILE_LOCKS[key] = state
+        return state
+
+
+def _is_lock_busy_error(exc: OSError) -> bool:
+    if isinstance(exc, BlockingIOError):
+        return True
+    err_no = getattr(exc, "errno", None)
+    if err_no in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+        return True
+    win_err = getattr(exc, "winerror", None)
+    return win_err in (32, 33)
+
+
+@contextmanager
+def _interprocess_file_lock(
+    lock_path: Path, *, timeout_sec: float = _LOCK_TIMEOUT_SEC
+) -> Iterator[None]:
+    """Reentrant cross-thread + cross-process lock on byte 0 of ``lock_path``."""
+    state = _process_lock_state(lock_path)
+    state.rlock.acquire()
+    try:
+        if state.depth == 0:
+            lock_path.parent.mkdir(parents=True, exist_ok=True)
+            fh = lock_path.open("a+b")
+            try:
+                fh.seek(0, os.SEEK_END)
+                if fh.tell() == 0:
+                    fh.write(b"\x00")
+                    fh.flush()
+                deadline = time.monotonic() + max(0.05, float(timeout_sec))
+                delay = 0.005
+                while True:
+                    try:
+                        if os.name == "nt":
+                            import msvcrt
+
+                            fh.seek(0)
+                            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                        else:
+                            import fcntl
+
+                            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except OSError as exc:
+                        if not _is_lock_busy_error(exc):
+                            raise
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError(
+                                f"Timed out after {timeout_sec:.1f}s acquiring lock {lock_path}"
+                            ) from exc
+                        time.sleep(delay)
+                        delay = min(0.1, delay * 1.5)
+            except BaseException:
+                try:
+                    fh.close()
+                except OSError:
+                    pass
+                raise
+            state.fh = fh
+        state.depth += 1
+        try:
+            yield
+        finally:
+            state.depth -= 1
+            if state.depth == 0 and state.fh is not None:
+                fh = state.fh
+                state.fh = None
+                try:
+                    if os.name == "nt":
+                        import msvcrt
+
+                        fh.seek(0)
+                        msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                    else:
+                        import fcntl
+
+                        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                except OSError:
+                    pass
+                try:
+                    fh.close()
+                except OSError:
+                    pass
+    finally:
+        state.rlock.release()
+
+
+@contextmanager
+def _immediate_tx(conn: sqlite3.Connection) -> Iterator[None]:
+    """Run an explicit SQLite ``BEGIN IMMEDIATE`` transaction."""
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        yield
+    except BaseException:
+        try:
+            conn.rollback()
+        except sqlite3.Error:
+            pass
+        raise
+    else:
+        conn.commit()
 
 
 def _try_cuda_torch() -> Any | None:
@@ -135,10 +264,16 @@ CREATE INDEX IF NOT EXISTS idx_audio_rows_active_file ON audio_rows(active, file
 
 def _l2_normalize_f32(vectors: np.ndarray) -> np.ndarray:
     arr = np.asarray(vectors, dtype=np.float32)
+    if not np.all(np.isfinite(arr)):
+        raise ValueError("Vector contains non-finite values (NaN or Inf)")
     if arr.ndim == 1:
         norm = float(np.linalg.norm(arr))
+        if not np.isfinite(norm):
+            raise ValueError("Vector norm is non-finite")
         return arr / norm if norm > 1e-12 else arr
     norms = np.linalg.norm(arr, axis=1, keepdims=True)
+    if not np.all(np.isfinite(norms)):
+        raise ValueError("Vector norm is non-finite")
     norms = np.where(norms > 1e-12, norms, 1.0)
     return (arr / norms).astype(np.float32)
 
@@ -165,6 +300,7 @@ class LibraryVectorIndex:
         self.directory = Path(directory)
         self.directory.mkdir(parents=True, exist_ok=True)
         self.db_path = self.directory / "index.sqlite3"
+        self.lock_path = self.directory / "index.lock"
         self.text_vec_path = self.directory / "text.f16"
         self.audio_vec_path = self.directory / "audio.f16"
 
@@ -173,67 +309,94 @@ class LibraryVectorIndex:
         self._conns_lock = threading.Lock()
         self._local = threading.local()
         self._conns: list[tuple[int, sqlite3.Connection]] = []
+        self._active_conn_ids: set[int] = set()
 
         self._text_cache_sig: tuple[int, int, int] | None = None
-        self._text_meta_rev: tuple[int, int] | None = None
+        self._text_meta_rev: int | None = None
         self._text_file_ids = np.zeros(0, dtype=np.int64)
         self._text_active = np.zeros(0, dtype=bool)
         self.text_meta_cache_path = self.directory / "text_meta.npz"
 
         self._audio_cache_sig: tuple[int, int, int] | None = None
-        self._audio_meta_rev: tuple[int, int] | None = None
+        self._audio_meta_rev: int | None = None
         self._audio_file_ids = np.zeros(0, dtype=np.int64)
         self._audio_active = np.zeros(0, dtype=bool)
         self._audio_starts = np.zeros(0, dtype=np.float32)
         self._audio_ends = np.zeros(0, dtype=np.float32)
         self.audio_meta_cache_path = self.directory / "audio_meta.npz"
 
-        self._write_epoch = 0
-        self._coverage_cache: tuple[tuple[int, int], int, int, int] | None = None
+        self._coverage_cache: tuple[int, int, int, int] | None = None
 
-        self._init_storage()
+        try:
+            self._init_storage()
+        except BaseException:
+            self.close()
+            raise
+
+    def _write_file_lock(self, timeout_sec: float = _LOCK_TIMEOUT_SEC):
+        return _interprocess_file_lock(self.lock_path, timeout_sec=timeout_sec)
 
     def _conn(self) -> sqlite3.Connection:
         conn: sqlite3.Connection | None = getattr(self._local, "conn", None)
-        if conn is None:
-            conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
-            conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA busy_timeout = 5000")
-            conn.execute("PRAGMA cache_size = -65536")
-            conn.execute("PRAGMA temp_store = MEMORY")
-            conn.execute("PRAGMA journal_mode = WAL")
-            conn.execute("PRAGMA synchronous = NORMAL")
-            try:
-                conn.execute("PRAGMA mmap_size = 268435456")
-                conn.execute("PRAGMA journal_size_limit = 67108864")
-            except sqlite3.Error:
-                pass
-            self._local.conn = conn
-            tid = threading.get_ident()
+        if conn is not None:
             with self._conns_lock:
-                self._conns.append((tid, conn))
+                if id(conn) in self._active_conn_ids:
+                    return conn
+            self._local.conn = None
+            conn = None
+        conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout = 5000")
+        conn.execute("PRAGMA cache_size = -65536")
+        conn.execute("PRAGMA temp_store = MEMORY")
+        conn.execute("PRAGMA journal_mode = WAL")
+        conn.execute("PRAGMA synchronous = NORMAL")
+        try:
+            conn.execute("PRAGMA mmap_size = 268435456")
+            conn.execute("PRAGMA journal_size_limit = 67108864")
+        except sqlite3.Error:
+            pass
+        self._local.conn = conn
+        tid = threading.get_ident()
+        with self._conns_lock:
+            self._conns.append((tid, conn))
+            self._active_conn_ids.add(id(conn))
         return conn
 
     def _init_storage(self) -> None:
-        conn = self._conn()
-        conn.executescript(_INDEX_SCHEMA_SQL)
-        conn.execute(
-            "INSERT OR IGNORE INTO index_meta(key, value) VALUES (?, ?)",
-            ("profile", self.profile.name),
-        )
-        conn.execute(
-            "INSERT OR IGNORE INTO index_meta(key, value) VALUES (?, ?)",
-            ("text_dim", str(self.profile.text_dim)),
-        )
-        conn.execute(
-            "INSERT OR IGNORE INTO index_meta(key, value) VALUES (?, ?)",
-            ("audio_dim", str(self.profile.audio_dim)),
-        )
-        conn.commit()
-        if not self.text_vec_path.exists():
-            self.text_vec_path.touch()
-        if not self.audio_vec_path.exists():
-            self.audio_vec_path.touch()
+        with self._write_file_lock():
+            conn = self._conn()
+            conn.executescript(_INDEX_SCHEMA_SQL)
+            existing = {
+                str(r["key"]): str(r["value"])
+                for r in conn.execute("SELECT key, value FROM index_meta").fetchall()
+            }
+            expected = {
+                "profile": self.profile.name,
+                "text_dim": str(self.profile.text_dim),
+                "audio_dim": str(self.profile.audio_dim),
+                "text_model_id": self.profile.text_model_id,
+                "audio_model_id": self.profile.audio_model_id,
+            }
+            for key in ("profile", "text_dim", "audio_dim", "text_model_id", "audio_model_id"):
+                if key in existing and existing[key] != expected[key]:
+                    raise ValueError(
+                        f"Incompatible vector index in {self.directory}: "
+                        f"index_meta[{key!r}]={existing[key]!r}, expected {expected[key]!r}"
+                    )
+            with _immediate_tx(conn):
+                for key, val in expected.items():
+                    conn.execute(
+                        "INSERT OR IGNORE INTO index_meta(key, value) VALUES (?, ?)",
+                        (key, val),
+                    )
+                conn.execute(
+                    "INSERT OR IGNORE INTO index_meta(key, value) VALUES ('mutation_rev', '0')"
+                )
+            if not self.text_vec_path.exists():
+                self.text_vec_path.touch()
+            if not self.audio_vec_path.exists():
+                self.audio_vec_path.touch()
 
     def interrupt_all(self) -> None:
         """Interrupt any in-flight SQLite operations across tracked connections."""
@@ -256,6 +419,7 @@ class LibraryVectorIndex:
             self._conns = [
                 (tid, c) for tid, c in self._conns if not (tid == cur_tid and c is conn)
             ]
+            self._active_conn_ids.discard(id(conn))
         try:
             conn.close()
         except sqlite3.Error:
@@ -264,6 +428,7 @@ class LibraryVectorIndex:
     def close(self, *, skip_thread_ids: set[int] | None = None) -> None:
         self.interrupt_all()
         skip = skip_thread_ids or set()
+        cur_tid = threading.get_ident()
         to_close: list[sqlite3.Connection] = []
         kept: list[tuple[int, sqlite3.Connection]] = []
         with self._conns_lock:
@@ -272,23 +437,37 @@ class LibraryVectorIndex:
                     kept.append((tid, conn))
                 else:
                     to_close.append(conn)
+                    self._active_conn_ids.discard(id(conn))
             self._conns = kept
-        self._local = threading.local()
+        if cur_tid not in skip:
+            self._local.conn = None
         for conn in to_close:
             try:
                 conn.close()
             except sqlite3.Error:
                 pass
 
-    def _db_revision(self, conn: sqlite3.Connection) -> tuple[int, int]:
-        row = conn.execute("PRAGMA data_version").fetchone()
-        with self._cov_lock:
-            epoch = self._write_epoch
-        return epoch, (int(row[0]) if row is not None else 0)
+    @staticmethod
+    def _read_mutation_rev(conn: sqlite3.Connection) -> int:
+        row = conn.execute(
+            "SELECT value FROM index_meta WHERE key = 'mutation_rev'"
+        ).fetchone()
+        if row is None:
+            return 0
+        try:
+            return int(row[0])
+        except (TypeError, ValueError):
+            return 0
+
+    @staticmethod
+    def _bump_mutation_rev(conn: sqlite3.Connection) -> None:
+        conn.execute(
+            "INSERT INTO index_meta(key, value) VALUES ('mutation_rev', '1') "
+            "ON CONFLICT(key) DO UPDATE SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT)"
+        )
 
     def _invalidate_mem_caches(self, *, text: bool = False, audio: bool = False) -> None:
         with self._cov_lock:
-            self._write_epoch += 1
             self._coverage_cache = None
         if text:
             self._text_cache_sig = None
@@ -312,7 +491,7 @@ class LibraryVectorIndex:
         )
 
     def _read_persisted_coverage(
-        self, conn: sqlite3.Connection
+        self, conn: sqlite3.Connection, *, expected_rev: int
     ) -> tuple[int, int, int] | None:
         row = conn.execute(
             "SELECT value FROM index_meta WHERE key = 'coverage_cache'"
@@ -322,6 +501,8 @@ class LibraryVectorIndex:
         try:
             payload = json.loads(str(row[0]))
             if not isinstance(payload, dict):
+                return None
+            if int(payload.get("mutation_rev", -1)) != int(expected_rev):
                 return None
             t_max, a_max = self._max_row_sig(conn)
             if (
@@ -345,7 +526,8 @@ class LibraryVectorIndex:
         audio_files: int,
         audio_windows: int,
         row_sig: tuple[int, int],
-    ) -> None:
+        mutation_rev: int,
+    ) -> bool:
         payload = json.dumps(
             {
                 "text_files": int(text_files),
@@ -353,33 +535,46 @@ class LibraryVectorIndex:
                 "audio_windows": int(audio_windows),
                 "text_max_row": int(row_sig[0]),
                 "audio_max_row": int(row_sig[1]),
+                "mutation_rev": int(mutation_rev),
             },
             separators=(",", ":"),
         )
         try:
-            with conn:
+            with _immediate_tx(conn):
+                cur_rev = self._read_mutation_rev(conn)
+                if cur_rev != int(mutation_rev):
+                    return False
                 conn.execute(
                     "INSERT INTO index_meta(key, value) VALUES ('coverage_cache', ?) "
                     "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                     (payload,),
                 )
+            return True
         except sqlite3.Error:
-            pass
+            return False
 
     def coverage(self, total_files: int) -> IndexCoverage:
         conn = self._conn()
+        rev_before = self._read_mutation_rev(conn)
         with self._cov_lock:
-            epoch = self._write_epoch
             cached = self._coverage_cache
-        data_row = conn.execute("PRAGMA data_version").fetchone()
-        rev = (epoch, int(data_row[0]) if data_row is not None else 0)
-        if cached is not None and cached[0] == rev:
+        if cached is not None and cached[0] == rev_before:
             _, text_files, audio_files, audio_windows = cached
         else:
-            persisted = self._read_persisted_coverage(conn)
+            persisted = self._read_persisted_coverage(conn, expected_rev=rev_before)
             if persisted is not None:
                 text_files, audio_files, audio_windows = persisted
+                rev_after = self._read_mutation_rev(conn)
+                if rev_after == rev_before:
+                    with self._cov_lock:
+                        self._coverage_cache = (
+                            rev_after,
+                            text_files,
+                            audio_files,
+                            audio_windows,
+                        )
             else:
+                rev_start = self._read_mutation_rev(conn)
                 row_sig_before = self._max_row_sig(conn)
                 text_files = int(
                     conn.execute(
@@ -392,21 +587,24 @@ class LibraryVectorIndex:
                 audio_files = int(audio_row[0])
                 audio_windows = int(audio_row[1])
                 row_sig_after = self._max_row_sig(conn)
-                with self._cov_lock:
-                    same_epoch = self._write_epoch == epoch
-                if same_epoch and row_sig_before == row_sig_after:
-                    self._write_persisted_coverage(
+                rev_end = self._read_mutation_rev(conn)
+                if rev_start == rev_end and row_sig_before == row_sig_after:
+                    wrote = self._write_persisted_coverage(
                         conn,
                         text_files=text_files,
                         audio_files=audio_files,
                         audio_windows=audio_windows,
                         row_sig=row_sig_after,
+                        mutation_rev=rev_end,
                     )
-            data_row_after = conn.execute("PRAGMA data_version").fetchone()
-            rev_after = (epoch, int(data_row_after[0]) if data_row_after is not None else 0)
-            with self._cov_lock:
-                if self._write_epoch == epoch:
-                    self._coverage_cache = (rev_after, text_files, audio_files, audio_windows)
+                    if wrote and self._read_mutation_rev(conn) == rev_end:
+                        with self._cov_lock:
+                            self._coverage_cache = (
+                                rev_end,
+                                text_files,
+                                audio_files,
+                                audio_windows,
+                            )
         return IndexCoverage(
             profile=self.profile.name,
             total_files=max(0, int(total_files)),
@@ -441,9 +639,9 @@ class LibraryVectorIndex:
             return 0, 0
         text_deactivated = 0
         audio_deactivated = 0
-        with self._lock:
+        with self._lock, self._write_file_lock():
             conn = self._conn()
-            with conn:
+            with _immediate_tx(conn):
                 for i in range(0, len(ids), 500):
                     chunk = ids[i : i + 500]
                     placeholders = ",".join("?" for _ in chunk)
@@ -458,6 +656,7 @@ class LibraryVectorIndex:
                     )
                     audio_deactivated += max(0, int(cur_a.rowcount or 0))
                 if text_deactivated > 0 or audio_deactivated > 0:
+                    self._bump_mutation_rev(conn)
                     self._clear_persisted_coverage(conn)
             if text_deactivated > 0 or audio_deactivated > 0:
                 self._invalidate_mem_caches(
@@ -473,7 +672,7 @@ class LibraryVectorIndex:
             if isinstance(valid_file_ids, set)
             else {int(fid) for fid in valid_file_ids}
         )
-        with self._lock:
+        with self._lock, self._write_file_lock():
             conn = self._conn()
             orphan_text = [
                 int(r[0])
@@ -489,7 +688,7 @@ class LibraryVectorIndex:
                 return 0, 0
             text_deactivated = 0
             audio_deactivated = 0
-            with conn:
+            with _immediate_tx(conn):
                 for i in range(0, len(orphan_text), 500):
                     chunk = orphan_text[i : i + 500]
                     placeholders = ",".join("?" for _ in chunk)
@@ -507,6 +706,7 @@ class LibraryVectorIndex:
                     )
                     audio_deactivated += max(0, int(cur_a.rowcount or 0))
                 if text_deactivated > 0 or audio_deactivated > 0:
+                    self._bump_mutation_rev(conn)
                     self._clear_persisted_coverage(conn)
             if text_deactivated > 0 or audio_deactivated > 0:
                 self._invalidate_mem_caches(
@@ -543,9 +743,17 @@ class LibraryVectorIndex:
             raise ValueError(
                 f"Expected ({len(items)}, {self.profile.text_dim}) text vectors, got {arr.shape}"
             )
+        if len(items) > 1:
+            last_pos: dict[int, int] = {}
+            for pos, (fid, _, _) in enumerate(items):
+                last_pos[int(fid)] = pos
+            if len(last_pos) < len(items):
+                keep_idx = sorted(last_pos.values())
+                items = [items[i] for i in keep_idx]
+                arr = arr[keep_idx]
         raw_bytes = np.ascontiguousarray(arr, dtype=np.float16).tobytes()
 
-        with self._lock:
+        with self._lock, self._write_file_lock():
             conn = self._conn()
             row = conn.execute("SELECT COALESCE(MAX(row_idx) + 1, 0) FROM text_rows").fetchone()
             start_idx = self._reconcile_binary_tail(
@@ -554,9 +762,10 @@ class LibraryVectorIndex:
             with self.text_vec_path.open("ab") as fh:
                 fh.write(raw_bytes)
                 fh.flush()
+                os.fsync(fh.fileno())
 
             file_ids = list({int(fid) for fid, _, _ in items})
-            with conn:
+            with _immediate_tx(conn):
                 for i in range(0, len(file_ids), 500):
                     chunk = file_ids[i : i + 500]
                     placeholders = ",".join("?" for _ in chunk)
@@ -572,6 +781,7 @@ class LibraryVectorIndex:
                         for offset, (fid, mtime, h) in enumerate(items)
                     ],
                 )
+                self._bump_mutation_rev(conn)
                 self._clear_persisted_coverage(conn)
             self._invalidate_mem_caches(text=True)
             return len(items)
@@ -590,9 +800,23 @@ class LibraryVectorIndex:
             raise ValueError(
                 f"Expected ({len(row_spans)}, {self.profile.audio_dim}) audio vectors, got {arr.shape}"
             )
+        if len(row_spans) > 1:
+            last_mtime_for_fid: dict[int, int] = {}
+            for fid, mtime, _s0, _s1 in row_spans:
+                last_mtime_for_fid[int(fid)] = int(mtime)
+            span_last: dict[tuple[int, float, float], int] = {}
+            for pos, (fid, mtime, s0, s1) in enumerate(row_spans):
+                fid_i = int(fid)
+                if int(mtime) != last_mtime_for_fid[fid_i]:
+                    continue
+                span_last[(fid_i, float(s0), float(s1))] = pos
+            selected_positions = sorted(span_last.values())
+            if len(selected_positions) < len(row_spans):
+                row_spans = [row_spans[i] for i in selected_positions]
+                arr = arr[selected_positions]
         raw_bytes = np.ascontiguousarray(arr, dtype=np.float16).tobytes()
 
-        with self._lock:
+        with self._lock, self._write_file_lock():
             conn = self._conn()
             row = conn.execute("SELECT COALESCE(MAX(row_idx) + 1, 0) FROM audio_rows").fetchone()
             start_idx = self._reconcile_binary_tail(
@@ -601,9 +825,10 @@ class LibraryVectorIndex:
             with self.audio_vec_path.open("ab") as fh:
                 fh.write(raw_bytes)
                 fh.flush()
+                os.fsync(fh.fileno())
 
             file_ids = list({int(fid) for fid, _ in file_metas} | {int(s[0]) for s in row_spans})
-            with conn:
+            with _immediate_tx(conn):
                 for i in range(0, len(file_ids), 500):
                     chunk = file_ids[i : i + 500]
                     placeholders = ",".join("?" for _ in chunk)
@@ -619,6 +844,7 @@ class LibraryVectorIndex:
                         for offset, (fid, mtime, s0, s1) in enumerate(row_spans)
                     ],
                 )
+                self._bump_mutation_rev(conn)
                 self._clear_persisted_coverage(conn)
             self._invalidate_mem_caches(audio=True)
             return len(row_spans)
@@ -626,10 +852,20 @@ class LibraryVectorIndex:
     # -- fast chunked search ----------------------------------------------
     @staticmethod
     def _save_meta_npz(cache_path: Path, **arrays: np.ndarray) -> None:
-        tmp = cache_path.parent / f".{cache_path.stem}.{os.getpid()}.tmp.npz"
+        tmp = cache_path.parent / (
+            f".{cache_path.stem}.{os.getpid()}.{threading.get_ident()}"
+            f".{uuid.uuid4().hex[:8]}.tmp.npz"
+        )
         try:
             np.savez(tmp, **arrays)
-            os.replace(tmp, cache_path)
+            for attempt in range(6):
+                try:
+                    os.replace(tmp, cache_path)
+                    return
+                except PermissionError:
+                    if os.name != "nt" or attempt == 5:
+                        raise
+                    time.sleep(0.01 * (attempt + 1))
         except OSError:
             try:
                 tmp.unlink(missing_ok=True)
@@ -663,13 +899,14 @@ class LibraryVectorIndex:
 
     def _ensure_text_meta(self) -> tuple[np.ndarray, np.ndarray]:
         conn = self._conn()
-        rev = self._db_revision(conn)
+        rev = self._read_mutation_rev(conn)
         if rev == self._text_meta_rev and self._text_cache_sig is not None:
             return self._text_file_ids, self._text_active
 
         sig = self._query_row_sig(conn, "text_rows")
         if sig == self._text_cache_sig:
-            self._text_meta_rev = rev
+            rev_after = self._read_mutation_rev(conn)
+            self._text_meta_rev = rev if rev == rev_after else None
             return self._text_file_ids, self._text_active
 
         loaded = self._load_meta_npz(self.text_meta_cache_path, sig, ("fids", "active"))
@@ -677,7 +914,8 @@ class LibraryVectorIndex:
             self._text_file_ids = loaded["fids"]
             self._text_active = loaded["active"]
             self._text_cache_sig = sig
-            self._text_meta_rev = rev
+            rev_after = self._read_mutation_rev(conn)
+            self._text_meta_rev = rev if rev == rev_after else None
             return self._text_file_ids, self._text_active
 
         n = sig[1] + 1 if sig[0] > 0 else 0
@@ -697,11 +935,12 @@ class LibraryVectorIndex:
                             active[idx] = bool(r[2])
             finally:
                 cur.close()
+        rev_after = self._read_mutation_rev(conn)
         self._text_file_ids = fids
         self._text_active = active
         self._text_cache_sig = sig
-        self._text_meta_rev = rev
-        if n > 0:
+        self._text_meta_rev = rev if rev == rev_after else None
+        if n > 0 and rev == rev_after:
             self._save_meta_npz(
                 self.text_meta_cache_path,
                 sig=np.asarray(sig, dtype=np.int64),
@@ -712,13 +951,14 @@ class LibraryVectorIndex:
 
     def _ensure_audio_meta(self) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         conn = self._conn()
-        rev = self._db_revision(conn)
+        rev = self._read_mutation_rev(conn)
         if rev == self._audio_meta_rev and self._audio_cache_sig is not None:
             return self._audio_file_ids, self._audio_active, self._audio_starts, self._audio_ends
 
         sig = self._query_row_sig(conn, "audio_rows")
         if sig == self._audio_cache_sig:
-            self._audio_meta_rev = rev
+            rev_after = self._read_mutation_rev(conn)
+            self._audio_meta_rev = rev if rev == rev_after else None
             return self._audio_file_ids, self._audio_active, self._audio_starts, self._audio_ends
 
         loaded = self._load_meta_npz(
@@ -730,7 +970,8 @@ class LibraryVectorIndex:
             self._audio_starts = loaded["starts"]
             self._audio_ends = loaded["ends"]
             self._audio_cache_sig = sig
-            self._audio_meta_rev = rev
+            rev_after = self._read_mutation_rev(conn)
+            self._audio_meta_rev = rev if rev == rev_after else None
             return self._audio_file_ids, self._audio_active, self._audio_starts, self._audio_ends
 
         n = sig[1] + 1 if sig[0] > 0 else 0
@@ -756,13 +997,14 @@ class LibraryVectorIndex:
                             active[idx] = bool(r[4])
             finally:
                 cur.close()
+        rev_after = self._read_mutation_rev(conn)
         self._audio_file_ids = fids
         self._audio_active = active
         self._audio_starts = starts
         self._audio_ends = ends
         self._audio_cache_sig = sig
-        self._audio_meta_rev = rev
-        if n > 0:
+        self._audio_meta_rev = rev if rev == rev_after else None
+        if n > 0 and rev == rev_after:
             self._save_meta_npz(
                 self.audio_meta_cache_path,
                 sig=np.asarray(sig, dtype=np.int64),
@@ -851,7 +1093,8 @@ class LibraryVectorIndex:
                     torch_mod = None
                     q_gpu = None
 
-            host_buf = np.empty(_CHUNK_ROWS * dim, dtype=np.float16)
+            buf_rows = min(_CHUNK_ROWS, n_rows)
+            host_buf = np.empty(buf_rows * dim, dtype=np.float16)
             prune_cap = max(top_k * 4, 2000)
 
             with self.text_vec_path.open("rb") as fh:
@@ -927,6 +1170,7 @@ class LibraryVectorIndex:
 
             allowed_arr = _allowed_mask(allowed_file_ids, fids[:n_rows])
             excluded = exclude_file_ids or set()
+            excluded_arr = _allowed_mask(excluded, fids[:n_rows]) if excluded else None
             best_by_file: dict[int, AudioWindowMatch] = {}
             dim = self.profile.audio_dim
             base_min = float(min_score)
@@ -942,7 +1186,8 @@ class LibraryVectorIndex:
                     torch_mod = None
                     q_gpu = None
 
-            host_buf = np.empty(_CHUNK_ROWS * dim, dtype=np.float16)
+            buf_rows = min(_CHUNK_ROWS, n_rows)
+            host_buf = np.empty(buf_rows * dim, dtype=np.float16)
             prune_cap = max(top_k * 4, 2000)
 
             with self.audio_vec_path.open("rb") as fh:
@@ -957,6 +1202,8 @@ class LibraryVectorIndex:
                     valid = active[start : start + c_len]
                     if allowed_arr is not None:
                         valid = valid & allowed_arr[start : start + c_len]
+                    if excluded_arr is not None:
+                        valid = valid & (~excluded_arr[start : start + c_len])
                     if stats_out is not None:
                         matched_rows += int(np.count_nonzero(valid & (scores >= base_min)))
 

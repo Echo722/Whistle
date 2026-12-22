@@ -38,6 +38,7 @@ class RuntimeConfig:
     runner_exe: Path | None
     resolved_via: str
     pythonpath: Path | None = None
+    profile: str = "large"
 
 
 def config_base_dir() -> Path:
@@ -117,21 +118,177 @@ def _infer_runner_near(data_dir: Path) -> tuple[str, Path | None]:
     return "venv", None
 
 
-def _infer_models_dir(data_dir: Path, saved_models: str | None = None) -> Path | None:
+_QWEN3_MODEL_REPO = "models--Qwen--Qwen3-Embedding-0.6B"
+_CLAP2_LARGE_REPO = "models--laion--clap2-large-audioxl-s1B"
+_CLAP2_SMALL_REPO = "models--laion--clap2-small-audioxl-s1B"
+_SNAPSHOT_MARKER_FILES: frozenset[str] = frozenset(
+    {"config.json", "open_clip_config.json", "tokenizer_config.json"}
+)
+_SNAPSHOT_WEIGHT_SUFFIXES: frozenset[str] = frozenset({".safetensors", ".bin", ".pt", ".pth"})
+
+
+def _is_valid_snapshot_dir(path: Path) -> bool:
+    """Return True when ``path`` is a non-empty HF snapshot with real config/weights."""
+    try:
+        if not path.is_dir():
+            return False
+        for entry in path.iterdir():
+            if not entry.is_file():
+                continue
+            if (
+                entry.name in _SNAPSHOT_MARKER_FILES
+                or entry.suffix.lower() in _SNAPSHOT_WEIGHT_SUFFIXES
+            ):
+                return True
+    except OSError:
+        return False
+    return False
+
+
+def _normalize_hf_root(path: Path) -> Path:
+    if (path / "hub").is_dir():
+        return path
+    if (path / "hf" / "hub").is_dir():
+        return path / "hf"
+    return path
+
+
+def _has_valid_repo_snapshot(cache_root: Path, repo_name: str) -> bool:
+    repo_dir = _normalize_hf_root(cache_root) / "hub" / repo_name
+    snapshots = repo_dir / "snapshots"
+    if not snapshots.is_dir():
+        return False
+    ref_main = repo_dir / "refs" / "main"
+    if ref_main.is_file():
+        try:
+            rev = ref_main.read_text(encoding="utf-8", errors="ignore").strip()
+        except OSError:
+            rev = ""
+        if rev and _is_valid_snapshot_dir(snapshots / rev):
+            return True
+    try:
+        return any(_is_valid_snapshot_dir(d) for d in snapshots.iterdir() if d.is_dir())
+    except OSError:
+        return False
+
+
+def _target_audio_repos(profile: str | None) -> tuple[str, ...]:
+    norm = _normalize_profile(profile)
+    if norm == "small":
+        return (_CLAP2_SMALL_REPO,)
+    if norm == "large":
+        return (_CLAP2_LARGE_REPO,)
+    return (_CLAP2_LARGE_REPO, _CLAP2_SMALL_REPO)
+
+
+def _has_dual_valid_snapshots(cache_root: Path, profile: str | None) -> bool:
+    return _has_valid_repo_snapshot(cache_root, _QWEN3_MODEL_REPO) and any(
+        _has_valid_repo_snapshot(cache_root, repo) for repo in _target_audio_repos(profile)
+    )
+
+
+def _has_any_valid_snapshot(cache_root: Path, repos: tuple[str, ...]) -> bool:
+    return any(_has_valid_repo_snapshot(cache_root, repo) for repo in repos)
+
+
+def _infer_models_dir(
+    data_dir: Path,
+    saved_models: str | None = None,
+    *,
+    profile: str | None = None,
+) -> Path | None:
     env_m = os.environ.get("AUDIOSEARCH_MODELS_DIR", "").strip()
     if env_m:
         return Path(env_m).expanduser()
+
+    raw_cands: list[Path] = []
     if saved_models:
-        p = Path(saved_models)
-        if p.is_dir():
-            return p
-    for cand in (
-        data_dir / "models" / "hf",
-        data_dir.parent / "models" / "hf",
-    ):
-        if cand.is_dir():
+        raw_cands.append(Path(saved_models).expanduser())
+    raw_cands.extend([data_dir / "models" / "hf", data_dir.parent / "models" / "hf"])
+
+    local_cands: list[Path] = []
+    seen: set[str] = set()
+    for cand in raw_cands:
+        if not cand.is_dir():
+            continue
+        norm = _normalize_hf_root(cand)
+        key = os.path.normcase(str(norm))
+        if key in seen:
+            continue
+        seen.add(key)
+        local_cands.append(norm)
+
+    if not local_cands:
+        return None
+
+    env_hf = os.environ.get("HF_HOME", "").strip()
+    hf_home = _normalize_hf_root(Path(env_hf).expanduser()) if env_hf else None
+
+    for cand in local_cands:
+        if _has_dual_valid_snapshots(cand, profile):
+            return cand
+    if hf_home is not None and _has_dual_valid_snapshots(hf_home, profile):
+        return None
+
+    target_repos = (_QWEN3_MODEL_REPO, *_target_audio_repos(profile))
+    for cand in local_cands:
+        if _has_any_valid_snapshot(cand, target_repos):
+            return cand
+    if hf_home is not None and _has_any_valid_snapshot(hf_home, target_repos):
+        return None
+
+    all_repos = (_QWEN3_MODEL_REPO, _CLAP2_LARGE_REPO, _CLAP2_SMALL_REPO)
+    for cand in local_cands:
+        if _has_any_valid_snapshot(cand, all_repos):
             return cand
     return None
+
+
+def _normalize_profile(raw: Any) -> str | None:
+    val = str(raw or "").strip().lower()
+    return val if val in {"large", "small"} else None
+
+
+def _read_settings_profile(data_dir: Path) -> str | None:
+    """Read desktop ``ai_profile`` from ``browser-settings.json`` or ``settings.json``."""
+    for fname in ("browser-settings.json", "settings.json"):
+        p = data_dir / fname
+        if not p.is_file():
+            continue
+        try:
+            data = json.loads(p.read_text(encoding="utf-8-sig"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if isinstance(data, dict):
+            prof = _normalize_profile(data.get("ai_profile"))
+            if prof is not None:
+                return prof
+    return None
+
+
+def _resolve_profile(
+    data_dir: Path,
+    saved: dict[str, Any],
+    *,
+    prefer_saved: bool = False,
+) -> str:
+    saved_prof = _normalize_profile(saved.get("profile"))
+    settings_prof = _read_settings_profile(data_dir)
+    if prefer_saved:
+        return saved_prof or settings_prof or "large"
+    if settings_prof is not None:
+        return settings_prof
+    if saved_prof is not None:
+        saved_dir_raw = saved.get("data_dir") or (
+            str(Path(saved["db_path"]).parent) if saved.get("db_path") else ""
+        )
+        if saved_dir_raw:
+            try:
+                if Path(saved_dir_raw).resolve() == data_dir.resolve():
+                    return saved_prof
+            except OSError:
+                pass
+    return "large"
 
 
 def resolve_runtime_config(explicit_db: str | Path | None = None) -> RuntimeConfig:
@@ -153,14 +310,16 @@ def resolve_runtime_config(explicit_db: str | Path | None = None) -> RuntimeConf
         db_p = Path(explicit_db).expanduser().resolve()
         data_dir = db_p.parent
         kind, runner = _infer_runner_near(data_dir)
+        profile = _resolve_profile(data_dir, saved, prefer_saved=False)
         return RuntimeConfig(
             data_dir=data_dir,
             db_path=db_p,
-            models_dir=_infer_models_dir(data_dir, saved.get("models_dir")),
+            models_dir=_infer_models_dir(data_dir, saved.get("models_dir"), profile=profile),
             runtime_kind=kind if runner is not None else saved_kind,
             runner_exe=runner or saved_runner,
             resolved_via="--db argument",
             pythonpath=saved_py_path,
+            profile=profile,
         )
 
     for env_name in (DATA_DIR_ENV, LEGACY_DATA_DIR_ENV):
@@ -169,14 +328,16 @@ def resolve_runtime_config(explicit_db: str | Path | None = None) -> RuntimeConf
             data_dir = Path(env_val).expanduser().resolve()
             db_p = data_dir / "library.sqlite3"
             kind, runner = _infer_runner_near(data_dir)
+            profile = _resolve_profile(data_dir, saved, prefer_saved=False)
             return RuntimeConfig(
                 data_dir=data_dir,
                 db_path=db_p,
-                models_dir=_infer_models_dir(data_dir, saved.get("models_dir")),
+                models_dir=_infer_models_dir(data_dir, saved.get("models_dir"), profile=profile),
                 runtime_kind=kind if runner is not None else saved_kind,
                 runner_exe=runner or saved_runner,
                 resolved_via=f"env {env_name}",
                 pythonpath=saved_py_path,
+                profile=profile,
             )
 
     if saved.get("db_path") or saved.get("data_dir"):
@@ -189,37 +350,43 @@ def resolve_runtime_config(explicit_db: str | Path | None = None) -> RuntimeConf
         kind, inferred_runner = _infer_runner_near(data_dir)
         runner = saved_runner or inferred_runner
         eff_kind = saved_kind if saved_runner is not None else kind
+        profile = _resolve_profile(data_dir, saved, prefer_saved=True)
         return RuntimeConfig(
             data_dir=data_dir,
             db_path=db_p,
-            models_dir=_infer_models_dir(data_dir, saved.get("models_dir")),
+            models_dir=_infer_models_dir(data_dir, saved.get("models_dir"), profile=profile),
             runtime_kind=eff_kind,
             runner_exe=runner,
             resolved_via=f"config file {config_path()}",
             pythonpath=saved_py_path,
+            profile=profile,
         )
 
     if getattr(sys, "frozen", False):
         exe_dir = Path(sys.executable).resolve().parent
         data_dir = exe_dir / "data"
+        profile = _resolve_profile(data_dir, {}, prefer_saved=False)
         return RuntimeConfig(
             data_dir=data_dir,
             db_path=data_dir / "library.sqlite3",
-            models_dir=_infer_models_dir(data_dir),
+            models_dir=_infer_models_dir(data_dir, profile=profile),
             runtime_kind="frozen",
             runner_exe=Path(sys.executable).resolve(),
             resolved_via="portable executable directory",
+            profile=profile,
         )
 
     cwd_local = (Path.cwd() / ".local").resolve()
     kind, runner = _infer_runner_near(cwd_local)
+    profile = _resolve_profile(cwd_local, {}, prefer_saved=False)
     return RuntimeConfig(
         data_dir=cwd_local,
         db_path=cwd_local / "library.sqlite3",
-        models_dir=_infer_models_dir(cwd_local),
+        models_dir=_infer_models_dir(cwd_local, profile=profile),
         runtime_kind=kind,
         runner_exe=runner,
         resolved_via="cwd default (./.local)",
+        profile=profile,
     )
 
 
@@ -290,6 +457,7 @@ def spawn_headless_worker(
     if not cfg.db_path.is_file():
         raise WorkerError(f"Whistle library database does not exist: {cfg.db_path}")
 
+    eff_profile = _normalize_profile(getattr(cfg, "profile", None)) or "large"
     cmd: list[str]
     if cfg.runtime_kind == "frozen":
         subcmd = (
@@ -302,6 +470,8 @@ def spawn_headless_worker(
             subcmd,
             "--db",
             str(cfg.db_path),
+            "--profile",
+            eff_profile,
             "--idle-timeout",
             str(idle_timeout_sec),
         ]
@@ -312,6 +482,8 @@ def spawn_headless_worker(
             "audiosearch.agent.ipc_worker",
             "--db",
             str(cfg.db_path),
+            "--profile",
+            eff_profile,
             "--idle-timeout",
             str(idle_timeout_sec),
         ]
