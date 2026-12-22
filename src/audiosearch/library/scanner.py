@@ -8,7 +8,7 @@ import sqlite3
 import threading
 import time
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -61,29 +61,105 @@ def _canonical_dir_identity(
     return real_key, inode_key
 
 
-def _is_protected_by_failure(
-    rel_path: str,
-    failed_prefixes: set[str],
-    failed_rel_paths: set[str],
-    *,
-    case_insensitive: bool,
-) -> bool:
-    if "" in failed_prefixes:
-        return True
-    if not failed_prefixes and not failed_rel_paths:
-        return False
-    if case_insensitive:
-        rp_cmp = rel_path.casefold()
-        if any(rp_cmp == fr.casefold() for fr in failed_rel_paths):
+@dataclass(frozen=True, slots=True)
+class _FailureProtectionIndex:
+    """Pre-indexed O(depth) matcher for failure-protected file and folder paths."""
+
+    case_insensitive: bool
+    protect_all_files: bool
+    protect_all_folders: bool
+    exact_set: frozenset[str]
+    prefix_set: frozenset[str]
+    all_protected: frozenset[str]
+    ancestor_set: frozenset[str]
+
+    @classmethod
+    def build(
+        cls,
+        failed_prefixes: Iterable[str],
+        failed_rel_paths: Iterable[str] = (),
+        *,
+        case_insensitive: bool = False,
+    ) -> _FailureProtectionIndex:
+        protect_all_files = False
+        protect_all_folders = False
+        prefix_items: set[str] = set()
+        exact_items: set[str] = set()
+
+        for raw in failed_prefixes:
+            norm = raw.strip("/")
+            if not norm:
+                protect_all_files = True
+                protect_all_folders = True
+            else:
+                prefix_items.add(norm.casefold() if case_insensitive else norm)
+
+        for raw in failed_rel_paths:
+            norm = raw.strip("/")
+            if not norm:
+                protect_all_folders = True
+            else:
+                exact_items.add(norm.casefold() if case_insensitive else norm)
+
+        all_items = prefix_items | exact_items
+        ancestors: set[str] = set()
+        if not protect_all_folders:
+            for item in all_items:
+                idx = item.rfind("/")
+                while idx > 0:
+                    anc = item[:idx]
+                    if anc in ancestors:
+                        break
+                    ancestors.add(anc)
+                    idx = item.rfind("/", 0, idx)
+
+        return cls(
+            case_insensitive=case_insensitive,
+            protect_all_files=protect_all_files,
+            protect_all_folders=protect_all_folders,
+            exact_set=frozenset(exact_items),
+            prefix_set=frozenset(prefix_items),
+            all_protected=frozenset(all_items),
+            ancestor_set=frozenset(ancestors),
+        )
+
+    def is_file_protected(self, rel_path: str) -> bool:
+        if self.protect_all_files:
             return True
-        for fp in failed_prefixes:
-            fp_cmp = fp.casefold()
-            if rp_cmp == fp_cmp or rp_cmp.startswith(f"{fp_cmp}/"):
+        if not self.exact_set and not self.prefix_set:
+            return False
+        norm = rel_path.strip("/")
+        if not norm:
+            return False
+        rp = norm.casefold() if self.case_insensitive else norm
+        if rp in self.exact_set or rp in self.prefix_set:
+            return True
+        if not self.prefix_set:
+            return False
+        idx = rp.rfind("/")
+        while idx > 0:
+            if rp[:idx] in self.prefix_set:
                 return True
+            idx = rp.rfind("/", 0, idx)
         return False
-    if rel_path in failed_rel_paths:
-        return True
-    return any(rel_path == fp or rel_path.startswith(f"{fp}/") for fp in failed_prefixes)
+
+    def is_folder_protected(self, rel_path: str) -> bool:
+        if self.protect_all_folders:
+            return True
+        if not self.all_protected:
+            return False
+        norm = rel_path.strip("/")
+        if not norm:
+            return False
+        rp = norm.casefold() if self.case_insensitive else norm
+        if rp in self.all_protected or rp in self.ancestor_set:
+            return True
+        idx = rp.rfind("/")
+        while idx > 0:
+            if rp[:idx] in self.all_protected:
+                return True
+            idx = rp.rfind("/", 0, idx)
+        return False
 
 _SUBTYPE_BITS: dict[str, int] = {
     "PCM_S8": 8,
@@ -318,21 +394,52 @@ class LibraryScanner:
                     missing_subs.append((sub, sub_rel))
 
                 if case_renamed_subs or missing_subs:
+                    committed_renames: list[
+                        tuple[str, str, int, int, dict[str, tuple[str, int]], dict[str, str]]
+                    ] = []
+                    committed_inserts: list[tuple[str, int]] = []
                     with conn:
                         for sub, old_sub_rel, sub_rel, fid in case_renamed_subs:
-                            actual_fid = _rename_folder_in_place(
+                            actual_fid, ren_folders, ren_files = _rename_folder_in_place(
                                 conn, root_id, fid, cur_folder_id, old_sub_rel, sub_rel, sub.name
                             )
-                            folders_by_rel.pop(old_sub_rel, None)
-                            folders_by_rel[sub_rel] = actual_fid
-                            folders_by_cf[sub_rel.casefold()] = sub_rel
+                            committed_renames.append(
+                                (old_sub_rel, sub_rel, fid, actual_fid, ren_folders, ren_files)
+                            )
                         for sub, sub_rel in missing_subs:
                             new_fid = _insert_folder(
                                 conn, root_id, cur_folder_id, sub_rel, sub.name
                             )
-                            folders_by_rel[sub_rel] = new_fid
+                            committed_inserts.append((sub_rel, new_fid))
+
+                    for (
+                        old_sub_rel,
+                        sub_rel,
+                        orig_fid,
+                        actual_fid,
+                        ren_folders,
+                        ren_files,
+                    ) in committed_renames:
+                        if actual_fid == orig_fid:
+                            folders_by_rel.pop(old_sub_rel, None)
+                        folders_by_rel[sub_rel] = actual_fid
+                        if case_insensitive:
+                            folders_by_cf[sub_rel.casefold()] = sub_rel
+                        for old_desc_rel, (new_desc_rel, desc_fid) in ren_folders.items():
+                            folders_by_rel.pop(old_desc_rel, None)
+                            folders_by_rel[new_desc_rel] = desc_fid
                             if case_insensitive:
-                                folders_by_cf[sub_rel.casefold()] = sub_rel
+                                folders_by_cf[new_desc_rel.casefold()] = new_desc_rel
+                        for old_file_rel, new_file_rel in ren_files.items():
+                            info = existing.pop(old_file_rel, None)
+                            if info is not None:
+                                existing[new_file_rel] = info
+                                if case_insensitive:
+                                    existing_by_cf[new_file_rel.casefold()] = new_file_rel
+                    for sub_rel, new_fid in committed_inserts:
+                        folders_by_rel[sub_rel] = new_fid
+                        if case_insensitive:
+                            folders_by_cf[sub_rel.casefold()] = sub_rel
 
                 for sub, sub_real, sub_inode in subdirs:
                     sub_rel = f"{cur_rel}/{sub.name}" if cur_rel else sub.name
@@ -387,6 +494,8 @@ class LibraryScanner:
                     except OSError:
                         errors += 1
                         failed_rel_paths.add(rel_path)
+                        if matched_existing_rel is not None:
+                            failed_rel_paths.add(matched_existing_rel)
                         if not safe_path_exists(root_path):
                             root_went_offline = True
                             break
@@ -419,6 +528,12 @@ class LibraryScanner:
                         )
                         if record is None:
                             errors += 1
+                            if matched_existing_rel is not None:
+                                failed_rel_paths.add(matched_existing_rel)
+                            if not safe_path_exists(root_path):
+                                failed_rel_paths.add(rel_path)
+                                root_went_offline = True
+                                break
                         else:
                             if prev is None:
                                 added += 1
@@ -427,7 +542,7 @@ class LibraryScanner:
                             pending_rows.append(record)
 
                     if len(pending_case_renames) >= BATCH_SIZE:
-                        _flush_case_renames(conn, pending_case_renames)
+                        _flush_case_renames(conn, root_id, pending_case_renames)
                         pending_case_renames.clear()
                     if len(pending_rows) >= BATCH_SIZE:
                         _flush_batch(conn, pending_rows)
@@ -440,7 +555,7 @@ class LibraryScanner:
                     emit_progress(str(cur_dir))
 
             if pending_case_renames:
-                _flush_case_renames(conn, pending_case_renames)
+                _flush_case_renames(conn, root_id, pending_case_renames)
                 pending_case_renames.clear()
             if pending_rows:
                 _flush_batch(conn, pending_rows)
@@ -477,18 +592,15 @@ class LibraryScanner:
                     status="offline",
                 )
 
+            protection = _FailureProtectionIndex.build(
+                failed_prefixes, failed_rel_paths, case_insensitive=case_insensitive
+            )
             removed = 0
             if not self._cancel.is_set():
                 missing_ids = [
                     info[0]
                     for rp, info in existing.items()
-                    if rp not in seen_rel_paths
-                    and not _is_protected_by_failure(
-                        rp,
-                        failed_prefixes,
-                        failed_rel_paths,
-                        case_insensitive=case_insensitive,
-                    )
+                    if rp not in seen_rel_paths and not protection.is_file_protected(rp)
                 ]
                 if missing_ids:
                     for i in range(0, len(missing_ids), 500):
@@ -521,7 +633,7 @@ class LibraryScanner:
                 conn,
                 root_id,
                 prune_empty=can_prune_empty,
-                protected_prefixes=failed_prefixes | failed_rel_paths,
+                protection=protection,
                 case_insensitive=case_insensitive,
             )
             final_status = "cancelled" if self._cancel.is_set() else "idle"
@@ -660,18 +772,100 @@ def _rename_folder_in_place(
     old_rel: str,
     new_rel: str,
     new_name: str,
-) -> int:
-    """Update a folder's casing in place while preserving ``folder_id`` and collection mounts."""
+) -> tuple[int, dict[str, tuple[str, int]], dict[str, str]]:
+    """Atomically update a folder and its subtree casing inside the active transaction."""
+    if old_rel == new_rel:
+        return folder_id, {}, {}
     existing_target = conn.execute(
         "SELECT id FROM folders WHERE root_id = ? AND rel_path = ? AND id != ?",
         (root_id, new_rel, folder_id),
     ).fetchone()
     if existing_target is not None:
-        return int(existing_target["id"])
+        return int(existing_target["id"]), {}, {}
+
     conn.execute(
         "UPDATE folders SET rel_path = ?, name = ?, parent_id = ? WHERE id = ?",
         (new_rel, new_name, parent_id, folder_id),
     )
+
+    old_prefix = f"{old_rel}/"
+    old_upper = f"{old_rel}0"
+    new_prefix = f"{new_rel}/"
+    new_upper = f"{new_rel}0"
+    old_prefix_len = len(old_prefix)
+
+    # 1. Cascade descendant folders (skipping any UNIQUE(root_id, rel_path) conflicts).
+    desc_folders = conn.execute(
+        "SELECT id, rel_path FROM folders "
+        "WHERE root_id = ? AND rel_path >= ? AND rel_path < ? AND id != ?",
+        (root_id, old_prefix, old_upper, folder_id),
+    ).fetchall()
+    existing_target_folders: dict[str, int] = {}
+    if desc_folders:
+        existing_target_folders = {
+            str(r["rel_path"]): int(r["id"])
+            for r in conn.execute(
+                "SELECT id, rel_path FROM folders "
+                "WHERE root_id = ? AND rel_path >= ? AND rel_path < ?",
+                (root_id, new_prefix, new_upper),
+            ).fetchall()
+        }
+    renamed_folders: dict[str, tuple[str, int]] = {}
+    folder_updates: list[tuple[str, int]] = []
+    for df in desc_folders:
+        df_id = int(df["id"])
+        df_old_rel = str(df["rel_path"])
+        df_new_rel = f"{new_prefix}{df_old_rel[old_prefix_len:]}"
+        conflict_id = existing_target_folders.get(df_new_rel)
+        if conflict_id is not None and conflict_id != df_id:
+            continue
+        existing_target_folders[df_new_rel] = df_id
+        folder_updates.append((df_new_rel, df_id))
+        renamed_folders[df_old_rel] = (df_new_rel, df_id)
+    if folder_updates:
+        conn.executemany(
+            "UPDATE folders SET rel_path = ? WHERE id = ?",
+            folder_updates,
+        )
+
+    # 2. Cascade descendant files (rel_path + rel_path_nat, triggering files_au -> files_fts).
+    desc_files = conn.execute(
+        "SELECT id, rel_path, filename, filename_nat FROM files "
+        "WHERE root_id = ? AND rel_path >= ? AND rel_path < ?",
+        (root_id, old_prefix, old_upper),
+    ).fetchall()
+    existing_target_files: set[str] = set()
+    if desc_files:
+        existing_target_files = {
+            str(r["rel_path"])
+            for r in conn.execute(
+                "SELECT rel_path FROM files "
+                "WHERE root_id = ? AND rel_path >= ? AND rel_path < ?",
+                (root_id, new_prefix, new_upper),
+            ).fetchall()
+        }
+    renamed_files: dict[str, str] = {}
+    file_updates: list[tuple[str, str, int]] = []
+    for df in desc_files:
+        file_id = int(df["id"])
+        f_old_rel = str(df["rel_path"])
+        f_new_rel = f"{new_prefix}{f_old_rel[old_prefix_len:]}"
+        if f_new_rel in existing_target_files:
+            continue
+        existing_target_files.add(f_new_rel)
+        fn_nat = str(df["filename_nat"] or "")
+        if not fn_nat:
+            fn_nat = natural_sort_key(str(df["filename"] or ""))
+        rp_nat = natural_path_sort_key_with_leaf(f_new_rel, fn_nat)
+        file_updates.append((f_new_rel, rp_nat, file_id))
+        renamed_files[f_old_rel] = f_new_rel
+    if file_updates:
+        conn.executemany(
+            "UPDATE files SET rel_path = ?, rel_path_nat = ? WHERE id = ?",
+            file_updates,
+        )
+
+    # 3. Cascade collection_folders: exact folder + descendant prefix mounts with dedupe merge.
     old_name = Path(old_rel).name
     cf_rows = conn.execute(
         "SELECT id, collection_id, label FROM collection_folders "
@@ -686,6 +880,11 @@ def _rename_folder_in_place(
         ).fetchone()
         if dup is not None:
             conn.execute("DELETE FROM collection_folders WHERE id = ?", (int(cfr["id"]),))
+            conn.execute(
+                "UPDATE collection_folders SET folder_id = ? "
+                "WHERE id = ? AND folder_id IS NULL",
+                (folder_id, int(dup["id"])),
+            )
         else:
             lbl = new_name if str(cfr["label"]) == old_name else str(cfr["label"])
             conn.execute(
@@ -693,17 +892,60 @@ def _rename_folder_in_place(
                 "WHERE id = ?",
                 (new_rel, folder_id, lbl, int(cfr["id"])),
             )
-    return folder_id
+
+    cf_desc_rows = conn.execute(
+        "SELECT id, collection_id, folder_id, folder_rel_path FROM collection_folders "
+        "WHERE root_id = ? AND folder_rel_path >= ? AND folder_rel_path < ?",
+        (root_id, old_prefix, old_upper),
+    ).fetchall()
+    for cfd in cf_desc_rows:
+        old_cf_rel = str(cfd["folder_rel_path"])
+        new_cf_rel = f"{new_prefix}{old_cf_rel[old_prefix_len:]}"
+        target_desc_fid = existing_target_folders.get(new_cf_rel)
+        dup = conn.execute(
+            "SELECT id FROM collection_folders "
+            "WHERE collection_id = ? AND root_id = ? AND folder_rel_path = ? AND id != ?",
+            (int(cfd["collection_id"]), root_id, new_cf_rel, int(cfd["id"])),
+        ).fetchone()
+        if dup is not None:
+            conn.execute("DELETE FROM collection_folders WHERE id = ?", (int(cfd["id"]),))
+            keep_fid = target_desc_fid if target_desc_fid is not None else cfd["folder_id"]
+            if keep_fid is not None:
+                conn.execute(
+                    "UPDATE collection_folders SET folder_id = ? "
+                    "WHERE id = ? AND folder_id IS NULL",
+                    (int(keep_fid), int(dup["id"])),
+                )
+        elif target_desc_fid is not None:
+            conn.execute(
+                "UPDATE collection_folders SET folder_rel_path = ?, folder_id = ? WHERE id = ?",
+                (new_cf_rel, target_desc_fid, int(cfd["id"])),
+            )
+        else:
+            conn.execute(
+                "UPDATE collection_folders SET folder_rel_path = ? WHERE id = ?",
+                (new_cf_rel, int(cfd["id"])),
+            )
+
+    return folder_id, renamed_folders, renamed_files
 
 
 def _flush_case_renames(
-    conn: sqlite3.Connection, renames: list[tuple[int, int | None, str, str]]
+    conn: sqlite3.Connection,
+    root_id: int,
+    renames: list[tuple[int, int | None, str, str]],
 ) -> None:
     """Update case-only file path renames in place without changing ``files.id``."""
     if not renames:
         return
     with conn:
         for fid, folder_id, rel_path, filename in renames:
+            conflict = conn.execute(
+                "SELECT id FROM files WHERE root_id = ? AND rel_path = ? AND id != ?",
+                (root_id, rel_path, fid),
+            ).fetchone()
+            if conflict is not None:
+                continue
             fn_nat = natural_sort_key(filename)
             rp_nat = natural_path_sort_key_with_leaf(rel_path, fn_nat)
             conn.execute(
@@ -1057,6 +1299,12 @@ def _flush_batch(conn: sqlite3.Connection, rows: list[_ScannedFile]) -> None:
                 file_id = int(row["id"])
             else:
                 file_id = item.existing_id
+                conflict = conn.execute(
+                    "SELECT id FROM files WHERE root_id = ? AND rel_path = ? AND id != ?",
+                    (item.root_id, item.rel_path, file_id),
+                ).fetchone()
+                if conflict is not None:
+                    continue
                 dirty_rows = conn.execute(
                     "SELECT field, value FROM metadata_fields WHERE file_id = ? AND dirty = 1",
                     (file_id,),
@@ -1133,6 +1381,7 @@ def _recompute_counts(
     *,
     prune_empty: bool = True,
     protected_prefixes: set[str] | None = None,
+    protection: _FailureProtectionIndex | None = None,
     case_insensitive: bool = False,
 ) -> None:
     total = conn.execute(
@@ -1181,24 +1430,16 @@ def _recompute_counts(
     if not prune_empty:
         return
     # Prune folders with 0 files recursively only when online scan finished cleanly.
-    prot = protected_prefixes or set()
-    if "" in prot:
+    if protection is None:
+        prot = protected_prefixes or set()
+        protection = _FailureProtectionIndex.build(prot, (), case_insensitive=case_insensitive)
+    if protection.protect_all_folders:
         return
-
-    def _is_folder_protected(rel_path: str) -> bool:
-        if not prot:
-            return False
-        rp = rel_path.casefold() if case_insensitive else rel_path
-        for fp_raw in prot:
-            fp = fp_raw.casefold() if case_insensitive else fp_raw
-            if rp == fp or rp.startswith(f"{fp}/") or fp.startswith(f"{rp}/"):
-                return True
-        return False
 
     empty_ids = [
         fid
         for fid, count in totals.items()
-        if count == 0 and not _is_folder_protected(rel_by_id.get(fid, ""))
+        if count == 0 and not protection.is_folder_protected(rel_by_id.get(fid, ""))
     ]
     if empty_ids:
         for i in range(0, len(empty_ids), 500):

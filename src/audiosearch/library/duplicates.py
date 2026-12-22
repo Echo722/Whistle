@@ -341,9 +341,27 @@ class DuplicateScanner:
             "FROM files f JOIN roots r ON r.id = f.root_id"
         ).fetchall()
         total = len(rows)
+        scanned = 0
+        out_groups: list[tuple[str, list[dict[str, object]]]] = []
+
+        def _notify_paused() -> None:
+            if on_progress is not None:
+                on_progress(
+                    DuplicateProgress(
+                        mode="name_duration",
+                        stage="paused",
+                        scanned=scanned,
+                        total=total,
+                        groups_found=len(out_groups),
+                        message="查重已暂停",
+                    )
+                )
+
+        pause_cb = _notify_paused if on_progress is not None else None
         by_stem: dict[str, list[dict[str, object]]] = {}
         for idx, r in enumerate(rows, start=1):
-            if idx % 2000 == 0 and self._wait_if_paused():
+            scanned = idx
+            if idx % 2000 == 0 and self._wait_if_paused(on_pause=pause_cb):
                 return [], "cancelled"
             stem = Path(str(r["filename"])).stem.casefold().strip()
             if not stem:
@@ -362,11 +380,10 @@ class DuplicateScanner:
                 )
             )
 
-        out_groups: list[tuple[str, list[dict[str, object]]]] = []
         for stem, bucket in by_stem.items():
             if len(bucket) < 2:
                 continue
-            if self._wait_if_paused():
+            if self._wait_if_paused(on_pause=pause_cb):
                 return [], "cancelled"
             bucket.sort(key=lambda m: float(m["duration_sec"]))
             clusters: list[list[dict[str, object]]] = []

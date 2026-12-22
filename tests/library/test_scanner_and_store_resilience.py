@@ -8,6 +8,7 @@ import sqlite3
 import struct
 import subprocess
 import sys
+import time
 import wave
 from pathlib import Path
 
@@ -20,8 +21,11 @@ from audiosearch.library.duplicates import DuplicateProgress, DuplicateScanner
 from audiosearch.library.peaks import compute_file_peaks
 from audiosearch.library.scanner import (
     LibraryScanner,
+    _FailureProtectionIndex,
     _flush_batch,
+    _flush_case_renames,
     _insert_folder,
+    _recompute_counts,
     _ScannedFile,
 )
 from audiosearch.library.schema import _sqlite_readonly_uri, ensure_schema, open_connection
@@ -1120,5 +1124,418 @@ def test_query_count_and_total_file_count_bypass_stale_cache_while_scanning(
             total_count=total,
         )
         assert [r.filename for r in last_page] == ["c.wav"]
+    finally:
+        store.close()
+
+
+# -- Phase 1 polish regressions ----------------------------------------------
+
+
+def test_scanner_windows_cached_stat_unplug_early_stops_without_deleting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When DirEntry.stat() succeeds from cache after unplug, inspect failure early-stops."""
+    root_dir = tmp_path / "ext_cached_stat"
+    _write_wav(root_dir / "existing_keep.wav")
+    _write_wav(root_dir / "other_sub" / "also_keep.wav")
+
+    db_path = tmp_path / "cached_stat_unplug.sqlite3"
+    store = LibraryStore(db_path)
+    scanner = LibraryScanner(db_path)
+    try:
+        root = store.add_root(root_dir)
+        assert scanner.scan_root(root.id).added == 2
+
+        # Add 60 new files in a single directory so scandir caches all entries before unplug.
+        big_dir = root_dir / "big_batch"
+        for i in range(60):
+            _write_wav(big_dir / f"new_{i:03d}.wav")
+
+        real_inspect = scanner_mod._inspect_audio_file
+        unplugged = {"flag": False}
+        big_inspect_calls = {"n": 0}
+
+        def _inspect_with_unplug(path: Path, **kwargs):
+            if path.parent.name == "big_batch":
+                big_inspect_calls["n"] += 1
+                if big_inspect_calls["n"] >= 3:
+                    unplugged["flag"] = True
+                    return None
+            return real_inspect(path, **kwargs)
+
+        monkeypatch.setattr(scanner_mod, "_inspect_audio_file", _inspect_with_unplug)
+        monkeypatch.setattr(
+            scanner_mod,
+            "safe_path_exists",
+            lambda p: False if unplugged["flag"] else store_mod.safe_path_exists(p),
+        )
+
+        rep = scanner.scan_root(root.id)
+        assert rep.status == "offline"
+        assert rep.removed == 0
+        # Must early-stop right on the 3rd file instead of spinning through all 60 entries.
+        assert big_inspect_calls["n"] == 3
+        refreshed = store.get_root(root.id)
+        assert refreshed is not None
+        assert refreshed.is_online is False and refreshed.status == "offline"
+        all_names = {f.filename for f in store.query_page(offset=0, limit=100)}
+        assert {"existing_keep.wav", "also_keep.wav"}.issubset(all_names)
+    finally:
+        store.close()
+
+
+def test_scanner_corrupt_new_file_online_leaves_no_dirty_row_and_keeps_existing(
+    tmp_path: Path,
+) -> None:
+    root_dir = tmp_path / "corrupt_online"
+    _write_wav(root_dir / "good.wav")
+    db_path = tmp_path / "corrupt_online.sqlite3"
+    store = LibraryStore(db_path)
+    scanner = LibraryScanner(db_path)
+    try:
+        root = store.add_root(root_dir)
+        assert scanner.scan_root(root.id).added == 1
+
+        # Add an unreadable corrupt new WAV while disk remains online.
+        (root_dir / "broken_new.wav").write_bytes(b"NOT_A_VALID_WAV")
+        rep = scanner.scan_root(root.id)
+        assert rep.status == "completed"
+        assert rep.errors == 1
+        assert rep.added == 0
+        assert rep.removed == 0
+        assert [f.filename for f in store.query_page(offset=0, limit=10)] == ["good.wav"]
+    finally:
+        store.close()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows case-insensitive filesystem test")
+def test_parent_case_rename_cascades_atomically_on_early_cancel_and_subdir_oserror(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root_dir = tmp_path / "case_cascade"
+    _write_wav(root_dir / "root_trigger.wav")
+    _write_wav(root_dir / "PackA" / "top.wav")
+    _write_wav(root_dir / "PackA" / "Sub1" / "mid.wav")
+    _write_wav(root_dir / "PackA" / "Sub1" / "Deep" / "leaf.wav")
+
+    db_path = tmp_path / "case_cascade.sqlite3"
+    store = LibraryStore(db_path)
+    scanner = LibraryScanner(db_path)
+    try:
+        root = store.add_root(root_dir)
+        assert scanner.scan_root(root.id).added == 4
+
+        pack_folder = next(f for f in store.list_folders(root.id, None) if f.name == "PackA")
+        sub_folder = next(
+            f for f in store.list_folders(root.id, pack_folder.id) if f.name == "Sub1"
+        )
+        deep_folder = next(
+            f for f in store.list_folders(root.id, sub_folder.id) if f.name == "Deep"
+        )
+        coll = store.create_collection("CascadeColl")
+        store.add_folder_to_collection(coll.id, root.id, pack_folder.id, "PackA")
+        store.add_folder_to_collection(coll.id, root.id, sub_folder.id, "PackA/Sub1")
+        store.add_folder_to_collection(coll.id, root.id, deep_folder.id, "PackA/Sub1/Deep")
+        # Also insert a pre-existing lowercase duplicate mount to exercise dedupe merge.
+        conn = store._conn()
+        with conn:
+            conn.execute(
+                "INSERT INTO collection_folders"
+                "(collection_id, root_id, folder_id, folder_rel_path, label, sort_order, added_at) "
+                "VALUES (?, ?, NULL, 'packa/Sub1', 'Sub1', 0, 1.0)",
+                (coll.id, root.id),
+            )
+
+        # Case-only rename parent directory: PackA -> packa
+        tmp_dir = root_dir / "PackA_tmp_ren"
+        (root_dir / "PackA").rename(tmp_dir)
+        tmp_dir.rename(root_dir / "packa")
+
+        # Scenario 1: cancel right after root-level folder rename (before entering packa/).
+        def _cancel_after_root_file(p) -> None:
+            if p.scanned >= 1:
+                scanner.cancel()
+
+        rep_cancel = scanner.scan_root(root.id, on_progress=_cancel_after_root_file)
+        assert rep_cancel.status == "cancelled"
+
+        # All descendants must already be visible under the new casing via store range queries.
+        assert store.query_count(root_id=root.id, folder_rel_path="packa") == 3
+        page_files = {
+            f.rel_path
+            for f in store.query_page(
+                offset=0, limit=10, root_id=root.id, folder_rel_path="packa"
+            )
+        }
+        assert page_files == {
+            "packa/top.wav",
+            "packa/Sub1/mid.wav",
+            "packa/Sub1/Deep/leaf.wav",
+        }
+        assert store.query_count(root_id=root.id, folder_rel_path="packa/Sub1") == 2
+        assert store.query_count(query="packa/Sub1/Deep/leaf.wav") == 1
+        assert store.query_count(filters=QueryFilter(collection_id=coll.id)) == 3
+        cf_map = {cf.folder_rel_path: cf.folder_id for cf in store.list_collection_folders(coll.id)}
+        assert cf_map == {
+            "packa": pack_folder.id,
+            "packa/Sub1": sub_folder.id,
+            "packa/Sub1/Deep": deep_folder.id,
+        }
+
+        # Scenario 2: rename packa -> PACKA and fail os.scandir on Sub1; files stay visible & safe.
+        (root_dir / "packa").rename(tmp_dir)
+        tmp_dir.rename(root_dir / "PACKA")
+        real_scandir = os.scandir
+
+        def _fail_sub1(path):
+            if Path(path).name == "Sub1":
+                raise PermissionError("Simulated ACL error on Sub1")
+            return real_scandir(path)
+
+        monkeypatch.setattr(scanner_mod.os, "scandir", _fail_sub1)
+        rep_err = scanner.scan_root(root.id)
+        assert rep_err.status == "completed"
+        assert rep_err.errors == 1
+        assert rep_err.removed == 0
+        assert store.query_count(root_id=root.id, folder_rel_path="PACKA") == 3
+        assert store.query_count(root_id=root.id, folder_rel_path="PACKA/Sub1") == 2
+        assert store.query_count(query="PACKA/Sub1/Deep/leaf.wav") == 1
+        assert store.query_count(filters=QueryFilter(collection_id=coll.id)) == 3
+
+        # Scenario 3: full clean rescan hits fast path (0 case-rename DB writes needed).
+        monkeypatch.setattr(scanner_mod.os, "scandir", real_scandir)
+        rename_flush_calls = {"n": 0}
+        real_flush_renames = scanner_mod._flush_case_renames
+
+        def _spy_flush_renames(*args, **kwargs):
+            rename_flush_calls["n"] += 1
+            return real_flush_renames(*args, **kwargs)
+
+        monkeypatch.setattr(scanner_mod, "_flush_case_renames", _spy_flush_renames)
+        rep_fast = scanner.scan_root(root.id)
+        assert rep_fast.status == "completed"
+        assert rep_fast.updated == 0
+        assert rep_fast.skipped == 4
+        assert rename_flush_calls["n"] == 0
+    finally:
+        store.close()
+
+
+def test_failure_protection_index_scales_linearly_and_protects_ancestors_and_descendants(
+    tmp_path: Path,
+) -> None:
+    failed_prefixes = {f"Pack_{i:03d}/Sub/Blocked" for i in range(500)}
+    failed_rel_paths = {f"Single_{i:03d}/item.wav" for i in range(500)}
+
+    files_to_check = [f"pack_{i % 500:03d}/sub/blocked/leaf_{i}.wav" for i in range(4000)]
+    files_to_check += [f"single_{i % 500:03d}/item.wav" for i in range(1000)]
+    files_to_check += [f"pack_{i % 500:03d}/sub/blocked2/other_{i}.wav" for i in range(2500)]
+    files_to_check += [f"unrelated_{i % 500:03d}/clean/file_{i}.wav" for i in range(2500)]
+
+    t0 = time.perf_counter()
+    idx = _FailureProtectionIndex.build(
+        failed_prefixes, failed_rel_paths, case_insensitive=True
+    )
+    file_hits = sum(1 for rp in files_to_check if idx.is_file_protected(rp))
+    elapsed = time.perf_counter() - t0
+
+    assert file_hits == 5000
+    assert elapsed < 1.5
+
+    # Verify folder protection covers exact, ancestor, and descendant while excluding lookalikes.
+    assert idx.is_folder_protected("pack_042") is True  # ancestor of prefix
+    assert idx.is_folder_protected("PACK_042/sub") is True  # ancestor of prefix
+    assert idx.is_folder_protected("pack_042/SUB/blocked") is True  # exact match
+    assert idx.is_folder_protected("pack_042/sub/blocked/deep/child") is True  # descendant
+    assert idx.is_folder_protected("single_010") is True  # ancestor of failed_rel_path
+    assert idx.is_folder_protected("pack_042/sub/blocked2") is False  # sibling lookalike
+    assert idx.is_folder_protected("unrelated_001") is False
+
+    # End-to-end DB verification through _recompute_counts(prune_empty=True).
+    db_path = tmp_path / "prot_counts.sqlite3"
+    conn = open_connection(db_path)
+    try:
+        ensure_schema(conn)
+        conn.execute("INSERT INTO roots(path, label) VALUES ('C:/SFX', 'SFX')")
+        with conn:
+            f_anc = _insert_folder(conn, 1, None, "Pack_001", "Pack_001")
+            f_mid = _insert_folder(conn, 1, f_anc, "Pack_001/Sub", "Sub")
+            f_exact = _insert_folder(conn, 1, f_mid, "Pack_001/Sub/Blocked", "Blocked")
+            _insert_folder(conn, 1, f_exact, "Pack_001/Sub/Blocked/Child", "Child")
+            _insert_folder(conn, 1, f_mid, "Pack_001/Sub/Blocked2", "Blocked2")
+            _insert_folder(conn, 1, None, "Empty_Unrelated", "Empty_Unrelated")
+        _recompute_counts(
+            conn,
+            1,
+            prune_empty=True,
+            protected_prefixes={"pack_001/sub/blocked"},
+            case_insensitive=True,
+        )
+        remaining = {
+            str(r["rel_path"])
+            for r in conn.execute("SELECT rel_path FROM folders WHERE root_id = 1").fetchall()
+        }
+        assert remaining == {
+            "Pack_001",
+            "Pack_001/Sub",
+            "Pack_001/Sub/Blocked",
+            "Pack_001/Sub/Blocked/Child",
+        }
+    finally:
+        conn.close()
+
+
+def test_flush_case_renames_and_batch_skip_duplicate_case_conflicts_without_aborting(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "dup_case_conflict.sqlite3"
+    conn = open_connection(db_path)
+    try:
+        ensure_schema(conn)
+        conn.execute("INSERT INTO roots(path, label) VALUES ('C:/SFX', 'SFX')")
+        with conn:
+            folder_id = _insert_folder(conn, 1, None, "dir", "dir")
+            cur1 = conn.execute(
+                "INSERT INTO files(root_id, folder_id, rel_path, filename, ext, size_bytes, "
+                "mtime_ns, duration_sec, sample_rate, channels, bit_depth, package, description, "
+                "embedded_text) VALUES (1, ?, 'dir/Kick.wav', 'Kick.wav', 'wav', 100, 1, "
+                "0.5, 16000, 1, 16, 'dir', 'orig_upper', '')",
+                (folder_id,),
+            )
+            id_upper = int(cur1.lastrowid)
+            cur2 = conn.execute(
+                "INSERT INTO files(root_id, folder_id, rel_path, filename, ext, size_bytes, "
+                "mtime_ns, duration_sec, sample_rate, channels, bit_depth, package, description, "
+                "embedded_text) VALUES (1, ?, 'dir/kick.wav', 'kick.wav', 'wav', 100, 1, "
+                "0.5, 16000, 1, 16, 'dir', 'existing_lower', '')",
+                (folder_id,),
+            )
+            id_lower = int(cur2.lastrowid)
+            cur3 = conn.execute(
+                "INSERT INTO files(root_id, folder_id, rel_path, filename, ext, size_bytes, "
+                "mtime_ns, duration_sec, sample_rate, channels, bit_depth, package, description, "
+                "embedded_text) VALUES (1, ?, 'dir/Snare.wav', 'Snare.wav', 'wav', 100, 1, "
+                "0.5, 16000, 1, 16, 'dir', 'snare_desc', '')",
+                (folder_id,),
+            )
+            id_snare = int(cur3.lastrowid)
+            cur4 = conn.execute(
+                "INSERT INTO files(root_id, folder_id, rel_path, filename, ext, size_bytes, "
+                "mtime_ns, duration_sec, sample_rate, channels, bit_depth, package, description, "
+                "embedded_text) VALUES (1, ?, 'dir/Hat.wav', 'Hat.wav', 'wav', 100, 1, "
+                "0.5, 16000, 1, 16, 'dir', 'hat_old', '')",
+                (folder_id,),
+            )
+            id_hat = int(cur4.lastrowid)
+
+        # 1. _flush_case_renames skips conflicting id_upper -> dir/kick.wav, commits id_snare.
+        _flush_case_renames(
+            conn,
+            1,
+            [
+                (id_upper, folder_id, "dir/kick.wav", "kick.wav"),
+                (id_snare, folder_id, "dir/snare.wav", "snare.wav"),
+            ],
+        )
+        rows = {
+            int(r["id"]): str(r["rel_path"])
+            for r in conn.execute("SELECT id, rel_path FROM files").fetchall()
+        }
+        assert rows[id_upper] == "dir/Kick.wav"
+        assert rows[id_lower] == "dir/kick.wav"
+        assert rows[id_snare] == "dir/snare.wav"
+
+        # 2. _flush_batch also skips conflicting id_upper -> dir/kick.wav, commits id_hat.
+        _flush_batch(
+            conn,
+            [
+                _ScannedFile(
+                    existing_id=id_upper,
+                    root_id=1,
+                    folder_id=folder_id,
+                    rel_path="dir/kick.wav",
+                    filename="kick.wav",
+                    ext="wav",
+                    size_bytes=120,
+                    mtime_ns=2,
+                    duration_sec=0.6,
+                    sample_rate=16000,
+                    channels=1,
+                    bit_depth=16,
+                    package="dir",
+                    description="conflict_should_skip",
+                    embedded_text="conflict_should_skip",
+                    bext_json="{}",
+                    ixml_json="{}",
+                    indexed_at=2.0,
+                    fields=[],
+                ),
+                _ScannedFile(
+                    existing_id=id_hat,
+                    root_id=1,
+                    folder_id=folder_id,
+                    rel_path="dir/hat.wav",
+                    filename="hat.wav",
+                    ext="wav",
+                    size_bytes=140,
+                    mtime_ns=3,
+                    duration_sec=0.7,
+                    sample_rate=16000,
+                    channels=1,
+                    bit_depth=16,
+                    package="dir",
+                    description="hat_updated",
+                    embedded_text="hat_updated",
+                    bext_json="{}",
+                    ixml_json="{}",
+                    indexed_at=3.0,
+                    fields=[],
+                ),
+            ],
+        )
+        by_id = {
+            int(r["id"]): (str(r["rel_path"]), str(r["description"]))
+            for r in conn.execute("SELECT id, rel_path, description FROM files").fetchall()
+        }
+        assert by_id[id_upper] == ("dir/Kick.wav", "orig_upper")
+        assert by_id[id_lower] == ("dir/kick.wav", "existing_lower")
+        assert by_id[id_hat] == ("dir/hat.wav", "hat_updated")
+    finally:
+        conn.close()
+
+
+def test_duplicate_scanner_name_duration_notifies_paused_progress(tmp_path: Path) -> None:
+    lib_dir = tmp_path / "dup_name_pause"
+    _write_wav(lib_dir / "a" / "impact_hit.wav", frames=1600)
+    _write_wav(lib_dir / "b" / "Impact_Hit.wav", frames=1600)
+    _write_wav(lib_dir / "a" / "whoosh.wav", frames=2000)
+    _write_wav(lib_dir / "b" / "WHOOSH.wav", frames=2000)
+
+    db_path = tmp_path / "dup_name_pause.sqlite3"
+    store = LibraryStore(db_path)
+    try:
+        root = store.add_root(lib_dir)
+        assert LibraryScanner(db_path).scan_root(root.id).added == 4
+
+        scanner = DuplicateScanner(db_path)
+        events: list[DuplicateProgress] = []
+        paused_once = {"done": False}
+
+        def _on_progress(p: DuplicateProgress) -> None:
+            events.append(p)
+            if p.stage == "clustering" and not paused_once["done"]:
+                paused_once["done"] = True
+                scanner.pause()
+            elif p.stage == "paused":
+                scanner.resume()
+
+        rep = scanner.scan("name_duration", on_progress=_on_progress)
+        assert rep.status == "done"
+        assert rep.groups_found == 2
+        paused_events = [p for p in events if p.stage == "paused"]
+        assert len(paused_events) == 1
+        assert paused_events[0].mode == "name_duration"
+        assert paused_events[0].total == 4
+        assert paused_events[0].message == "查重已暂停"
     finally:
         store.close()
