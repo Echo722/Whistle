@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import math
+import os
+import re
 import sys
 import threading
 import time
@@ -43,6 +46,7 @@ from audiosearch.ai.search_engine import (
     AiSearchResponse,
     _fmt_window_clock,
     _matches_exclusions,
+    _same_folder_or_package,
 )
 from audiosearch.ai.vector_store import LibraryVectorIndex, vector_dir_for_db
 from audiosearch.library.store import FileRecord, LibraryStore, QueryFilter, safe_path_exists
@@ -52,6 +56,68 @@ DEFAULT_LAYER_ACOUSTIC_BUDGET_SEC = 12.0
 DEFAULT_BATCH_ACOUSTIC_BUDGET_SEC = 45.0
 
 
+def _path_in_excluded_roots(path_val: Any, prefixes: list[str]) -> bool:
+    if not prefixes or not path_val:
+        return False
+    try:
+        p_norm = os.path.normcase(str(Path(str(path_val)).resolve()))
+    except OSError:
+        p_norm = os.path.normcase(str(path_val))
+    return any(p_norm.startswith(pref) for pref in prefixes)
+
+
+def _safe_is_file(path: Path) -> bool:
+    try:
+        return path.is_file()
+    except OSError:
+        return False
+
+
+def _parse_int_id(raw: Any, label: str = "file_id") -> int:
+    if isinstance(raw, bool):
+        raise ValueError(f"{label} must be an integer, got bool")
+    return int(raw)
+
+
+def _format_fts_exclusion(term: str) -> str:
+    """Format a hard exclusion term for ME/FTS5 syntax without splitting phrases."""
+    cleaned = term.replace("\x00", "").strip()
+    if not cleaned:
+        return ""
+    if any(ch.isspace() for ch in cleaned):
+        safe = " ".join(cleaned.replace('"', " ").split())
+        return f'-"{safe}"' if safe else ""
+    if '"' in cleaned:
+        stripped = cleaned.strip('"')
+        if not stripped:
+            return ""
+        if '"' in stripped:
+            return f"-{stripped}"
+        return f'-"{stripped}"'
+    return f'-"{cleaned}"'
+
+
+def _parse_window_value(raw: Any, label: str = "window") -> tuple[float, float | None]:
+    if isinstance(raw, str):
+        s = raw.strip()
+        sep = ":" if ":" in s else "-"
+        if sep not in s:
+            raise ValueError(f"Invalid {label}={raw!r}; expected 'start:end'")
+        a_s, b_s = s.split(sep, 1)
+        w0 = float(a_s.strip()) if a_s.strip() else 0.0
+        w1 = float(b_s.strip()) if b_s.strip() else None
+    elif isinstance(raw, list | tuple) and len(raw) == 2:
+        w0 = 0.0 if raw[0] is None else float(raw[0])
+        w1 = None if raw[1] is None else float(raw[1])
+    else:
+        raise ValueError(f"Invalid {label}={raw!r}; expected [start, end] or 'start:end'")
+    if not math.isfinite(w0) or w0 < 0.0:
+        raise ValueError(f"Invalid {label} start {w0!r}; must be finite and >= 0")
+    if w1 is not None and (not math.isfinite(w1) or w1 <= w0):
+        raise ValueError(f"Invalid {label} ({w0}, {w1}); expected start < end")
+    return (w0, w1)
+
+
 def _ensure_whistle_cli_importable() -> None:
     try:
         import whistle_cli  # noqa: F401
@@ -59,7 +125,7 @@ def _ensure_whistle_cli_importable() -> None:
         return
     except ImportError:
         repo_cli = Path(__file__).resolve().parents[3] / "tools" / "whistle-cli"
-        if (repo_cli / "whistle_cli" / "__init__.py").is_file():
+        if _safe_is_file(repo_cli / "whistle_cli" / "__init__.py"):
             sys.path.insert(0, str(repo_cli))
 
 
@@ -107,11 +173,21 @@ def parse_exclusion_specs(
             return
         if isinstance(tok, dict):
             if tok.get("file_id") is not None:
-                fid_i = int(tok["file_id"])
+                fid_i = _parse_int_id(tok["file_id"])
                 s0 = tok.get("src_start_sec", tok.get("start_sec"))
                 s1 = tok.get("src_end_sec", tok.get("end_sec"))
-                if s0 is not None and s1 is not None:
-                    slices_by_fid.setdefault(fid_i, []).append((float(s0), float(s1)))
+                if s0 is not None or s1 is not None:
+                    s0_f = 0.0 if s0 is None else float(s0)
+                    s1_f = 1e9 if s1 is None else float(s1)
+                    if not (math.isfinite(s0_f) and math.isfinite(s1_f)) or s0_f < 0.0:
+                        raise ValueError(
+                            f"Invalid slice exclusion bounds ({s0_f}, {s1_f}) for file_id={fid_i}"
+                        )
+                    if s1_f <= s0_f:
+                        raise ValueError(
+                            f"Slice exclusion requires start < end, got ({s0_f}, {s1_f})"
+                        )
+                    slices_by_fid.setdefault(fid_i, []).append((s0_f, s1_f))
                 else:
                     whole_fids.add(fid_i)
             return
@@ -129,6 +205,12 @@ def parse_exclusion_specs(
                 a_s, b_s = rng_s.split("-", 1)
                 s0_f = float(a_s.strip()) if a_s.strip() else 0.0
                 s1_f = float(b_s.strip()) if b_s.strip() else 1e9
+                if not (math.isfinite(s0_f) and math.isfinite(s1_f)) or s0_f < 0.0:
+                    raise ValueError(f"Invalid slice exclusion bounds in {part!r}")
+                if s1_f <= s0_f:
+                    raise ValueError(
+                        f"Slice exclusion requires start < end in {part!r}, got ({s0_f}, {s1_f})"
+                    )
                 slices_by_fid.setdefault(fid_i, []).append((s0_f, s1_f))
             else:
                 whole_fids.add(int(part))
@@ -149,8 +231,11 @@ def parse_exclusion_specs(
     raw_roots = spec.get("exclude_roots")
     if isinstance(raw_roots, list | tuple | set):
         for r in raw_roots:
-            if str(r).strip():
-                ex_roots.add(int(r))
+            if r is None:
+                continue
+            for part in str(r).split(","):
+                if part.strip():
+                    ex_roots.add(int(part.strip()))
     elif raw_roots is not None and str(raw_roots).strip():
         for part in str(raw_roots).split(","):
             if part.strip():
@@ -169,6 +254,7 @@ def format_hit_dict(
     hit_start_sec: float | None = None,
     hit_end_sec: float | None = None,
     matched_sub_take: dict[str, Any] | None = None,
+    sub_take_count: int | None = None,
     reaper_item: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Serialize one ``FileRecord`` + hit telemetry into a compact LLM-friendly dict."""
@@ -202,6 +288,8 @@ def format_hit_dict(
     }
     if matched_sub_take is not None:
         out["matched_sub_take"] = matched_sub_take
+    if sub_take_count is not None:
+        out["sub_take_count"] = int(sub_take_count)
     if reaper_item is not None:
         out["reaper_item"] = reaper_item
     return out
@@ -362,6 +450,28 @@ class WhistleAgentService:
             if self._owns_store:
                 self.store.close()
 
+    def _normalize_folder_rel(self, folder_raw: Any, root_id: int | None) -> str:
+        rel = re.sub(r"\\+", "/", str(folder_raw or "")).strip("/")
+        if not rel:
+            return ""
+        if os.name == "nt" and root_id is not None:
+            try:
+                fmap = self.store.list_all_folder_paths(int(root_id))
+                hit = fmap.get(rel.casefold())
+                if hit is not None:
+                    return hit[1]
+            except Exception:
+                pass
+        return rel
+
+    def _collect_excluded_vector_ids(
+        self, excluded_fids: set[int], excluded_roots: set[int]
+    ) -> set[int]:
+        out = set(excluded_fids)
+        for rid in excluded_roots:
+            out.update(self.store.file_ids_for_root(int(rid)))
+        return out
+
     # -- filters, diversity & acoustic post-screening ----------------------
     def _resolve_collection_id(self, collection: int | str | None) -> int | None:
         if collection is None or collection == "":
@@ -453,7 +563,7 @@ class WhistleAgentService:
 
         # Step 1: Enforce hard per-package cap (if any) and compute package-repetition penalty.
         pkg_counts: dict[str, int] = {}
-        capped: list[tuple[float, int, dict[str, Any]]] = []
+        capped: list[tuple[float, int, float | None, dict[str, Any]]] = []
         for idx, item in enumerate(entries):
             rec: FileRecord = item["rec"]
             bkey = _rec_bucket_key(rec)
@@ -467,20 +577,23 @@ class WhistleAgentService:
                 # Soft score penalty for repeated hits from the same library pack.
                 penalty = (0.045 if div == "high" else (0.025 if div == "medium" else 0.012)) * occ
                 adj_score = float(raw_score) - penalty
-                capped.append((-adj_score, idx, item))
+                capped.append((-adj_score, idx, adj_score, item))
             else:
                 stride = 14 if div == "high" else (3 if div == "low" else 7)
-                capped.append((float(idx + occ * stride), idx, item))
+                capped.append((float(idx + occ * stride), idx, None, item))
 
         capped.sort(key=lambda x: (x[0], x[1]))
-        ordered = [x[2] for x in capped]
+        ordered = [x[3] for x in capped]
+        ordered_adj = [x[2] for x in capped]
 
         if not (use_vector_mmr and div in ("medium", "high")) or len(ordered) <= 2:
             return ordered[:target_count]
 
         # Step 2: Acoustic vector MMR reranking on top pool (zero audio decoding — reads audio.f16).
-        mmr_pool = ordered[: min(len(ordered), max(target_count * 3, 36), 72)]
-        tail_rest = ordered[len(mmr_pool) :]
+        mmr_n = min(len(ordered), max(target_count * 3, 36), 72)
+        mmr_pool = ordered[:mmr_n]
+        mmr_adj = ordered_adj[:mmr_n]
+        tail_rest = ordered[mmr_n:]
         idx_store = self._get_index()
         vecs: list[np.ndarray | None] = [
             idx_store.get_file_audio_vector(it["rec"].id) for it in mmr_pool
@@ -490,8 +603,8 @@ class WhistleAgentService:
 
         lam = 0.65 if div == "high" else 0.80
         scores = [
-            float(it["score"]) if it.get("score") is not None else max(0.1, 1.0 - i * 0.015)
-            for i, it in enumerate(mmr_pool)
+            float(adj) if adj is not None else max(0.1, 1.0 - i * 0.015)
+            for i, adj in enumerate(mmr_adj)
         ]
         s_max = max(scores) or 1.0
         s_min = min(scores)
@@ -582,16 +695,24 @@ class WhistleAgentService:
         screened_out: list[dict[str, Any]] = []
         inspected_count = 0
         budget_exhausted = False
+        match_subtake_mode = bool(spec.get("match_subtake", False)) or (
+            criteria.subtake_min_dur is not None or criteria.subtake_max_dur is not None
+        )
+        screen_analyze_sec = (
+            float(spec["max_analyze_sec"])
+            if spec.get("max_analyze_sec") is not None
+            else (45.0 if match_subtake_mode else 16.0)
+        )
 
-        def _screen_one(cand: dict[str, Any]) -> tuple[dict[str, Any] | None, bool]:
+        def _screen_one(cand: dict[str, Any]) -> tuple[dict[str, Any] | None, bool, bool]:
             rec_i: FileRecord = cand["rec"]
             ex_ranges = excluded_slices.get(rec_i.id, [])
             if not criteria.active and not ex_ranges:
-                return cand, False
+                return cand, False, False
             if time.monotonic() >= eff_deadline:
-                return None, False
-            if not rec_i.full_path.is_file():
-                return None, False
+                return None, False, True
+            if not _safe_is_file(rec_i.full_path):
+                return None, False, False
             hit_win = (
                 (float(cand["hit_start_sec"]), float(cand["hit_end_sec"]))
                 if cand.get("hit_start_sec") is not None and cand.get("hit_end_sec") is not None
@@ -604,12 +725,12 @@ class WhistleAgentService:
                     hit_window=hit_win,
                     criteria=criteria,
                     excluded_ranges=ex_ranges,
-                    max_analyze_sec=16.0,
+                    max_analyze_sec=screen_analyze_sec,
                 )
             except Exception:
-                return None, True
+                return None, True, False
             if screened is None:
-                return None, True
+                return None, True, False
 
             take = screened["best_sub_take"]
             tag_parts = [
@@ -630,6 +751,7 @@ class WhistleAgentService:
                     "reaper_item": screened["reaper_item"],
                 },
                 True,
+                False,
             )
 
         from concurrent.futures import ThreadPoolExecutor
@@ -641,9 +763,11 @@ class WhistleAgentService:
                     budget_exhausted = True
                     break
                 chunk = diversified[b_start : b_start + batch_step]
-                for enriched_opt, did_inspect in pool.map(_screen_one, chunk):
+                for enriched_opt, did_inspect, hit_deadline in pool.map(_screen_one, chunk):
                     if did_inspect:
                         inspected_count += 1
+                    if hit_deadline:
+                        budget_exhausted = True
                     if enriched_opt is not None:
                         screened_out.append(enriched_opt)
                         if len(screened_out) >= limit:
@@ -796,6 +920,7 @@ class WhistleAgentService:
                 hit_start_sec=c.get("hit_start_sec"),
                 hit_end_sec=c.get("hit_end_sec"),
                 matched_sub_take=c.get("matched_sub_take"),
+                sub_take_count=c.get("sub_take_count"),
                 reaper_item=c.get("reaper_item"),
             )
             for idx, c in enumerate(chosen, start=1)
@@ -904,20 +1029,39 @@ class WhistleAgentService:
         t0 = time.perf_counter()
         engine = self._get_engine()
         extra_factor = (
-            8 if (criteria.active or spec.get("max_per_package") or spec.get("diversity")) else 4
+            8
+            if (
+                criteria.active
+                or spec.get("max_per_package")
+                or spec.get("diversity")
+                or excluded_roots
+            )
+            else 4
         )
         pool = min(1000, max(limit * extra_factor, 240) + len(excluded_fids))
 
-        sem_resp = engine.search_semantic(
-            query,
-            root_id=root_id,
-            folder_rel_path=folder_rel_path,
-            filters=qfilter,
-            limit=pool,
-            candidate_pool=max(pool * 2, 1200),
-            text_min_score=DEFAULT_TEXT_MIN_SCORE,
-            audio_min_score=DEFAULT_AUDIO_MIN_SCORE,
-        )
+        excluded_vec_ids = self._collect_excluded_vector_ids(excluded_fids, excluded_roots)
+        sem_kwargs: dict[str, Any] = {
+            "root_id": root_id,
+            "folder_rel_path": folder_rel_path,
+            "filters": qfilter,
+            "limit": pool,
+            "candidate_pool": max(pool * 2, 1200),
+            "text_min_score": DEFAULT_TEXT_MIN_SCORE,
+            "audio_min_score": DEFAULT_AUDIO_MIN_SCORE,
+        }
+        if excluded_vec_ids:
+            base_scope = engine._resolve_scope(
+                root_id=root_id,
+                folder_id=None,
+                folder_rel_path=folder_rel_path,
+                filters=qfilter,
+            )
+            if base_scope is None:
+                base_scope = self.store.all_file_ids()
+            sem_kwargs["allowed_file_ids"] = base_scope - excluded_vec_ids
+
+        sem_resp = engine.search_semantic(query, **sem_kwargs)
 
         # Graceful fallback when vector index is completely unbuilt.
         if (
@@ -991,7 +1135,9 @@ class WhistleAgentService:
         if plan.positive_text_query:
             fts_query_parts.append(plan.positive_text_query)
         for ex in plan.hard_exclusions:
-            fts_query_parts.append(f"-{ex}")
+            ex_tok = _format_fts_exclusion(ex)
+            if ex_tok:
+                fts_query_parts.append(ex_tok)
         fts_q = " ".join(fts_query_parts).strip()
 
         kw_recs: list[FileRecord] = []
@@ -1117,7 +1263,7 @@ class WhistleAgentService:
             raise ValueError(f"Unsupported search mode {mode!r}; expected hybrid|semantic|keyword")
         limit = max(1, min(int(spec.get("limit") or default_limit), 200))
         root_id = int(spec["root_id"]) if spec.get("root_id") is not None else None
-        folder_rel = str(spec.get("folder") or "").strip("/")
+        folder_rel = self._normalize_folder_rel(spec.get("folder"), root_id)
 
         criteria = parse_acoustic_criteria(spec)
         ex_fids, ex_slices, ex_roots = parse_exclusion_specs(spec)
@@ -1169,11 +1315,17 @@ class WhistleAgentService:
             )
 
         layers = payload.get("layers")
+        if layers is not None and not isinstance(layers, list):
+            raise ValueError("'layers' must be a list of layer objects")
         if isinstance(layers, list):
             if not layers:
                 raise ValueError("'layers' array must not be empty")
             merged_specs: list[dict[str, Any]] = []
             for idx, layer in enumerate(layers):
+                if not isinstance(layer, dict):
+                    raise ValueError(
+                        f"Batch search layers[{idx}] must be an object, got {type(layer).__name__}"
+                    )
                 l_id = str(layer.get("layer_id") or layer.get("id") or f"layer_{idx + 1}")
                 if not str(layer.get("query") or "").strip():
                     raise ValueError(f"Batch search layer {l_id!r} requires a non-empty 'query'")
@@ -1229,6 +1381,170 @@ class WhistleAgentService:
         return self._execute_one_search_spec(payload, default_mode=default_mode, default_limit=15)
 
     # -- find similar (library file_id OR external audio path + sub_query) --
+    def _find_similar_library_with_exclusions(
+        self,
+        engine: AiSearchEngine,
+        file_id: int,
+        *,
+        seed_range: tuple[float, float] | None,
+        root_id: int | None,
+        folder_rel_path: str,
+        qfilter: QueryFilter,
+        exclude_same_folder_or_package: bool,
+        excluded_file_ids: set[int],
+        limit: int,
+        min_score: float,
+    ) -> AiSearchResponse:
+        t0 = time.perf_counter()
+        seed = self.store.get_file(file_id)
+        cov = engine.index.coverage(self.store.total_file_count())
+        if seed is None:
+            return AiSearchResponse(
+                mode="similar",
+                query_text="",
+                hits=(),
+                records=(),
+                total_indexed_text=cov.text_files,
+                total_indexed_audio=cov.audio_files,
+                elapsed_ms=0.0,
+                note="未找到参考音频记录。",
+            )
+        if seed_range is not None:
+            r0_s = _fmt_window_clock(seed_range[0])
+            r1_s = _fmt_window_clock(seed_range[1])
+            seed_label = f"{seed.filename} [{r0_s}-{r1_s}]"
+        else:
+            seed_label = seed.filename
+        if cov.audio_files == 0:
+            return AiSearchResponse(
+                mode="similar",
+                query_text=seed_label,
+                hits=(),
+                records=(),
+                total_indexed_text=cov.text_files,
+                total_indexed_audio=0,
+                elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+                seed_file_id=seed.id,
+                seed_label=seed_label,
+                seed_range=seed_range,
+                note="声波向量索引为空：请先点击右下角「AI 建库」建立声波索引后再找同类。",
+            )
+
+        exclude_ids: set[int] = {seed.id, *excluded_file_ids}
+        if exclude_same_folder_or_package and hasattr(
+            self.store, "same_folder_or_package_file_ids"
+        ):
+            exclude_ids.update(self.store.same_folder_or_package_file_ids(seed))
+
+        scoped_ids = engine._resolve_scope(
+            root_id=root_id,
+            folder_id=None,
+            folder_rel_path=folder_rel_path,
+            filters=qfilter,
+        )
+        if scoped_ids is not None:
+            scoped_ids = scoped_ids - exclude_ids
+            if not scoped_ids:
+                return AiSearchResponse(
+                    mode="similar",
+                    query_text=seed_label,
+                    hits=(),
+                    records=(),
+                    total_indexed_text=cov.text_files,
+                    total_indexed_audio=cov.audio_files,
+                    elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 1),
+                    seed_file_id=seed.id,
+                    seed_label=seed_label,
+                    seed_range=seed_range,
+                    note="当前范围或筛选条件下无可对比素材。",
+                )
+
+        seed_vec = None
+        if seed_range is None:
+            seed_vec = engine.index.get_file_audio_vector(seed.id)
+        if seed_vec is None:
+            if not seed.is_available or not safe_path_exists(seed.full_path):
+                return AiSearchResponse(
+                    mode="similar",
+                    query_text=seed_label,
+                    hits=(),
+                    records=(),
+                    total_indexed_text=cov.text_files,
+                    total_indexed_audio=cov.audio_files,
+                    elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+                    seed_file_id=seed.id,
+                    seed_label=seed_label,
+                    seed_range=seed_range,
+                    note="参考音频离线或文件不存在，无法编码特征。",
+                )
+            win = (
+                seed_range
+                if seed_range is not None
+                else (0.0, min(10.0, max(0.25, seed.duration_sec)))
+            )
+            seed_vec = engine._encode_seed_audio(seed.full_path, win)
+
+        eff_limit = max(1, min(int(limit), 5000))
+        fetch_k = min(15000, max(eff_limit * 3, 1000))
+        matches = engine._search_audio_index(
+            seed_vec,
+            top_k=fetch_k,
+            min_score=min_score,
+            allowed_file_ids=scoped_ids,
+            exclude_file_ids=exclude_ids,
+        )
+        records_map = self.store.get_files_by_ids([m.file_id for m in matches])
+
+        hits: list[AiSearchHit] = []
+        records: list[FileRecord] = []
+        valid_candidates = 0
+        for match in matches:
+            rec = records_map.get(match.file_id)
+            if rec is None or rec.id in exclude_ids:
+                continue
+            if exclude_same_folder_or_package and _same_folder_or_package(rec, seed):
+                continue
+            valid_candidates += 1
+            if len(hits) >= eff_limit:
+                continue
+            pct = min(99, max(1, int(round(match.score * 100.0))))
+            is_long = rec.duration_sec > 10.0
+            hit_start = match.start_sec if is_long else None
+            hit_end = match.end_sec if is_long else None
+            reason = f"音色相似 {pct}%"
+            if hit_start is not None and hit_end is not None:
+                reason += f" · {_fmt_window_clock(hit_start)}-{_fmt_window_clock(hit_end)}"
+            hits.append(
+                AiSearchHit(
+                    file_id=rec.id,
+                    rank=len(hits) + 1,
+                    score=match.score,
+                    relevance_pct=pct,
+                    hit_reason=reason,
+                    audio_score=match.score,
+                    hit_start_sec=hit_start,
+                    hit_end_sec=hit_end,
+                )
+            )
+            records.append(rec)
+
+        return AiSearchResponse(
+            mode="similar",
+            query_text=seed_label,
+            hits=tuple(hits),
+            records=tuple(records),
+            total_indexed_text=cov.text_files,
+            total_indexed_audio=cov.audio_files,
+            elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 1),
+            seed_file_id=seed.id,
+            seed_label=seed_label,
+            seed_range=seed_range,
+            note=f"参考：{seed_label} · 已索引声波 {cov.audio_files:,} 条",
+            total_candidates=valid_candidates,
+            has_more=(valid_candidates > eff_limit) or (len(matches) >= fetch_k),
+            result_limit=eff_limit,
+        )
+
     def _find_similar_external_path(
         self,
         engine: AiSearchEngine,
@@ -1238,11 +1554,13 @@ class WhistleAgentService:
         root_id: int | None,
         folder_rel_path: str,
         qfilter: QueryFilter,
+        exclude_same_folder_or_package: bool = False,
+        excluded_file_ids: set[int] | None = None,
         limit: int,
         min_score: float,
     ) -> AiSearchResponse:
         t0 = time.perf_counter()
-        if not seed_path.is_file():
+        if not _safe_is_file(seed_path):
             raise FileNotFoundError(f"Reference audio file not found: {seed_path}")
         cov = engine.index.coverage(self.store.total_file_count())
         if seed_range is not None:
@@ -1272,12 +1590,16 @@ class WhistleAgentService:
                 note="声波向量索引为空，请先建立 AI 向量索引。",
             )
 
+        exclude_ids: set[int] = set(excluded_file_ids or ())
         scoped_ids = engine._resolve_scope(
             root_id=root_id,
             folder_id=None,
             folder_rel_path=folder_rel_path,
             filters=qfilter,
         )
+        if scoped_ids is not None and exclude_ids:
+            scoped_ids = scoped_ids - exclude_ids
+
         seed_vec = engine._encode_seed_audio(seed_path, win)
         eff_limit = max(1, min(int(limit), 5000))
         fetch_k = min(15000, max(eff_limit * 3, 1000))
@@ -1286,21 +1608,30 @@ class WhistleAgentService:
             top_k=fetch_k,
             min_score=min_score,
             allowed_file_ids=scoped_ids,
+            exclude_file_ids=exclude_ids or None,
         )
         rec_map = self.store.get_files_by_ids([m.file_id for m in matches])
         seed_resolved = seed_path.resolve()
+        seed_parent_norm = os.path.normcase(str(seed_resolved.parent))
 
         hits: list[AiSearchHit] = []
         records: list[FileRecord] = []
         for match in matches:
             rec = rec_map.get(match.file_id)
-            if rec is None:
+            if rec is None or rec.id in exclude_ids:
                 continue
             try:
-                if rec.full_path.resolve() == seed_resolved:
-                    continue
+                rec_resolved = rec.full_path.resolve()
             except OSError:
-                pass
+                rec_resolved = None
+            if rec_resolved is not None:
+                if rec_resolved == seed_resolved:
+                    continue
+                if (
+                    exclude_same_folder_or_package
+                    and os.path.normcase(str(rec_resolved.parent)) == seed_parent_norm
+                ):
+                    continue
             if len(hits) >= eff_limit:
                 break
             pct = min(99, max(1, int(round(match.score * 100.0))))
@@ -1356,12 +1687,17 @@ class WhistleAgentService:
             or payload.get("diversity") is not None
             or ex_fids
             or ex_slices
+            or ex_roots
         )
         base_limit = max(limit * 6, 300) + len(ex_fids) if need_wide_pool else limit
-        min_score = float(payload.get("min_score") or DEFAULT_SIMILAR_MIN_SCORE)
+        min_score = (
+            float(payload["min_score"])
+            if payload.get("min_score") is not None
+            else DEFAULT_SIMILAR_MIN_SCORE
+        )
         exclude_same_pkg = bool(payload.get("exclude_same_package", False))
         root_id = int(payload["root_id"]) if payload.get("root_id") is not None else None
-        folder_rel = str(payload.get("folder") or "").strip("/")
+        folder_rel = self._normalize_folder_rel(payload.get("folder"), root_id)
 
         s0 = (
             payload.get("start_sec")
@@ -1373,11 +1709,71 @@ class WhistleAgentService:
             if payload.get("end_sec") is not None
             else payload.get("src_end_sec")
         )
-        seed_range = (float(s0), float(s1)) if (s0 is not None and s1 is not None) else None
+        seed_range: tuple[float, float] | None = None
+        if s0 is not None or s1 is not None:
+            s0_f = 0.0 if s0 is None else float(s0)
+            if not math.isfinite(s0_f) or s0_f < 0.0:
+                raise ValueError(f"start_sec must be finite and >= 0, got {s0!r}")
+            if s1 is not None:
+                s1_f = float(s1)
+                if not math.isfinite(s1_f) or s1_f <= s0_f:
+                    raise ValueError(
+                        f"Selection range requires start_sec < end_sec, got ({s0_f}, {s1_f})"
+                    )
+                seed_range = (s0_f, s1_f)
+            else:
+                # One-sided --start: extend to EOF of the seed audio.
+                if payload.get("file_id") is not None:
+                    fid_probe = _parse_int_id(payload["file_id"])
+                    seed_rec = self.store.get_file(fid_probe)
+                    if seed_rec is not None:
+                        dur = float(seed_rec.duration_sec)
+                        if dur <= 0.0 and _safe_is_file(seed_rec.full_path):
+                            from audiosearch.audioio.decode import open_audio_file
+
+                            with open_audio_file(seed_rec.full_path) as h:
+                                dur = len(h) / float(max(1, int(h.samplerate)))
+                        if dur <= s0_f:
+                            raise ValueError(
+                                f"start_sec ({s0_f}) must be < duration ({dur:.4f}s)"
+                            )
+                        seed_range = (s0_f, dur)
+                    else:
+                        seed_range = (s0_f, s0_f + 1.0)
+                elif payload.get("path"):
+                    ext_p = Path(str(payload["path"]))
+                    if not _safe_is_file(ext_p):
+                        raise FileNotFoundError(f"Reference audio file not found: {ext_p}")
+                    from audiosearch.audioio.decode import open_audio_file
+
+                    with open_audio_file(ext_p) as h:
+                        dur = len(h) / float(max(1, int(h.samplerate)))
+                    if dur <= s0_f:
+                        raise ValueError(
+                            f"start_sec ({s0_f}) must be < duration ({dur:.4f}s)"
+                        )
+                    seed_range = (s0_f, dur)
+                else:
+                    raise ValueError("Pass either 'file_id' or 'path' for similarity search")
+
+        excluded_vec_ids = self._collect_excluded_vector_ids(ex_fids, ex_roots)
 
         if payload.get("file_id") is not None:
-            fid = int(payload["file_id"])
-            if seed_range is not None:
+            fid = _parse_int_id(payload["file_id"])
+            if excluded_vec_ids:
+                resp = self._find_similar_library_with_exclusions(
+                    engine,
+                    fid,
+                    seed_range=seed_range,
+                    root_id=root_id,
+                    folder_rel_path=folder_rel,
+                    qfilter=qfilter,
+                    exclude_same_folder_or_package=exclude_same_pkg,
+                    excluded_file_ids=excluded_vec_ids,
+                    limit=base_limit,
+                    min_score=min_score,
+                )
+            elif seed_range is not None:
                 resp = engine.find_similar_range(
                     fid,
                     seed_range[0],
@@ -1407,6 +1803,8 @@ class WhistleAgentService:
                 root_id=root_id,
                 folder_rel_path=folder_rel,
                 qfilter=qfilter,
+                exclude_same_folder_or_package=exclude_same_pkg,
+                excluded_file_ids=excluded_vec_ids,
                 limit=base_limit,
                 min_score=min_score,
             )
@@ -1459,37 +1857,124 @@ class WhistleAgentService:
 
     # -- inspect, preview & loudness-matched audition -----------------------
     def inspect_items(self, payload: dict[str, Any]) -> dict[str, Any]:
-        raw_specs: list[dict[str, Any]] = []
-        if isinstance(payload.get("items"), list):
-            for it in payload["items"]:
-                if isinstance(it, dict):
-                    raw_specs.append(it)
+        raw_specs: list[Any] = []
+        raw_items = payload.get("items")
+        if raw_items is not None:
+            if not isinstance(raw_items, list):
+                raise ValueError("'items' in inspect payload must be a list")
+            raw_specs.extend(raw_items)
         for x in payload.get("file_ids") or []:
-            raw_specs.append({"file_id": int(x)})
+            if x is None:
+                continue
+            raw_specs.append({"file_id": x})
         for p_str in payload.get("paths") or []:
-            if str(p_str).strip():
+            if p_str is not None and str(p_str).strip():
                 raw_specs.append({"path": str(p_str).strip()})
 
-        split_sub_takes = bool(payload.get("split_sub_takes", True))
-        min_silence = float(payload.get("min_silence_sec", 0.12))
-        min_take = float(payload.get("min_take_sec", 0.035))
+        split_sub_takes = (
+            True if payload.get("split_sub_takes") is None else bool(payload["split_sub_takes"])
+        )
+        min_silence = (
+            float(payload["min_silence_sec"])
+            if payload.get("min_silence_sec") is not None
+            else 0.12
+        )
+        min_take = (
+            float(payload["min_take_sec"])
+            if payload.get("min_take_sec") is not None
+            else 0.035
+        )
+        max_sub_takes = (
+            int(payload["max_sub_takes"])
+            if payload.get("max_sub_takes") is not None
+            else 24
+        )
+        max_analyze_sec = (
+            float(payload["max_analyze_sec"])
+            if payload.get("max_analyze_sec") is not None
+            else 120.0
+        )
 
         win_raw = payload.get("window")
-        window: tuple[float, float | None] | None = None
-        if isinstance(win_raw, list | tuple) and len(win_raw) == 2:
-            window = (float(win_raw[0]), float(win_raw[1]) if win_raw[1] is not None else None)
+        window: tuple[float, float | None] | None = (
+            _parse_window_value(win_raw, "window") if win_raw is not None else None
+        )
 
-        file_ids = [int(s["file_id"]) for s in raw_specs if s.get("file_id") is not None]
+        file_ids: list[int] = []
+        for s in raw_specs:
+            if isinstance(s, dict) and s.get("file_id") is not None:
+                try:
+                    file_ids.append(_parse_int_id(s["file_id"]))
+                except (TypeError, ValueError):
+                    continue
         rec_map = self.store.get_files_by_ids(file_ids) if file_ids else {}
         results: list[dict[str, Any]] = []
         errors: list[dict[str, Any]] = []
         entries: list[dict[str, Any]] = []
 
         for idx, spec in enumerate(raw_specs):
-            fid = int(spec["file_id"]) if spec.get("file_id") is not None else None
-            raw_p = spec.get("path") or spec.get("file_path")
-            meta = _copy_passthrough_meta(spec)
+            fid: int | None = None
+            raw_p: Any = None
+            meta: dict[str, Any] = {}
             try:
+                if not isinstance(spec, dict):
+                    raise ValueError(
+                        f"Inspect item at index {idx} must be a dict, got {type(spec).__name__}"
+                    )
+                meta = _copy_passthrough_meta(spec)
+                raw_p = spec.get("path") or spec.get("file_path")
+                if spec.get("file_id") is not None:
+                    fid = _parse_int_id(spec["file_id"])
+
+                # Resolve per-item window/slice overrides before falling back to top-level window.
+                if spec.get("window") is not None:
+                    item_window: tuple[float, float | None] | None = _parse_window_value(
+                        spec["window"], "item.window"
+                    )
+                elif any(
+                    spec.get(k) is not None
+                    for k in ("src_start_sec", "src_end_sec", "start_sec", "end_sec")
+                ):
+                    s0_raw = (
+                        spec["src_start_sec"]
+                        if spec.get("src_start_sec") is not None
+                        else spec.get("start_sec")
+                    )
+                    s1_raw = (
+                        spec["src_end_sec"]
+                        if spec.get("src_end_sec") is not None
+                        else spec.get("end_sec")
+                    )
+                    item_window = _parse_window_value([s0_raw, s1_raw], "item slice")
+                else:
+                    item_window = window
+
+                item_split = (
+                    bool(spec["split_sub_takes"])
+                    if spec.get("split_sub_takes") is not None
+                    else split_sub_takes
+                )
+                item_min_sil = (
+                    float(spec["min_silence_sec"])
+                    if spec.get("min_silence_sec") is not None
+                    else min_silence
+                )
+                item_min_take = (
+                    float(spec["min_take_sec"])
+                    if spec.get("min_take_sec") is not None
+                    else min_take
+                )
+                item_max_takes = (
+                    int(spec["max_sub_takes"])
+                    if spec.get("max_sub_takes") is not None
+                    else max_sub_takes
+                )
+                item_max_ana = (
+                    float(spec["max_analyze_sec"])
+                    if spec.get("max_analyze_sec") is not None
+                    else max_analyze_sec
+                )
+
                 if fid is not None:
                     rec = rec_map.get(fid)
                     if rec is None:
@@ -1503,10 +1988,12 @@ class WhistleAgentService:
                 res = inspect_audio_file(
                     target_path,
                     file_id=fid,
-                    window=window,
-                    split_sub_takes=split_sub_takes,
-                    min_silence_sec=min_silence,
-                    min_take_sec=min_take,
+                    window=item_window,
+                    split_sub_takes=item_split,
+                    min_silence_sec=item_min_sil,
+                    min_take_sec=item_min_take,
+                    max_sub_takes=item_max_takes,
+                    max_analyze_sec=item_max_ana,
                 )
                 item_out = {"input_index": idx, "status": "ok", **meta, **res}
                 results.append(item_out)
@@ -1536,14 +2023,35 @@ class WhistleAgentService:
 
     def prepare_previews(self, payload: dict[str, Any]) -> dict[str, Any]:
         if bool(payload.get("concat", False)):
+            if payload.get("mono") is False:
+                raise ValueError(
+                    "preview --concat builds a mono loudness-matched audition strip "
+                    "and cannot be combined with --stereo"
+                )
             return self.prepare_audition(payload)
         items = payload.get("items")
         if not isinstance(items, list) or not items:
             raise ValueError("'items' must be a non-empty list of preview specs")
-        sr = int(payload.get("sample_rate") or DEFAULT_PREVIEW_SR)
-        mono = bool(payload.get("mono", True))
-        max_clip_sec = float(payload.get("max_clip_sec") or DEFAULT_MAX_CLIP_SEC)
-        max_cached = int(payload.get("max_cached_files") or DEFAULT_MAX_CACHED_FILES)
+        sr = (
+            int(payload["sample_rate"])
+            if payload.get("sample_rate") is not None
+            else DEFAULT_PREVIEW_SR
+        )
+        if sr <= 0:
+            raise ValueError(f"sample_rate must be positive, got {sr!r}")
+        mono = True if payload.get("mono") is None else bool(payload["mono"])
+        max_clip_sec = (
+            float(payload["max_clip_sec"])
+            if payload.get("max_clip_sec") is not None
+            else DEFAULT_MAX_CLIP_SEC
+        )
+        max_cached = (
+            int(payload["max_cached_files"])
+            if payload.get("max_cached_files") is not None
+            else DEFAULT_MAX_CACHED_FILES
+        )
+        if max_cached < 0:
+            raise ValueError(f"max_cached_files must be >= 0, got {max_cached!r}")
         return prepare_preview_batch(
             items,
             store=self.store,
@@ -1564,37 +2072,67 @@ class WhistleAgentService:
         preview_dir = Path(self.data_dir) / PREVIEW_SUBDIR
         preview_dir.mkdir(parents=True, exist_ok=True)
 
-        sr = int(payload.get("sample_rate") or DEFAULT_PREVIEW_SR)
-        clip_max_sec = float(
-            payload.get("clip_max_sec") or payload.get("max_clip_sec") or DEFAULT_AUDITION_CLIP_SEC
+        sr = (
+            int(payload["sample_rate"])
+            if payload.get("sample_rate") is not None
+            else DEFAULT_PREVIEW_SR
         )
-        gap_sec = float(
-            payload.get("gap_sec")
+        if sr <= 0:
+            raise ValueError(f"sample_rate must be positive, got {sr!r}")
+        clip_raw = (
+            payload["clip_max_sec"]
+            if payload.get("clip_max_sec") is not None
+            else payload.get("max_clip_sec")
+        )
+        clip_max_sec = float(clip_raw) if clip_raw is not None else DEFAULT_AUDITION_CLIP_SEC
+        gap_sec = (
+            float(payload["gap_sec"])
             if payload.get("gap_sec") is not None
             else DEFAULT_AUDITION_GAP_SEC
         )
-        match_loudness = bool(payload.get("match_loudness", True))
-        target_rms = float(
-            payload.get("target_rms_dbfs")
+        match_loudness = (
+            True if payload.get("match_loudness") is None else bool(payload["match_loudness"])
+        )
+        target_rms = (
+            float(payload["target_rms_dbfs"])
             if payload.get("target_rms_dbfs") is not None
             else DEFAULT_TARGET_RMS_DBFS
         )
-        max_boost = float(
-            payload.get("max_boost_db")
+        max_boost = (
+            float(payload["max_boost_db"])
             if payload.get("max_boost_db") is not None
             else DEFAULT_MAX_BOOST_DB
         )
-        peak_ceiling = float(
-            payload.get("peak_ceiling_dbfs")
+        peak_ceiling = (
+            float(payload["peak_ceiling_dbfs"])
             if payload.get("peak_ceiling_dbfs") is not None
             else DEFAULT_PEAK_CEILING_DBFS
         )
-        max_cached = int(payload.get("max_cached_files") or DEFAULT_MAX_CACHED_FILES)
+        max_cached = (
+            int(payload["max_cached_files"])
+            if payload.get("max_cached_files") is not None
+            else DEFAULT_MAX_CACHED_FILES
+        )
+        if max_cached < 0:
+            raise ValueError(f"max_cached_files must be >= 0, got {max_cached!r}")
 
         raw_layers = payload.get("layers")
+        top_items = payload.get("items")
+        if raw_layers is not None and not isinstance(raw_layers, list):
+            raise ValueError("'layers' in audition payload must be a list of layer objects")
         if isinstance(raw_layers, list):
             if not raw_layers:
                 raise ValueError("'layers' array in audition payload must not be empty")
+            if isinstance(top_items, list) and top_items:
+                raise ValueError(
+                    "Audition payload cannot specify both top-level 'items' and 'layers'; "
+                    "place items inside each layer or omit 'layers'."
+                )
+            for l_idx, l_item in enumerate(raw_layers):
+                if not isinstance(l_item, dict):
+                    raise ValueError(
+                        f"Audition layers[{l_idx}] must be an object, got {type(l_item).__name__}"
+                    )
             layer_specs = raw_layers
         else:
             layer_specs = [payload]
@@ -1635,19 +2173,101 @@ class WhistleAgentService:
             cue_id_val = merged.get("cue_id")
             cue_id = str(cue_id_val) if cue_id_val is not None and str(cue_id_val) != "" else None
 
+            l_sr = (
+                int(merged["sample_rate"]) if merged.get("sample_rate") is not None else sr
+            )
+            if l_sr <= 0:
+                raise ValueError(f"sample_rate must be positive, got {l_sr!r}")
+            l_clip_raw = (
+                l_spec["clip_max_sec"]
+                if l_spec.get("clip_max_sec") is not None
+                else l_spec["max_clip_sec"]
+                if l_spec.get("max_clip_sec") is not None
+                else merged["clip_max_sec"]
+                if merged.get("clip_max_sec") is not None
+                else merged.get("max_clip_sec")
+            )
+            l_clip_max = float(l_clip_raw) if l_clip_raw is not None else clip_max_sec
+            l_gap = float(merged["gap_sec"]) if merged.get("gap_sec") is not None else gap_sec
+            l_match_loud = (
+                bool(merged["match_loudness"])
+                if merged.get("match_loudness") is not None
+                else match_loudness
+            )
+            l_target_rms = (
+                float(merged["target_rms_dbfs"])
+                if merged.get("target_rms_dbfs") is not None
+                else target_rms
+            )
+            l_max_boost = (
+                float(merged["max_boost_db"])
+                if merged.get("max_boost_db") is not None
+                else max_boost
+            )
+            l_peak_ceil = (
+                float(merged["peak_ceiling_dbfs"])
+                if merged.get("peak_ceiling_dbfs") is not None
+                else peak_ceiling
+            )
+
             criteria = parse_acoustic_criteria(merged)
-            ex_fids, ex_slices, _ = parse_exclusion_specs(merged)
+            ex_fids, ex_slices, ex_roots = parse_exclusion_specs(merged)
 
             cand_items: list[dict[str, Any]] = []
             if isinstance(l_spec.get("items"), list) and l_spec["items"]:
-                for it in l_spec["items"]:
+                raw_layer_items = l_spec["items"]
+                ex_root_rec_map: dict[int, FileRecord] = {}
+                ex_root_prefixes: list[str] = []
+                if ex_roots:
+                    probe_fids: list[int] = []
+                    for it in raw_layer_items:
+                        raw_fid = it.get("file_id") if isinstance(it, dict) else it
+                        if raw_fid is not None:
+                            try:
+                                probe_fids.append(_parse_int_id(raw_fid))
+                            except (TypeError, ValueError):
+                                continue
+                    if probe_fids:
+                        ex_root_rec_map = self.store.get_files_by_ids(probe_fids)
+                    for r in self.store.list_roots():
+                        if r.id in ex_roots:
+                            try:
+                                rp = os.path.normcase(str(Path(r.path).resolve())).rstrip("\\/")
+                            except OSError:
+                                rp = os.path.normcase(str(r.path)).rstrip("\\/")
+                            if rp:
+                                ex_root_prefixes.append(rp + os.sep)
+
+                for it in raw_layer_items:
                     if not isinstance(it, dict):
-                        fid_int = int(it)
-                        if fid_int not in ex_fids:
-                            cand_items.append({"file_id": fid_int})
+                        try:
+                            fid_int = _parse_int_id(it)
+                        except (TypeError, ValueError):
+                            cand_items.append({"file_id": it})
+                            continue
+                        if fid_int in ex_fids:
+                            continue
+                        rec_chk = ex_root_rec_map.get(fid_int)
+                        if rec_chk is not None and rec_chk.root_id in ex_roots:
+                            continue
+                        cand_items.append({"file_id": fid_int})
                         continue
-                    fid_opt = int(it["file_id"]) if it.get("file_id") is not None else None
-                    if fid_opt is not None and fid_opt in ex_fids:
+                    fid_opt: int | None = None
+                    if it.get("file_id") is not None:
+                        try:
+                            fid_opt = _parse_int_id(it["file_id"])
+                        except (TypeError, ValueError):
+                            cand_items.append(it)
+                            continue
+                    if fid_opt is not None:
+                        if fid_opt in ex_fids:
+                            continue
+                        rec_chk = ex_root_rec_map.get(fid_opt)
+                        if rec_chk is not None and rec_chk.root_id in ex_roots:
+                            continue
+                    elif _path_in_excluded_roots(
+                        it.get("path") or it.get("file_path"), ex_root_prefixes
+                    ):
                         continue
                     cand_items.append(it)
             elif str(merged.get("query") or "").strip():
@@ -1678,6 +2298,8 @@ class WhistleAgentService:
                     }
                     if hit.get("matched_sub_take") is not None:
                         cand_spec["matched_sub_take"] = hit["matched_sub_take"]
+                    if hit.get("sub_take_count") is not None:
+                        cand_spec["sub_take_count"] = hit["sub_take_count"]
                     if ri is not None:
                         cand_spec["src_start_sec"] = ri["src_start_sec"]
                         cand_spec["src_end_sec"] = ri["src_end_sec"]
@@ -1695,19 +2317,20 @@ class WhistleAgentService:
                 cue_id=cue_id,
                 criteria=criteria if criteria.active else None,
                 excluded_slices_by_fid=ex_slices,
-                sample_rate=sr,
-                clip_max_sec=clip_max_sec,
-                gap_sec=gap_sec,
-                match_loudness=match_loudness,
-                target_rms_dbfs=target_rms,
-                max_boost_db=max_boost,
-                peak_ceiling_dbfs=peak_ceiling,
+                sample_rate=l_sr,
+                clip_max_sec=l_clip_max,
+                gap_sec=l_gap,
+                match_loudness=l_match_loud,
+                target_rms_dbfs=l_target_rms,
+                max_boost_db=l_max_boost,
+                peak_ceiling_dbfs=l_peak_ceil,
             )
             strips.append(strip)
             total_slots += int(strip["slot_count"])
             total_errors += int(strip["error_count"])
 
-        pruned = prune_preview_dir(preview_dir, max_files=max_cached)
+        keep_paths = [Path(s["audition_path"]) for s in strips if s.get("audition_path")]
+        pruned = prune_preview_dir(preview_dir, max_files=max_cached, keep_paths=keep_paths)
         return {
             "preview_dir": str(preview_dir),
             "cue_id": payload.get("cue_id"),

@@ -10,6 +10,7 @@ on pause/stop gives instant, glitch-free switching.
 
 from __future__ import annotations
 
+import math
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -19,6 +20,7 @@ import numpy as np
 # Large enough to ride out Qt repaints and Python GIL pauses without xruns,
 # while staying ~42 ms at 48 kHz for crisp play/pause responsiveness.
 DEFAULT_BLOCKSIZE = 2048
+_SQRT1_2 = math.sqrt(0.5)
 
 
 @dataclass(frozen=True, slots=True)
@@ -189,6 +191,54 @@ def _close_stream(stream: object | None) -> None:
         pass
 
 
+def _downmix_to_output(block: np.ndarray, outdata: np.ndarray, written: int) -> None:
+    """Copy or downmix ``block[:written]`` into ``outdata[:written]`` safely."""
+    src_ch = int(block.shape[1])
+    dst_ch = int(outdata.shape[1])
+    if written <= 0 or src_ch <= 0 or dst_ch <= 0:
+        return
+    src = block[:written]
+    if dst_ch == 1:
+        outdata[:written, 0] = src[:, 0] if src_ch == 1 else src.mean(axis=1)
+        return
+    if src_ch == 1:
+        mono = src[:, 0]
+        outdata[:written, 0] = mono
+        outdata[:written, 1] = mono
+        return
+    if src_ch == 2:
+        outdata[:written, :2] = src
+        return
+    # Safe normalized stereo downmix preserving center, LFE, and surround channels.
+    if src_ch == 3:
+        inv_w = 1.0 / (1.0 + _SQRT1_2)
+        outdata[:written, 0] = (src[:, 0] + _SQRT1_2 * src[:, 2]) * inv_w
+        outdata[:written, 1] = (src[:, 1] + _SQRT1_2 * src[:, 2]) * inv_w
+        return
+    if src_ch == 4:
+        outdata[:written, 0] = 0.5 * (src[:, 0] + src[:, 2])
+        outdata[:written, 1] = 0.5 * (src[:, 1] + src[:, 3])
+        return
+    if src_ch == 6:
+        inv_w = 1.0 / (1.0 + _SQRT1_2 + 0.5 + _SQRT1_2)
+        center_lfe = _SQRT1_2 * src[:, 2] + 0.5 * src[:, 3]
+        outdata[:written, 0] = (src[:, 0] + center_lfe + _SQRT1_2 * src[:, 4]) * inv_w
+        outdata[:written, 1] = (src[:, 1] + center_lfe + _SQRT1_2 * src[:, 5]) * inv_w
+        return
+    if src_ch == 8:
+        inv_w = 1.0 / (1.0 + 3.0 * _SQRT1_2 + 0.5)
+        center_lfe = _SQRT1_2 * src[:, 2] + 0.5 * src[:, 3]
+        outdata[:written, 0] = (
+            src[:, 0] + center_lfe + _SQRT1_2 * (src[:, 4] + src[:, 6])
+        ) * inv_w
+        outdata[:written, 1] = (
+            src[:, 1] + center_lfe + _SQRT1_2 * (src[:, 5] + src[:, 7])
+        ) * inv_w
+        return
+    outdata[:written, 0] = src[:, 0::2].mean(axis=1)
+    outdata[:written, 1] = src[:, 1::2].mean(axis=1)
+
+
 class SoundDeviceSink:
     def __init__(
         self, sample_rate_hz: int, channel_count: int = 2, *, device: int | None = None
@@ -196,10 +246,14 @@ class SoundDeviceSink:
         self.sample_rate_hz = sample_rate_hz
         self.channel_count = max(1, min(channel_count, 2))
         self.device_error: str | None = None
+        self.last_warning: str | None = None
         self._device = device
         self._lock = threading.Lock()
         self._stream = None
         self._pull: Callable[[int], np.ndarray] | None = None
+        self._config_gen = 0
+        self._closed = False
+        self._active_channels = self.channel_count
 
     # ------------------------------------------------------------------ probe
     def available(self) -> bool:
@@ -219,28 +273,57 @@ class SoundDeviceSink:
         return False
 
     # ---------------------------------------------------------------- transport
-    def start(self, pull: Callable[[int], np.ndarray], _channel_count: int = 2) -> None:
+    def start(self, pull: Callable[[int], np.ndarray], _channel_count: int = 2) -> bool:
         with self._lock:
+            if self._closed:
+                self._pull = None
+                return False
             self._pull = pull
             stream = self._stream
-            if stream is not None and bool(getattr(stream, "active", True)):
+            is_active = False
+            if stream is not None:
+                try:
+                    is_active = bool(getattr(stream, "active", True))
+                except Exception:
+                    is_active = False
+            if stream is not None and is_active:
                 self.device_error = None
-                return
+                return True
             dead, self._stream = self._stream, None
+            gen = self._config_gen
+            device = self._device
+            rate = self.sample_rate_hz
+            channels = self.channel_count
         _close_stream(dead)
 
         try:
-            stream = self._open_stream(self._device)
+            stream, opened_rate, opened_ch, warning = self._open_stream_spec(
+                device, rate, channels
+            )
         except Exception as exc:
             with self._lock:
-                self._pull = None
-                self._stream = None
-            self.device_error = f"无法打开音频输出：{exc}"
-            return
+                if self._config_gen == gen:
+                    self._pull = None
+                    self._stream = None
+                    self.device_error = f"无法打开音频输出：{exc}"
+            return False
 
+        stale = None
         with self._lock:
-            self._stream = stream
-        self.device_error = None
+            if self._closed or self._config_gen != gen or self._pull is not pull:
+                stale = stream
+                ok = False
+            else:
+                self._stream = stream
+                self.sample_rate_hz = opened_rate
+                self._active_channels = opened_ch
+                self.device_error = None
+                if warning:
+                    self.last_warning = warning
+                ok = True
+        if stale is not None:
+            _close_stream(stale)
+        return ok
 
     def stop(self) -> None:
         """Silence playback immediately while keeping the persistent stream open."""
@@ -250,6 +333,8 @@ class SoundDeviceSink:
     def close(self) -> None:
         """Stop and close the underlying PortAudio stream (call on window shutdown)."""
         with self._lock:
+            self._closed = True
+            self._config_gen += 1
             self._pull = None
             stream, self._stream = self._stream, None
         _close_stream(stream)
@@ -257,11 +342,14 @@ class SoundDeviceSink:
     def reconfigure(self, sample_rate_hz: int, *, device: int | None = None) -> None:
         """Switch target output device / rate cleanly by closing any active stream."""
         with self._lock:
+            self._closed = False
+            self._config_gen += 1
             self._pull = None
             stream, self._stream = self._stream, None
             self.sample_rate_hz = max(8000, int(sample_rate_hz))
             self._device = device
             self.device_error = None
+            self.last_warning = None
         _close_stream(stream)
 
     def __del__(self) -> None:
@@ -272,52 +360,112 @@ class SoundDeviceSink:
 
     # ------------------------------------------------------------------ internals
     def _open_stream(self, device: int | None):
+        stream, _rate, _ch, _warn = self._open_stream_spec(
+            device, self.sample_rate_hz, self.channel_count
+        )
+        return stream
+
+    def _open_stream_spec(
+        self, device: int | None, sample_rate_hz: int, requested_channels: int
+    ) -> tuple[object, int, int, str | None]:
         import sounddevice as sd
 
         candidates = (device, None) if device is not None else (None,)
         last_exc: Exception | None = None
-        for candidate in candidates:
+        for idx, candidate in enumerate(candidates):
+            max_out = 0
+            dev_rate = 0
             try:
-                stream = sd.OutputStream(
-                    samplerate=self.sample_rate_hz,
-                    channels=self.channel_count,
-                    dtype="float32",
-                    blocksize=DEFAULT_BLOCKSIZE,
-                    latency="high",
-                    device=candidate,
-                    callback=self._stream_callback,
+                dev_info = (
+                    sd.query_devices(candidate)
+                    if candidate is not None
+                    else sd.query_devices(kind="output")
                 )
-                stream.start()
-                return stream
-            except Exception as exc:
-                last_exc = exc
+                if isinstance(dev_info, dict):
+                    max_out = int(dev_info.get("max_output_channels", 0) or 0)
+                    dev_rate = int(round(float(dev_info.get("default_samplerate") or 0)))
+            except Exception:
+                pass
+
+            pref_ch = requested_channels
+            if max_out >= 1:
+                pref_ch = min(requested_channels, max_out)
+            ch_options = [pref_ch] if pref_ch == 1 else [pref_ch, 1]
+            rate_options = [sample_rate_hz]
+            if idx > 0 and dev_rate > 0 and dev_rate != sample_rate_hz:
+                rate_options.append(dev_rate)
+
+            for try_rate in rate_options:
+                for try_ch in ch_options:
+                    stream = None
+                    try:
+                        stream = sd.OutputStream(
+                            samplerate=try_rate,
+                            channels=try_ch,
+                            dtype="float32",
+                            blocksize=DEFAULT_BLOCKSIZE,
+                            latency="high",
+                            device=candidate,
+                            callback=self._stream_callback,
+                        )
+                        stream.start()
+                        warn = (
+                            f"指定输出设备打开失败，已回退默认设备（{try_rate} Hz / {try_ch}ch）"
+                            if idx > 0
+                            else None
+                        )
+                        return stream, try_rate, try_ch, warn
+                    except Exception as exc:
+                        _close_stream(stream)
+                        last_exc = exc
         assert last_exc is not None
         raise last_exc
 
     def _stream_callback(self, outdata, frames, _time, status) -> None:  # noqa: ANN001 - PortAudio API
-        pull = self._pull
-        if pull is None:
-            outdata.fill(0.0)
-            return
-        self._fill_outdata(pull, outdata, frames, status)
+        try:
+            pull = self._pull
+            if pull is None:
+                outdata.fill(0.0)
+                return
+            eof = self._fill_outdata(pull, outdata, frames, status)
+            if eof and self._pull is pull:
+                self._pull = None
+        except Exception as exc:
+            try:
+                outdata.fill(0.0)
+            except Exception:
+                pass
+            self.last_warning = f"音频回调异常：{exc}"
 
-    def _fill_outdata(self, pull: Callable[[int], np.ndarray], outdata, frames, status) -> None:  # noqa: ANN001
-        block = pull(frames)
-        block = np.asarray(block, dtype=np.float32)
-        if block.ndim == 1:
-            block = block[:, np.newaxis]
-        outdata.fill(0.0)
-        written = min(block.shape[0], frames)
-        if written > 0:
-            if block.shape[1] == 1 and outdata.shape[1] >= 2:
-                mono = block[:written, 0]
-                outdata[:written, 0] = mono
-                outdata[:written, 1] = mono
-            else:
-                channels = min(block.shape[1], outdata.shape[1])
-                outdata[:written, :channels] = block[:written, :channels]
-        if status:  # under/overflow: audible as a gap, never fatal
-            self.device_error = f"音频输出异常：{status}"
+    def _fill_outdata(
+        self, pull: Callable[[int], np.ndarray], outdata, frames, status  # noqa: ANN001
+    ) -> bool:
+        try:
+            block = pull(frames)
+            block = np.asarray(block, dtype=np.float32)
+            if block.ndim == 1:
+                block = block[:, np.newaxis]
+            outdata.fill(0.0)
+            if block.shape[0] == 0 and frames > 0:
+                if status:
+                    self.last_warning = f"音频输出异常：{status}"
+                return True
+            if block.size > 0 and not np.all(np.isfinite(block)):
+                block = np.nan_to_num(block, nan=0.0, posinf=1.0, neginf=-1.0)
+            written = min(int(block.shape[0]), int(frames))
+            if written > 0:
+                _downmix_to_output(block, outdata, written)
+                np.clip(outdata[:written], -1.0, 1.0, out=outdata[:written])
+            if status:  # under/overflow: transient warning, never fatal device_error
+                self.last_warning = f"音频输出异常：{status}"
+            return False
+        except Exception as exc:
+            try:
+                outdata.fill(0.0)
+            except Exception:
+                pass
+            self.last_warning = f"音频回调异常：{exc}"
+            return False
 
     def _callback(self, pull: Callable[[int], np.ndarray]):
         def callback(outdata, frames, _time, status) -> None:  # noqa: ANN001 - PortAudio API

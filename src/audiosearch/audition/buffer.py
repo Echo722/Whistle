@@ -13,6 +13,7 @@ rather than silently truncated.
 from __future__ import annotations
 
 import io
+import math
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -62,19 +63,33 @@ def _decode_soundfile(
     target_rate: int,
     max_seconds: float,
 ) -> PlaybackBuffer:
+    if not math.isfinite(max_seconds) or max_seconds <= 0.0:
+        raise ValueError("max_seconds must be finite and positive")
     with handle:
         source_rate = int(handle.samplerate)
-        frames = int(handle.frames)
-        if source_rate <= 0 or frames <= 0:
+        header_frames = int(handle.frames)
+        if source_rate <= 0:
             raise UnsupportedFormatError("音频没有可播放的采样")
-        duration = frames / source_rate
-        if duration > max_seconds:
-            raise TooLongError(f"{duration:.1f} 秒超过试听上限 {max_seconds:.0f} 秒")
+        if header_frames > 0 and (header_frames / source_rate) > max_seconds:
+            header_dur = header_frames / source_rate
+            raise TooLongError(f"{header_dur:.1f} 秒超过试听上限 {max_seconds:.0f} 秒")
+        max_frames = int(math.ceil(max_seconds * source_rate))
         try:
-            samples = handle.read(dtype="float32", always_2d=True)
+            samples = handle.read(frames=max_frames + 1, dtype="float32", always_2d=True)
         except Exception as exc:
             raise UnsupportedFormatError(f"读取音频失败：{exc}") from exc
 
+    actual_frames = int(samples.shape[0])
+    if actual_frames <= 0:
+        raise UnsupportedFormatError("音频没有可播放的采样")
+    if actual_frames > max_frames:
+        actual_dur = actual_frames / source_rate
+        raise TooLongError(f"{actual_dur:.1f} 秒超过试听上限 {max_seconds:.0f} 秒")
+
+    if not np.all(np.isfinite(samples)):
+        samples = np.nan_to_num(samples, nan=0.0, posinf=1.0, neginf=-1.0)
+
+    duration = actual_frames / source_rate
     resampled = source_rate != target_rate
     if resampled:
         samples = resample(samples, source_rate, target_rate)

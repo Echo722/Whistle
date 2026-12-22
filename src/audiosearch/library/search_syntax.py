@@ -8,7 +8,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-_TOKEN_RE = re.compile(r'"([^"]*)"|(\S+)')
+_TOKEN_RE = re.compile(r'(-?)"([^"]*)"|(\S+)')
 _DRIVE_ABS_RE = re.compile(r"^[A-Za-z]:[\\/]")
 
 
@@ -19,7 +19,7 @@ def normalize_path_slashes(value: str) -> str:
 
 def extract_absolute_path_query(query: str) -> str | None:
     """Return unquoted path if ``query`` looks like an absolute filesystem path."""
-    s = query.strip()
+    s = query.replace("\x00", "").strip()
     if not s:
         return None
     if len(s) >= 2 and s[0] == s[-1] and s[0] in ('"', "'") and s[0] not in s[1:-1]:
@@ -105,16 +105,17 @@ def _escape_like(value: str) -> str:
 
 def _tokenize(query: str) -> list[list[_Term]]:
     """Split query into OR-separated groups of AND-ed terms."""
-    tokens: list[tuple[str, bool]] = []
-    for match in _TOKEN_RE.finditer(query.strip()):
-        if match.group(1) is not None:
-            tokens.append((match.group(1), True))
+    cleaned = query.replace("\x00", "").strip()
+    tokens: list[tuple[str, bool, bool]] = []
+    for match in _TOKEN_RE.finditer(cleaned):
+        if match.group(2) is not None:
+            tokens.append((match.group(2), True, match.group(1) == "-"))
         else:
-            tokens.append((match.group(2), False))
+            tokens.append((match.group(3), False, False))
 
     groups: list[list[_Term]] = [[]]
     pending_not = False
-    for raw, quoted in tokens:
+    for raw, quoted, prefix_neg in tokens:
         if not quoted and raw.upper() == "OR":
             if groups[-1]:
                 groups.append([])
@@ -123,7 +124,9 @@ def _tokenize(query: str) -> list[list[_Term]]:
         if not quoted and raw.upper() == "NOT":
             pending_not = True
             continue
-        negated = pending_not
+        if not quoted and not pending_not and raw == "AND":
+            continue
+        negated = pending_not or prefix_neg
         pending_not = False
         if not quoted and raw.startswith("-") and len(raw) > 1:
             negated = True
@@ -274,7 +277,7 @@ def _compile_term_predicate(term: _Term) -> Callable[[tuple[str, ...]], bool]:
 
 def compile_me_matcher(query: str) -> Callable[[Any], bool]:
     """Compile a REAPER ME search query into an in-memory ``FileRecord`` predicate."""
-    stripped = query.strip()
+    stripped = query.replace("\x00", "").strip()
     if not stripped:
         return lambda _rec: True
 
@@ -315,7 +318,7 @@ def compile_me_matcher(query: str) -> Callable[[Any], bool]:
 
 def filter_records_by_me_query[T](records: Sequence[T], query: str) -> list[T]:
     """Filter an in-memory sequence of ``FileRecord`` items using REAPER ME syntax."""
-    if not query.strip():
+    if not query.replace("\x00", "").strip():
         return list(records)
     matcher = compile_me_matcher(query)
     return [rec for rec in records if matcher(rec)]

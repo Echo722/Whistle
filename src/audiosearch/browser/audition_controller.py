@@ -54,6 +54,7 @@ class AuditionController(QObject):
         self._file_id: int | None = None
         self._current_path: Path | None = None
         self._active_gen = 0
+        self._last_emitted_state: str | None = None
 
         self._timer = QTimer(self)
         self._timer.setInterval(33)
@@ -172,6 +173,11 @@ class AuditionController(QObject):
         except RuntimeError:
             pass
 
+    def _emit_state(self, state: str) -> None:
+        if state != self._last_emitted_state:
+            self._last_emitted_state = state
+            self.stateChanged.emit(state)
+
     def play_file(
         self,
         file_id: int,
@@ -198,25 +204,34 @@ class AuditionController(QObject):
         if self._closed or self._file_id is None:
             return
         state = self._player.state
-        if state == "playing":
+        if state == "playing" or self._player.is_loading:
             self._player.pause()
             self._timer.stop()
-            self.stateChanged.emit("paused")
+            self._emit_state("paused")
             self.positionChanged.emit(self._file_id, self._player.position_seconds)
             return
 
-        if state == "paused" and self._player.has_buffered_audio:
+        if state == "paused" and (
+            self._player.has_buffered_audio or self._player.is_paused_while_loading
+        ):
             resumed = self._player.resume(
                 on_ready=self._emit_ready,
                 on_error=self._emit_failed,
                 on_finished=self._emit_finished,
             )
-            if resumed:
-                if self._sink.device_error:
-                    self.failed.emit(self._sink.device_error)
-                    return
+            self._active_gen = self._player.generation
+            if not resumed or self._sink.device_error:
+                err = self._sink.device_error
+                self._timer.stop()
+                self._player.stop()
+                self._active_gen = self._player.generation
+                self._emit_state("paused")
+                if err:
+                    self.failed.emit(err)
+                return
+            if self._player.state == "playing":
                 self._timer.start()
-                self.stateChanged.emit("playing")
+                self._emit_state("playing")
                 self.positionChanged.emit(self._file_id, self._player.position_seconds)
             return
 
@@ -227,12 +242,12 @@ class AuditionController(QObject):
             self.play_file(self._file_id, self._current_path, start, end_seconds=end)
 
     def stop(self) -> None:
-        self._active_gen += 1
         self._player.stop()
+        self._active_gen = self._player.generation
         self._timer.stop()
         if self._file_id is not None:
             self.positionChanged.emit(self._file_id, 0.0)
-        self.stateChanged.emit(self._player.state)
+        self._emit_state(self._player.state)
 
     def close(self) -> None:
         self._closed = True
@@ -244,20 +259,35 @@ class AuditionController(QObject):
         if self._closed or gen != self._active_gen or self._file_id is None:
             return
         if self._sink.device_error:
+            err = self._sink.device_error
             self._timer.stop()
-            self.stateChanged.emit("paused")
-            self.failed.emit(self._sink.device_error)
+            self._player.stop()
+            self._active_gen = self._player.generation
+            self._emit_state("paused")
+            self.failed.emit(err)
             return
-        self._timer.start()
-        self.stateChanged.emit("playing")
-        self.positionChanged.emit(self._file_id, start_sec)
+        cur_state = self._player.state
+        if cur_state == "playing":
+            self._timer.start()
+            self._emit_state("playing")
+            self.positionChanged.emit(self._file_id, start_sec)
+        elif cur_state == "finished":
+            self._timer.stop()
+            self._sink.stop()
+            self.positionChanged.emit(self._file_id, self._player.position_seconds)
+            self._emit_state("finished")
+        else:
+            self._timer.stop()
+            self._emit_state(cur_state)
 
     @Slot(int, str)
     def _on_failed(self, gen: int, message: str) -> None:
         if self._closed or gen != self._active_gen:
             return
         self._timer.stop()
-        self.stateChanged.emit("paused")
+        self._player.stop()
+        self._active_gen = self._player.generation
+        self._emit_state("paused")
         self.failed.emit(message)
 
     @Slot(int)
@@ -266,14 +296,17 @@ class AuditionController(QObject):
             return
         self._timer.stop()
         self._sink.stop()
-        self.stateChanged.emit("finished")
+        self._emit_state("finished")
 
     def _tick(self) -> None:
         if self._file_id is None:
             self._timer.stop()
             return
         pos = self._player.position_seconds
+        cur_state = self._player.state
         self.positionChanged.emit(self._file_id, pos)
-        if self._player.state != "playing":
+        if cur_state != "playing":
             self._timer.stop()
-            self.stateChanged.emit(self._player.state)
+            if cur_state == "finished":
+                self._sink.stop()
+            self._emit_state(cur_state)

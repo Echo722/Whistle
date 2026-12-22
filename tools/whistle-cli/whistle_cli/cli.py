@@ -18,6 +18,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
+import sqlite3
 import sys
 import time
 from pathlib import Path
@@ -83,7 +85,7 @@ def _read_json_args_file(args_file: str | None) -> dict[str, Any]:
 
 
 def _emit_json(data: Any) -> None:
-    print(json.dumps(data, indent=2, ensure_ascii=False))
+    print(json.dumps(data, indent=2, ensure_ascii=False, allow_nan=False))
 
 
 def _parse_window_arg(raw: str | None) -> list[float | None] | None:
@@ -97,6 +99,10 @@ def _parse_window_arg(raw: str | None) -> list[float | None] | None:
     left, right = raw.split(sep, 1)
     s0 = float(left.strip()) if left.strip() else 0.0
     s1 = float(right.strip()) if right.strip() else None
+    if not math.isfinite(s0) or s0 < 0.0:
+        raise ValueError(f"Invalid --window {raw!r}; start must be finite and >= 0")
+    if s1 is not None and (not math.isfinite(s1) or s1 <= s0):
+        raise ValueError(f"Invalid --window {raw!r}; expected start < end (got {s0} >= {s1})")
     return [s0, s1]
 
 
@@ -110,11 +116,17 @@ def _parse_preview_items_spec(raw: str) -> list[dict[str, Any]]:
             if "-" not in rng_part:
                 raise ValueError(f"Invalid preview range in {token!r}; expected 'id:start-end'")
             s0_s, s1_s = rng_part.split("-", 1)
+            s0 = float(s0_s.strip()) if s0_s.strip() else 0.0
+            s1 = float(s1_s.strip()) if s1_s.strip() else None
+            if not math.isfinite(s0) or s0 < 0.0:
+                raise ValueError(f"Invalid preview range start in {token!r}")
+            if s1 is not None and (not math.isfinite(s1) or s1 <= s0):
+                raise ValueError(f"Invalid preview range in {token!r}; expected start < end")
             items.append(
                 {
                     "file_id": fid,
-                    "src_start_sec": float(s0_s.strip()) if s0_s.strip() else 0.0,
-                    "src_end_sec": float(s1_s.strip()) if s1_s.strip() else None,
+                    "src_start_sec": s0,
+                    "src_end_sec": s1,
                 }
             )
         else:
@@ -201,6 +213,8 @@ def _parse_whole_int_list(*raw_values: Any) -> list[int] | None:
             continue
         if isinstance(raw, list | tuple | set):
             for item in raw:
+                if item is None:
+                    continue
                 for tok in str(item).split(","):
                     if tok.strip():
                         out.append(int(tok.strip()))
@@ -247,7 +261,13 @@ def _apply_common_filter_args(args: argparse.Namespace, payload: dict[str, Any])
         else:
             payload["exclude_ids"] = args.exclude_ids
     if getattr(args, "exclude_roots", None) is not None:
-        payload["exclude_roots"] = args.exclude_roots
+        existing_roots = payload.get("exclude_roots")
+        if isinstance(existing_roots, list):
+            payload["exclude_roots"] = [*existing_roots, args.exclude_roots]
+        elif existing_roots is not None and str(existing_roots).strip():
+            payload["exclude_roots"] = f"{existing_roots},{args.exclude_roots}"
+        else:
+            payload["exclude_roots"] = args.exclude_roots
 
     # Acoustic & sub-take criteria
     for attr in (
@@ -529,11 +549,17 @@ def _run_keyword_fast_if_possible(
     """Bypass IPC worker completely when search request is 100% metadata-only keyword mode."""
     mode = str(payload.get("mode") or "hybrid").strip().lower()
     layers = payload.get("layers")
+    if layers is not None and not isinstance(layers, list):
+        raise ValueError("'layers' must be a JSON array of layer objects")
     if isinstance(layers, list):
         if not layers:
             raise ValueError("'layers' array must not be empty")
         merged_layers: list[dict[str, Any]] = []
         for idx, it in enumerate(layers):
+            if not isinstance(it, dict):
+                raise ValueError(
+                    f"Batch search layers[{idx}] must be a JSON object, got {type(it).__name__}"
+                )
             l_id = str(it.get("layer_id") or it.get("id") or f"layer_{idx + 1}")
             if not str(it.get("query") or "").strip():
                 raise ValueError(f"Batch search layer {l_id!r} requires a non-empty 'query'")
@@ -642,9 +668,19 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
 
     if args.ids:
         parsed_ids = [int(tok.strip()) for tok in args.ids.split(",") if tok.strip()]
-        payload["file_ids"] = [*payload.get("file_ids", []), *parsed_ids]
+        existing_fids = payload.get("file_ids")
+        if existing_fids is None:
+            existing_fids = []
+        elif not isinstance(existing_fids, list):
+            raise ValueError("'file_ids' in --args-file must be a list or null")
+        payload["file_ids"] = [*existing_fids, *parsed_ids]
     if args.path:
-        payload["paths"] = [*payload.get("paths", []), *args.path]
+        existing_paths = payload.get("paths")
+        if existing_paths is None:
+            existing_paths = []
+        elif not isinstance(existing_paths, list):
+            raise ValueError("'paths' in --args-file must be a list or null")
+        payload["paths"] = [*existing_paths, *args.path]
     if args.window:
         payload["window"] = _parse_window_arg(args.window)
     if args.no_split:
@@ -743,6 +779,11 @@ def _cmd_preview(args: argparse.Namespace) -> int:
         payload["max_clip_sec"] = args.max_clip_sec
     if args.concat:
         payload["concat"] = True
+    if bool(payload.get("concat", False)) and payload.get("mono") is False:
+        raise ValueError(
+            "preview --concat builds a mono loudness-matched audition strip "
+            "and cannot be combined with --stereo"
+        )
 
     res = call_worker("preview", payload, cfg=cfg)
     if res.get("strips") is not None:
@@ -807,6 +848,10 @@ def _cmd_audition(args: argparse.Namespace) -> int:
     has_layers = isinstance(payload.get("layers"), list) and bool(payload["layers"])
     has_items = isinstance(payload.get("items"), list) and bool(payload["items"])
     has_query = bool(str(payload.get("query") or "").strip())
+    if has_layers and has_items:
+        raise ValueError(
+            "audition cannot combine --items / top-level 'items' with multi-layer 'layers'"
+        )
     if not (has_layers or has_items or has_query):
         raise ValueError(
             "Pass --items 'id1,id2,...', an inline search QUERY, "
@@ -1143,7 +1188,14 @@ def main(argv: list[str] | None = None) -> int:
     }
     try:
         rc = handlers[args.command](args)
-    except (WorkerError, FileNotFoundError, ValueError, json.JSONDecodeError) as exc:
+    except (
+        WorkerError,
+        FileNotFoundError,
+        OSError,
+        sqlite3.Error,
+        ValueError,
+        json.JSONDecodeError,
+    ) as exc:
         print(f"error: {exc}", file=sys.stderr)
         rc = 1
     if argv is None:

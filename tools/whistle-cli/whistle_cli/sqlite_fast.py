@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
-_TOKEN_RE = re.compile(r'"([^"]*)"|(\S+)')
+_TOKEN_RE = re.compile(r'(-?)"([^"]*)"|(\S+)')
 _DRIVE_ABS_RE = re.compile(r"^[A-Za-z]:[\\/]")
 _MAX_DESC_CHARS = 160
 
@@ -27,17 +27,86 @@ def _safe_exists(path: str | Path) -> bool:
         return False
 
 
+def _safe_is_file(path: str | Path) -> bool:
+    try:
+        return Path(path).is_file()
+    except OSError:
+        return False
+
+
+def _sqlite_readonly_uri(path: Path, *, immutable: bool = False) -> str:
+    """Build a percent-encoded SQLite read-only ``file:`` URI (local, UNC, and POSIX)."""
+    suffix = "?mode=ro&immutable=1" if immutable else "?mode=ro"
+    raw = str(path)
+    if raw.startswith(("\\\\?\\UNC\\", "//?/UNC/")):
+        unc_body = raw[8:].replace("\\", "/").lstrip("/")
+        return f"file:////{quote(unc_body, safe='/')}{suffix}"
+    if raw.startswith(("\\\\?\\", "//?/")):
+        raw = raw[4:]
+    if raw.startswith(("\\\\", "//")):
+        unc_body = raw.replace("\\", "/").lstrip("/")
+        return f"file:////{quote(unc_body, safe='/')}{suffix}"
+    if len(raw) >= 2 and raw[1] == ":":
+        abs_raw = os.path.abspath(raw) if os.name == "nt" else raw
+        posix = abs_raw.replace("\\", "/")
+        encoded = posix[:2] + quote(posix[2:], safe="/")
+        return f"file:///{encoded}{suffix}"
+    abs_path = os.path.abspath(raw)
+    posix = abs_path.replace("\\", "/")
+    if posix.startswith("//"):
+        return f"file:////{quote(posix.lstrip('/'), safe='/')}{suffix}"
+    if posix.startswith("/"):
+        return f"file://{quote(posix, safe='/')}{suffix}"
+    if len(posix) >= 2 and posix[1] == ":":
+        encoded = posix[:2] + quote(posix[2:], safe="/")
+        return f"file:///{encoded}{suffix}"
+    return f"file:{quote(posix, safe='/')}{suffix}"
+
+
 def _open_ro(db_path: Path) -> sqlite3.Connection:
-    if not db_path.is_file():
+    if not _safe_is_file(db_path):
         raise FileNotFoundError(f"Whistle SQLite database not found: {db_path}")
-    posix_path = db_path.resolve().as_posix()
-    if not posix_path.startswith("/"):
-        uri = f"file:/{quote(posix_path, safe='/:')}?mode=ro"
-    else:
-        uri = f"file:{quote(posix_path, safe='/:')}?mode=ro"
-    conn = sqlite3.connect(uri, uri=True, timeout=5.0)
-    conn.row_factory = sqlite3.Row
-    return conn
+    uri = _sqlite_readonly_uri(db_path, immutable=False)
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = sqlite3.connect(uri, uri=True, timeout=5.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+        return conn
+    except sqlite3.OperationalError as exc:
+        if conn is not None:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+        msg = str(exc).lower()
+        if "locked" in msg or "busy" in msg:
+            raise
+        # Cautious immutable=1 fallback for read-only dirs lacking -shm:
+        # refuse if a non-empty -wal sidecar exists so we never read stale/empty pages.
+        wal_path = db_path.with_name(db_path.name + "-wal")
+        if _safe_is_file(wal_path):
+            try:
+                if wal_path.stat().st_size > 0:
+                    raise
+            except OSError:
+                raise exc from None
+        imm_uri = _sqlite_readonly_uri(db_path, immutable=True)
+        imm_conn = sqlite3.connect(imm_uri, uri=True, timeout=5.0)
+        try:
+            imm_conn.row_factory = sqlite3.Row
+            imm_conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+            return imm_conn
+        except Exception:
+            imm_conn.close()
+            raise
+
+
+def _strip_casefolded_prefix(norm_orig: str, prefix_cf: str) -> str:
+    """Slice ``norm_orig`` past ``prefix_cf`` using segment count (safe for Unicode casefold)."""
+    slash_count = prefix_cf.count("/")
+    parts = norm_orig.split("/", slash_count)
+    return parts[slash_count].strip("/") if len(parts) > slash_count else ""
 
 
 def _normalize_slashes(value: str) -> str:
@@ -49,7 +118,7 @@ def _escape_like(value: str) -> str:
 
 
 def _extract_abs_path_query(query: str) -> str | None:
-    s = query.strip()
+    s = query.replace("\x00", "").strip()
     if not s:
         return None
     if len(s) >= 2 and s[0] == s[-1] and s[0] in ('"', "'") and s[0] not in s[1:-1]:
@@ -101,7 +170,7 @@ def _resolve_abs_path_where(
             return False, ["f.root_id = ?"], [rid]
         prefix_cf = root_cf if root_cf.endswith("/") else f"{root_cf}/"
         if norm_cf.startswith(prefix_cf):
-            rel_orig = norm_orig[len(prefix_cf) :].strip("/")
+            rel_orig = _strip_casefolded_prefix(norm_orig, prefix_cf)
             if not rel_orig:
                 return False, ["f.root_id = ?"], [rid]
             rel_cf = rel_orig.casefold()
@@ -154,7 +223,9 @@ def _resolve_abs_path_where(
                     [rid, f"{exact_rel}/", f"{exact_rel}0"],
                 )
 
-            like_pat = f"{_escape_like(rel_orig)}%"
+            like_pat = (
+                f"{_escape_like(rel_orig)}/%" if trailing_sep else f"{_escape_like(rel_orig)}%"
+            )
             if len(rel_orig) >= 3:
                 fts_term = '"' + rel_orig.replace('"', '""') + '"'
                 return (
@@ -224,16 +295,17 @@ class _Term:
 
 
 def _tokenize_me(query: str) -> list[list[_Term]]:
-    tokens: list[tuple[str, bool]] = []
-    for m in _TOKEN_RE.finditer(query.strip()):
-        if m.group(1) is not None:
-            tokens.append((m.group(1), True))
+    cleaned = query.replace("\x00", "").strip()
+    tokens: list[tuple[str, bool, bool]] = []
+    for m in _TOKEN_RE.finditer(cleaned):
+        if m.group(2) is not None:
+            tokens.append((m.group(2), True, m.group(1) == "-"))
         else:
-            tokens.append((m.group(2), False))
+            tokens.append((m.group(3), False, False))
 
     groups: list[list[_Term]] = [[]]
     pending_not = False
-    for raw, quoted in tokens:
+    for raw, quoted, prefix_neg in tokens:
         if not quoted and raw.upper() == "OR":
             if groups[-1]:
                 groups.append([])
@@ -242,7 +314,9 @@ def _tokenize_me(query: str) -> list[list[_Term]]:
         if not quoted and raw.upper() == "NOT":
             pending_not = True
             continue
-        negated = pending_not
+        if not quoted and not pending_not and raw == "AND":
+            continue
+        negated = pending_not or prefix_neg
         pending_not = False
         if not quoted and raw.startswith("-") and len(raw) > 1:
             negated = True
@@ -339,7 +413,7 @@ def read_vector_coverage_ro(
     text_indexed = 0
     audio_indexed = 0
     audio_windows = 0
-    if idx_db.is_file():
+    if _safe_is_file(idx_db):
         conn = _open_ro(idx_db)
         try:
             r1 = conn.execute(
@@ -378,7 +452,7 @@ def _detect_profile_for_data_dir(data_dir: Path) -> str:
 
     for fname in ("browser-settings.json", "settings.json"):
         p = data_dir / fname
-        if not p.is_file():
+        if not _safe_is_file(p):
             continue
         try:
             raw = json.loads(p.read_text(encoding="utf-8-sig"))
@@ -412,7 +486,7 @@ def query_status_ro(
                 "id": int(r["id"]),
                 "label": str(r["label"]),
                 "path": str(r["path"]),
-                "is_online": bool(r["is_online"]) and _safe_exists(str(r["path"])),
+                "is_online": _safe_exists(str(r["path"])),
                 "file_count": int(r["file_count"]),
                 "status": str(r["status"]),
             }
@@ -487,6 +561,13 @@ def _package_bucket_key(package: str, rel_path: str, root_id: int) -> str:
     return f"dir:{root_id}:{parent}"
 
 
+def _validate_diversity(diversity: str | None) -> str:
+    div = (diversity or "").strip().lower()
+    if div and div not in ("low", "medium", "high"):
+        raise ValueError(f"Unsupported diversity={diversity!r}; expected low|medium|high")
+    return div
+
+
 def _diversify_rows(
     rows: list[Any],
     *,
@@ -495,7 +576,7 @@ def _diversify_rows(
     max_per_package: int | None,
     diversity: str | None,
 ) -> list[Any]:
-    div = (diversity or "").strip().lower()
+    div = _validate_diversity(diversity)
     eff_cap = max_per_package
     if eff_cap is None and div == "high":
         eff_cap = 2
@@ -564,6 +645,7 @@ def query_keyword_rows_ro(
     sort_mode = (sort or "diversified").strip().lower()
     if sort_mode not in ("diversified", "filename"):
         raise ValueError(f"Unsupported keyword sort={sort!r}; expected 'diversified' or 'filename'")
+    div_norm = _validate_diversity(diversity)
 
     conn = _open_ro(db_path)
     try:
@@ -573,7 +655,7 @@ def query_keyword_rows_ro(
             rid = int(r["id"])
             rp = str(r["path"])
             root_paths[rid] = rp
-            if bool(r["is_online"]) and _safe_exists(rp):
+            if _safe_exists(rp):
                 online_roots.add(rid)
 
         abs_plan = _resolve_abs_path_where(conn, root_paths, query)
@@ -656,12 +738,14 @@ def query_keyword_rows_ro(
             if raw_c.isdigit():
                 cid = int(raw_c)
             else:
-                crow = conn.execute(
-                    "SELECT id FROM collections WHERE LOWER(name) = LOWER(?)", (raw_c,)
-                ).fetchone()
-                if crow is None:
+                target_cf = raw_c.casefold()
+                cid = None
+                for crow in conn.execute("SELECT id, name FROM collections").fetchall():
+                    if str(crow["name"]).strip().casefold() == target_cf:
+                        cid = int(crow["id"])
+                        break
+                if cid is None:
                     raise ValueError(f"Collection not found: {collection!r}")
-                cid = int(crow["id"])
 
             col_ors: list[str] = [
                 "f.id IN (SELECT file_id FROM collection_files WHERE collection_id = ?)"
@@ -686,10 +770,42 @@ def query_keyword_rows_ro(
         if root_id is not None:
             where_parts.append("f.root_id = ?")
             params.append(int(root_id))
-        clean_folder = (folder_rel_path or "").strip("/")
+        clean_folder = _normalize_slashes(folder_rel_path or "").strip("/")
         if clean_folder and abs_plan is None:
-            where_parts.append("f.rel_path >= ? AND f.rel_path < ?")
-            params.extend([f"{clean_folder}/", f"{clean_folder}0"])
+            if os.name == "nt":
+                if root_id is not None:
+                    f_rows = conn.execute(
+                        "SELECT rel_path FROM folders WHERE root_id = ? "
+                        "AND rel_path = ? COLLATE NOCASE",
+                        (int(root_id), clean_folder),
+                    ).fetchall()
+                else:
+                    f_rows = conn.execute(
+                        "SELECT DISTINCT rel_path FROM folders "
+                        "WHERE rel_path = ? COLLATE NOCASE",
+                        (clean_folder,),
+                    ).fetchall()
+                matched_rels = [
+                    str(r["rel_path"]).strip("/")
+                    for r in f_rows
+                    if str(r["rel_path"]).strip("/")
+                ]
+                if matched_rels:
+                    if len(matched_rels) == 1:
+                        exact_rel = matched_rels[0]
+                        where_parts.append("f.rel_path >= ? AND f.rel_path < ?")
+                        params.extend([f"{exact_rel}/", f"{exact_rel}0"])
+                    else:
+                        ors = ["(f.rel_path >= ? AND f.rel_path < ?)" for _ in matched_rels]
+                        where_parts.append(f"({' OR '.join(ors)})")
+                        for exact_rel in matched_rels:
+                            params.extend([f"{exact_rel}/", f"{exact_rel}0"])
+                else:
+                    where_parts.append("f.rel_path LIKE ? ESCAPE '\\'")
+                    params.append(f"{_escape_like(clean_folder)}/%")
+            else:
+                where_parts.append("f.rel_path >= ? AND f.rel_path < ?")
+                params.extend([f"{clean_folder}/", f"{clean_folder}0"])
 
         where_sql = f" WHERE {' AND '.join(where_parts)}" if where_parts else ""
         eff_limit = max(1, min(int(limit), int(max_limit)))
@@ -701,7 +817,7 @@ def query_keyword_rows_ro(
             need_pool = (
                 sort_mode == "diversified"
                 or (max_per_package is not None and max_per_package > 0)
-                or (diversity or "").strip().lower() == "high"
+                or div_norm == "high"
             )
             fetch_limit = min(max(eff_limit * 20, 400), 1200) if need_pool else eff_limit
         else:

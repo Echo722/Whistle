@@ -56,6 +56,8 @@ _MIME_BY_SUFFIX = {
 }
 
 _MAX_ID3_CHUNK_BYTES = 32 * 1024 * 1024
+_MAX_IMAGE_BYTES = 32 * 1024 * 1024
+_MAX_BASE64_CHARS = (_MAX_IMAGE_BYTES * 4) // 3 + 64
 
 
 @dataclass(frozen=True, slots=True)
@@ -175,18 +177,23 @@ def _picture_from_id3(data: bytes) -> tuple[bytes, str] | None:
     size = (data[6] & 0x7F) << 21 | (data[7] & 0x7F) << 14
     size |= (data[8] & 0x7F) << 7 | (data[9] & 0x7F)
     body = data[10 : 10 + size]
-    if major == 3 and (flags & 0x80):
+    if major in (2, 3) and (flags & 0x80):
         body = _de_unsync(body)
+    tag_unsync = major == 4 and bool(flags & 0x80)
     position = 0
-    if flags & 0x40:  # extended header
+    if major >= 3 and (flags & 0x40):  # extended header (ID3v2.3 / v2.4 only)
         if len(body) >= 4:
             ext = (
                 int.from_bytes(body[:4], "big")
-                if major <= 3
-                else (body[0] & 0x7F) << 21 | (body[1] & 0x7F) << 14
-                | (body[2] & 0x7F) << 7 | (body[3] & 0x7F)
+                if major == 3
+                else (body[0] & 0x7F) << 21
+                | (body[1] & 0x7F) << 14
+                | (body[2] & 0x7F) << 7
+                | (body[3] & 0x7F)
             )
-            position = ext + (4 if major <= 3 else 0)
+            position = ext + (4 if major == 3 else 0)
+            if position < 0 or position > len(body):
+                return None
     frame_header = 6 if major == 2 else 10
     id_length = 3 if major == 2 else 4
     while position + frame_header <= len(body):
@@ -206,12 +213,14 @@ def _picture_from_id3(data: bytes) -> tuple[bytes, str] | None:
         frame = body[position + frame_header : position + frame_header + frame_size]
         if major == 4:
             fflags = body[position + 9]
-            if fflags & 0x02:
-                frame = _de_unsync(frame)
             if (fflags & 0x01) and len(frame) >= 4:
                 frame = frame[4:]
+            if tag_unsync or (fflags & 0x02):
+                frame = _de_unsync(frame)
         if frame_id in {b"APIC", b"PIC"}:
-            return _parse_apic(frame, major)
+            pic = _parse_apic(frame, major)
+            if pic is not None:
+                return pic
         position += frame_header + frame_size
     return None
 
@@ -243,9 +252,13 @@ def _parse_apic(frame: bytes, major: int) -> tuple[bytes, str] | None:
         if end < 0:
             return None
         cursor = end + 1
+    if declared_mime == "-->":
+        return None
     if cursor >= len(frame):
         return None
     pic_bytes = frame[cursor:]
+    if not pic_bytes or len(pic_bytes) > _MAX_IMAGE_BYTES:
+        return None
     mime = _sniff_image_mime(pic_bytes, declared_mime)
     if mime is None:
         return None
@@ -254,19 +267,33 @@ def _parse_apic(frame: bytes, major: int) -> tuple[bytes, str] | None:
 
 def _parse_flac_picture_block(block: bytes) -> tuple[bytes, str] | None:
     try:
+        if len(block) < 32:
+            return None
         offset = 4  # picture type
         mime_len = int.from_bytes(block[offset : offset + 4], "big")
         offset += 4
-        mime = block[offset : offset + mime_len].decode("latin-1").lower()
+        if offset + mime_len > len(block):
+            return None
+        declared_mime = block[offset : offset + mime_len].decode("latin-1").strip().lower()
+        if declared_mime == "-->":
+            return None
         offset += mime_len
+        if offset + 4 > len(block):
+            return None
         desc_len = int.from_bytes(block[offset : offset + 4], "big")
         offset += 4 + desc_len
         offset += 16  # width, height, depth, colours
+        if offset + 4 > len(block):
+            return None
         data_len = int.from_bytes(block[offset : offset + 4], "big")
         offset += 4
-        if offset + data_len > len(block):
+        if data_len <= 0 or data_len > _MAX_IMAGE_BYTES or offset + data_len > len(block):
             return None
-        return block[offset : offset + data_len], mime
+        pic_bytes = block[offset : offset + data_len]
+        mime = _sniff_image_mime(pic_bytes, declared_mime)
+        if mime is None:
+            return None
+        return pic_bytes, mime
     except (IndexError, ValueError):
         return None
 
@@ -285,14 +312,15 @@ def _read_flac_picture(handle: BinaryIO) -> tuple[bytes, str] | None:
         block_type = header & 0x7F
         length = int.from_bytes(block_hdr[1:4], "big")
         if block_type == 6:
-            if length <= 0 or length > _MAX_ID3_CHUNK_BYTES:
-                return None
-            block = handle.read(length)
-            if len(block) < length:
-                return None
-            pic = _parse_flac_picture_block(block)
-            if pic is not None:
-                return pic
+            if 0 < length <= _MAX_ID3_CHUNK_BYTES:
+                block = handle.read(length)
+                if len(block) < length:
+                    return None
+                pic = _parse_flac_picture_block(block)
+                if pic is not None:
+                    return pic
+            elif length > 0:
+                handle.seek(length, os.SEEK_CUR)
         elif length > 0:
             handle.seek(length, os.SEEK_CUR)
         if is_last:
@@ -312,7 +340,9 @@ def _picture_from_flac(data: bytes) -> tuple[bytes, str] | None:
         if end > len(data):
             return None
         if block_type == 6:  # PICTURE
-            return _parse_flac_picture_block(data[start:end])
+            pic = _parse_flac_picture_block(data[start:end])
+            if pic is not None:
+                return pic
         if header & 0x80:  # last block
             return None
         position = end
@@ -320,27 +350,43 @@ def _picture_from_flac(data: bytes) -> tuple[bytes, str] | None:
 
 
 def _wav_chunk(data: bytes, wanted: bytes) -> bytes | None:
-    if len(data) < 12 or data[:4] not in (b"RIFF", b"RF64") or data[8:12] != b"WAVE":
+    if len(data) < 12 or data[:4] not in (b"RIFF", b"RF64", b"BW64") or data[8:12] != b"WAVE":
         return None
+    is_rf64 = data[:4] in (b"RF64", b"BW64")
+    ds64_data_size: int | None = None
     wanted_low = wanted.lower()
     position = 12
     while position + 8 <= len(data):
         chunk_id = data[position : position + 4]
-        size = int.from_bytes(data[position + 4 : position + 8], "little")
-        body = data[position + 8 : position + 8 + size]
+        raw_size = int.from_bytes(data[position + 4 : position + 8], "little")
+        actual_size = raw_size
+        if is_rf64 and chunk_id == b"ds64" and raw_size >= 16:
+            ds64_data_size = int.from_bytes(data[position + 16 : position + 24], "little")
+        elif (
+            is_rf64
+            and chunk_id == b"data"
+            and raw_size == 0xFFFFFFFF
+            and ds64_data_size is not None
+        ):
+            actual_size = ds64_data_size
+        body = data[position + 8 : position + 8 + actual_size]
         if chunk_id == wanted or chunk_id.lower() == wanted_low:
             return body
-        position += 8 + size + (size & 1)
+        position += 8 + actual_size + (actual_size & 1)
     return None
 
 
 def _read_wav_id3_chunk(handle: BinaryIO) -> bytes | None:
-    """Stream-walk RIFF/RF64 WAVE chunks by seeking past PCM payloads for ``id3 ``/``ID3 ``."""
+    """Stream-walk RIFF/RF64/BW64 WAVE chunks for ``id3 ``/``ID3 ``."""
     handle.seek(0)
     header = handle.read(12)
-    if len(header) < 12 or header[:4] not in (b"RIFF", b"RF64") or header[8:12] != b"WAVE":
+    if (
+        len(header) < 12
+        or header[:4] not in (b"RIFF", b"RF64", b"BW64")
+        or header[8:12] != b"WAVE"
+    ):
         return None
-    is_rf64 = header[:4] == b"RF64"
+    is_rf64 = header[:4] in (b"RF64", b"BW64")
     ds64_data_size: int | None = None
     while True:
         chunk_hdr = handle.read(8)
@@ -411,24 +457,38 @@ def _picture_via_mutagen(audio_path: Path) -> tuple[bytes, str] | None:
         tags = mf.tags
         # ID3 (MP3 / WAV / AIFF)
         if hasattr(tags, "getall"):
-            apics = tags.getall("APIC")
-            if apics:
-                frame = apics[0]
+            for frame in tags.getall("APIC"):
+                declared = str(getattr(frame, "mime", "") or "").strip().lower()
+                if declared == "-->":
+                    continue
                 data = bytes(getattr(frame, "data", b"") or b"")
-                mime = str(getattr(frame, "mime", "") or "image/jpeg").lower()
-                if data:
-                    return data, mime
+                if not data or len(data) > _MAX_IMAGE_BYTES:
+                    continue
+                mime = _sniff_image_mime(data, declared) or "image/jpeg"
+                return data, mime
         # MP4 / M4A covr atom
         if "covr" in tags and tags["covr"]:
-            raw = bytes(tags["covr"][0])
-            if raw:
-                mime = "image/png" if raw.startswith(b"\x89PNG\r\n\x1a\n") else "image/jpeg"
+            for item in tags["covr"]:
+                raw = bytes(item)
+                if not raw or len(raw) > _MAX_IMAGE_BYTES:
+                    continue
+                mime = _sniff_image_mime(raw) or "image/jpeg"
                 return raw, mime
         # Vorbis / Opus metadata_block_picture
         if "metadata_block_picture" in tags and tags["metadata_block_picture"]:
-            b64_val = str(tags["metadata_block_picture"][0])
-            block = base64.b64decode(b64_val)
-            return _parse_flac_picture_block(block)
+            for item in tags["metadata_block_picture"]:
+                b64_val = str(item)
+                if not b64_val or len(b64_val) > _MAX_BASE64_CHARS:
+                    continue
+                try:
+                    block = base64.b64decode(b64_val)
+                except Exception:
+                    continue
+                if len(block) > _MAX_IMAGE_BYTES + 4096:
+                    continue
+                pic = _parse_flac_picture_block(block)
+                if pic is not None:
+                    return pic
     except Exception:
         return None
     return None
@@ -451,7 +511,11 @@ def embedded_picture(audio_path: Path) -> tuple[bytes, str] | None:
                         return pic
                     return _picture_via_mutagen(audio_path)
                 return None
-            if head[:4] in (b"RIFF", b"RF64") and len(head) >= 12 and head[8:12] == b"WAVE":
+            if (
+                head[:4] in (b"RIFF", b"RF64", b"BW64")
+                and len(head) >= 12
+                and head[8:12] == b"WAVE"
+            ):
                 tag = _read_wav_id3_chunk(handle)
                 if tag:
                     pic = _picture_from_id3(tag)
@@ -482,6 +546,19 @@ class CoverResolver:
         self._limit = cache_limit
         self._lock = threading.Lock()
 
+    @staticmethod
+    def _find_same_stem_image(directory: Path, audio_stem: str) -> Path | None:
+        if not audio_stem:
+            return None
+        for ext in IMAGE_EXTENSIONS:
+            cand = directory / f"{audio_stem}{ext}"
+            try:
+                if cand.is_file():
+                    return cand
+            except OSError:
+                continue
+        return None
+
     def peek_folder_image(self, audio_path: Path) -> tuple[Path | None, bool] | None:
         directory = audio_path.parent
         with self._lock:
@@ -495,13 +572,24 @@ class CoverResolver:
             hit = self._cache.get(directory)
             if hit is not None:
                 self._cache.move_to_end(directory)
-                return hit
+        if hit is not None:
+            if not hit[1]:
+                same_stem = self._find_same_stem_image(directory, audio_path.stem)
+                if same_stem is not None:
+                    return same_stem, False
+            return hit
         result = find_folder_image(audio_path)
-        with self._lock:
-            self._cache[directory] = result
-            self._cache.move_to_end(directory)
-            while len(self._cache) > self._limit:
-                self._cache.popitem(last=False)
+        is_same_stem_match = (
+            result[0] is not None
+            and not result[1]
+            and result[0].stem.lower() == audio_path.stem.lower()
+        )
+        if not is_same_stem_match:
+            with self._lock:
+                self._cache[directory] = result
+                self._cache.move_to_end(directory)
+                while len(self._cache) > self._limit:
+                    self._cache.popitem(last=False)
         return result
 
     def resolve(self, audio_path: Path) -> CoverImage | None:
@@ -524,8 +612,13 @@ class CoverResolver:
     @staticmethod
     def _image_file(path: Path, source: str) -> CoverImage | None:
         try:
+            st = path.stat()
+            if st.st_size <= 0 or st.st_size > _MAX_IMAGE_BYTES:
+                return None
             data = path.read_bytes()
         except OSError:
+            return None
+        if not data or len(data) > _MAX_IMAGE_BYTES:
             return None
         return CoverImage(
             data=data,

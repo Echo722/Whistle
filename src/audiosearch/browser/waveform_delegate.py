@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+import sqlite3
 import threading
 import time
 from collections import OrderedDict, deque
@@ -116,9 +118,13 @@ class WaveformItemDelegate(QStyledItemDelegate):
         inner = cell_rect.adjusted(PAD_X, PAD_Y, -PAD_X, -PAD_Y)
         if inner.width() <= 2 or inner.height() <= 2:
             return QRect()
+        frac = thumbnail_width_fraction(duration_seconds)
+        if not math.isfinite(frac):
+            frac = 1.0
+        frac = max(0.0, min(1.0, frac))
         draw_w = min(
             inner.width(),
-            max(4, int(round(inner.width() * thumbnail_width_fraction(duration_seconds)))),
+            max(4, int(round(inner.width() * frac))),
         )
         return QRect(inner.left(), inner.top(), draw_w, inner.height())
 
@@ -135,11 +141,17 @@ class WaveformItemDelegate(QStyledItemDelegate):
 
     def set_playing_state(self, file_id: int | None, ratio: float | None) -> None:
         self._playing_file_id = file_id
-        self._playing_ratio = None if ratio is None else max(0.0, min(1.0, float(ratio)))
+        if ratio is None or not math.isfinite(float(ratio)):
+            self._playing_ratio = None
+        else:
+            self._playing_ratio = max(0.0, min(1.0, float(ratio)))
 
     def set_hover_state(self, row: int, ratio: float | None) -> None:
         self._hover_row = row
-        self._hover_ratio = None if ratio is None else max(0.0, min(1.0, float(ratio)))
+        if ratio is None or not math.isfinite(float(ratio)):
+            self._hover_ratio = None
+        else:
+            self._hover_ratio = max(0.0, min(1.0, float(ratio)))
 
     def invalidate_file(self, file_id: int) -> None:
         stale = [k for k in self._pixmap_cache if k[0] == file_id]
@@ -504,12 +516,20 @@ class ThumbnailManager(QObject):
         self._closed = False
         self._pending: deque[tuple[int, int, Path]] = deque()
         self._pending_keys: set[tuple[int, int]] = set()
-        self._in_flight: set[tuple[int, int]] = set()
+        self._in_flight: dict[tuple[int, int], bool] = {}
+        self._upgrade_spectral: dict[tuple[int, int], Path] = {}
         self._ready_ids: set[int] = set()
         self._threads: list[threading.Thread] = []
         self._mem_cache: OrderedDict[tuple[int, int], tuple[bytes, bytes | None]] = OrderedDict()
         self._failed_keys: OrderedDict[tuple[int, int], None] = OrderedDict()
+        self._offline_non_spectral: OrderedDict[tuple[int, int], None] = OrderedDict()
         self._require_spectral = False
+
+    def clear_failed(self) -> None:
+        """Clear failed/offline markers so newly mounted or recovered files can retry."""
+        with self._lock:
+            self._failed_keys.clear()
+            self._offline_non_spectral.clear()
 
     def get_cached(self, file_id: int, mtime_ns: int) -> bytes | None:
         key = (file_id, mtime_ns)
@@ -557,6 +577,8 @@ class ThumbnailManager(QObject):
                 spec_clean = existing[1]
             self._put_mem_cache_locked(key, (blob, spec_clean))
             self._failed_keys.pop(key, None)
+            if spec_clean is not None:
+                self._offline_non_spectral.pop(key, None)
             if file_id not in self._ready_ids:
                 self._ready_ids.add(file_id)
                 should_notify = len(self._ready_ids) == 1
@@ -578,13 +600,16 @@ class ThumbnailManager(QObject):
             for file_id, mtime_ns, path in items[:128]:
                 key = (file_id, mtime_ns)
                 cached = self._mem_cache.get(key)
-                has_enough = cached is not None and (not require_spectral or cached[1] is not None)
-                if (
-                    has_enough
-                    or key in self._failed_keys
-                    or key in self._in_flight
-                    or key in self._pending_keys
-                ):
+                has_enough = cached is not None and (
+                    not require_spectral
+                    or cached[1] is not None
+                    or key in self._offline_non_spectral
+                )
+                if key in self._in_flight:
+                    if require_spectral and not self._in_flight[key]:
+                        self._upgrade_spectral[key] = path
+                    continue
+                if has_enough or key in self._failed_keys or key in self._pending_keys:
                     continue
                 self._pending.append((file_id, mtime_ns, path))
                 self._pending_keys.add(key)
@@ -656,6 +681,19 @@ class ThumbnailManager(QObject):
         while len(self._failed_keys) > self._mem_cache_size:
             self._failed_keys.popitem(last=False)
 
+    def _mark_offline_non_spectral_locked(self, key: tuple[int, int]) -> None:
+        self._offline_non_spectral[key] = None
+        self._offline_non_spectral.move_to_end(key)
+        while len(self._offline_non_spectral) > self._mem_cache_size:
+            self._offline_non_spectral.popitem(last=False)
+
+    @staticmethod
+    def _is_transient_db_error(exc: Exception) -> bool:
+        if isinstance(exc, sqlite3.OperationalError):
+            msg = str(exc).lower()
+            return "locked" in msg or "busy" in msg
+        return False
+
     def _worker_loop(self) -> None:
         write_buffer: list[tuple[int, int, bytes, bytes | None]] = []
         try:
@@ -678,11 +716,13 @@ class ThumbnailManager(QObject):
                     req_spectral = self._require_spectral
                     key = (file_id, mtime_ns)
                     self._pending_keys.discard(key)
-                    self._in_flight.add(key)
+                    self._in_flight[key] = req_spectral
 
                 blob: bytes | None = None
                 spec_blob: bytes | None = None
                 from_db = False
+                transient_failure = False
+                offline_non_spectral = False
                 try:
                     entry, needs_persist = (
                         self._store.get_cached_thumbnail_entry_with_status(
@@ -694,22 +734,35 @@ class ThumbnailManager(QObject):
                         from_db = not needs_persist
                     elif safe_path_exists(path):
                         blob, spec = compute_thumbnail_with_spectral(path)
+                        if not blob:
+                            blob = None
                         spec_blob = spec or None
                     elif entry is not None:
                         blob, spec_blob = entry
                         from_db = not needs_persist
-                except Exception:
+                        if req_spectral and spec_blob is None:
+                            offline_non_spectral = True
+                    else:
+                        transient_failure = True
+                except Exception as exc:
                     blob = None
                     spec_blob = None
+                    if self._is_transient_db_error(exc) or not safe_path_exists(path):
+                        transient_failure = True
 
                 should_notify = False
                 with self._cond:
-                    self._in_flight.discard(key)
-                    self._cond.notify_all()
+                    self._in_flight.pop(key, None)
+                    upgrade_path = self._upgrade_spectral.pop(key, None)
                     closed = self._closed
                     if blob is None:
-                        self._mark_failed_locked(key)
+                        if not transient_failure:
+                            self._mark_failed_locked(key)
                     else:
+                        if offline_non_spectral:
+                            self._mark_offline_non_spectral_locked(key)
+                        elif spec_blob is not None:
+                            self._offline_non_spectral.pop(key, None)
                         existing = self._mem_cache.get(key)
                         already_populated = existing is not None and (
                             existing[1] is not None or spec_blob is None
@@ -722,6 +775,17 @@ class ThumbnailManager(QObject):
                                 if file_id not in self._ready_ids:
                                     self._ready_ids.add(file_id)
                                     should_notify = len(self._ready_ids) == 1
+                        if (
+                            not closed
+                            and upgrade_path is not None
+                            and spec_blob is None
+                            and not offline_non_spectral
+                            and key not in self._failed_keys
+                            and key not in self._pending_keys
+                        ):
+                            self._pending.append((file_id, mtime_ns, upgrade_path))
+                            self._pending_keys.add(key)
+                    self._cond.notify_all()
 
                 if should_notify:
                     try:

@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
+import math
+import os
+import time
+import uuid
 from pathlib import Path
 
 import numpy as np
@@ -11,7 +16,9 @@ from audiosearch.audioio.decode import open_audio_file
 from audiosearch.audition.stream import FractionalResampler
 
 RENDER_DIR_NAME = "renders"
-_HIGH_BIT_SUBTYPES = frozenset({"PCM_24", "PCM_32", "FLOAT", "DOUBLE"})
+_HIGH_BIT_SUBTYPES = frozenset(
+    {"PCM_24", "PCM_32", "FLOAT", "DOUBLE", "INT24", "INT32", "FLOAT32", "FLOAT64"}
+)
 
 
 def render_range(
@@ -30,6 +37,16 @@ def render_range(
     Supports WAV, AIF/AIFF, FLAC, OGG, MP3, and OPUS via libsndfile. Optionally bakes
     varispeed or Rubber Band pitch/rate changes and linear boundary fades.
     """
+    if not (
+        math.isfinite(start_seconds)
+        and (end_seconds is None or math.isfinite(end_seconds))
+        and math.isfinite(fade_ms)
+        and math.isfinite(pitch_semitones)
+        and math.isfinite(rate)
+    ):
+        raise ValueError("渲染参数包含非有限数值")
+    if fade_ms < 0:
+        raise ValueError(f"无效淡入淡出时长：{fade_ms}")
     if start_seconds < 0 or (end_seconds is not None and end_seconds <= start_seconds):
         raise ValueError(f"无效选区：[{start_seconds}, {end_seconds})")
 
@@ -42,7 +59,8 @@ def render_range(
         total_frames = int(reader.frames)
         if sr <= 0 or total_frames <= 0:
             raise ValueError("音频没有可播放的采样")
-        eff_end_seconds = (total_frames / sr) if end_seconds is None else float(end_seconds)
+        duration = total_frames / sr
+        eff_end_seconds = duration if end_seconds is None else min(float(end_seconds), duration)
         first = min(max(int(round(start_seconds * sr)), 0), total_frames)
         last = min(max(int(round(eff_end_seconds * sr)), first), total_frames)
         count = last - first
@@ -50,7 +68,16 @@ def render_range(
             raise ValueError("选区不包含任何有效采样帧")
         reader.seek(first)
         block = reader.read(frames=count, dtype="float32", always_2d=True)
-        subtype = "PCM_24" if str(reader.subtype or "") in _HIGH_BIT_SUBTYPES else "PCM_16"
+        if block.shape[0] <= 0:
+            raise ValueError("选区不包含任何有效采样帧")
+        raw_subtype = str(getattr(reader, "subtype", "") or "").strip().upper()
+        subtype = "PCM_24" if raw_subtype in _HIGH_BIT_SUBTYPES else "PCM_16"
+
+    if not np.all(np.isfinite(block)):
+        block = np.nan_to_num(block, nan=0.0, posinf=1.0, neginf=-1.0)
+
+    actual_start_sec = first / sr
+    actual_end_sec = min(last, first + int(block.shape[0])) / sr
 
     has_tone_change = abs(pitch_clamped) > 1e-4 or abs(rate_clamped - 1.0) > 1e-4
     if has_tone_change:
@@ -73,6 +100,12 @@ def render_range(
                 block, eof=True
             )
 
+    if block.shape[0] <= 0:
+        raise ValueError("渲染后的音频不包含任何有效采样帧")
+
+    if not np.all(np.isfinite(block)):
+        block = np.nan_to_num(block, nan=0.0, posinf=1.0, neginf=-1.0)
+
     if fade_ms > 0 and block.shape[0] > 1:
         fade_frames = min(int(round((fade_ms / 1000.0) * sr)), block.shape[0] // 2)
         if fade_frames > 0:
@@ -82,15 +115,41 @@ def render_range(
             block[-fade_frames:] *= ramp_out
 
     block = np.clip(block, -1.0, 1.0)
-    start_ms = int(round(start_seconds * 1000))
-    end_ms = int(round(eff_end_seconds * 1000))
+    start_ms = int(round(actual_start_sec * 1000))
+    end_ms = int(round(actual_end_sec * 1000))
     tone_suffix = ""
     if has_tone_change:
         pp = "_pp" if preserve_pitch else ""
         tone_suffix = f"_p{pitch_clamped:+.1f}_r{rate_clamped:.2f}{pp}"
-    fade_suffix = "_fade" if fade_ms > 0 else ""
-    target = out_dir / f"{source.stem}_{start_ms}-{end_ms}{tone_suffix}{fade_suffix}.wav"
-    sf.write(str(target), block, sr, subtype=subtype, format="WAV")
+    fade_suffix = f"_{fade_ms:g}ms_fade" if fade_ms > 0 else ""
+
+    resolved_src = source.resolve()
+    try:
+        mtime_ns = resolved_src.stat().st_mtime_ns
+    except OSError:
+        mtime_ns = 0
+    src_hash = hashlib.blake2b(
+        f"{resolved_src}|{mtime_ns}".encode("utf-8", errors="surrogateescape"),
+        digest_size=4,
+    ).hexdigest()
+    target = out_dir / f"{source.stem}_{src_hash}_{start_ms}-{end_ms}{tone_suffix}{fade_suffix}.wav"
+    tmp_path = out_dir / f".{target.stem}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp.wav"
+    try:
+        sf.write(str(tmp_path), block, sr, subtype=subtype, format="WAV")
+        for attempt in range(5):
+            try:
+                os.replace(tmp_path, target)
+                break
+            except PermissionError:
+                if attempt >= 4:
+                    raise
+                time.sleep(0.02 * (attempt + 1))
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
     return target
 
 
@@ -98,12 +157,18 @@ def prune_render_dir(out_dir: Path, *, max_files: int = 50) -> int:
     """Remove oldest rendered WAV files beyond ``max_files``."""
     if not out_dir.exists() or max_files < 0:
         return 0
-    files = [p for p in out_dir.iterdir() if p.is_file() and p.suffix.lower() == ".wav"]
-    if len(files) <= max_files:
+    stamped: list[tuple[int, Path]] = []
+    for p in out_dir.iterdir():
+        try:
+            if p.is_file() and p.suffix.lower() == ".wav":
+                stamped.append((p.stat().st_mtime_ns, p))
+        except OSError:
+            continue
+    if len(stamped) <= max_files:
         return 0
-    files.sort(key=lambda p: p.stat().st_mtime_ns)
+    stamped.sort(key=lambda item: item[0])
     removed = 0
-    for old in files[: len(files) - max_files]:
+    for _mtime, old in stamped[: len(stamped) - max_files]:
         try:
             old.unlink()
             removed += 1

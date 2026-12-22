@@ -148,16 +148,30 @@ def _spectral_tables(
     return win, valid, log_f, band_mat, log_n_bins, log_n_bands
 
 
+def _sanitize_audio_block(block: np.ndarray) -> np.ndarray:
+    arr = np.asarray(block, dtype=np.float32)
+    if arr.size == 0 or np.all(np.isfinite(arr)):
+        return arr
+    return np.nan_to_num(arr, nan=0.0, posinf=1.0, neginf=-1.0)
+
+
 def analyze_spectral_frames(windows: np.ndarray, sample_rate: int) -> np.ndarray:
     """Compute quantized ``(freq_u8, tonality_u8)`` pairs for ``(n_windows, n_fft)`` frames."""
     arr = np.asarray(windows, dtype=np.float32)
     if arr.ndim != 2 or arr.shape[0] == 0 or arr.shape[1] == 0:
         return np.zeros((0, 2), dtype=np.uint8)
+    if not np.all(np.isfinite(arr)):
+        arr = np.nan_to_num(arr, nan=0.0, posinf=1.0, neginf=-1.0)
 
     n_fft = int(arr.shape[1])
     win, valid, log_f, band_mat, log_n_bins, log_n_bands = _spectral_tables(n_fft, int(sample_rate))
 
     centered = arr - arr.mean(axis=-1, keepdims=True)
+    peak = np.max(np.abs(centered), axis=-1, keepdims=True)
+    large = peak > 1e3
+    if np.any(large):
+        scale = np.where(large, peak, 1.0)
+        centered = centered / scale
     spectrum = np.fft.rfft(centered * win, axis=-1)[:, valid]
     pwr = (spectrum.real.astype(np.float64) ** 2) + (spectrum.imag.astype(np.float64) ** 2)
     total_pwr = pwr.sum(axis=-1)
@@ -181,10 +195,12 @@ def analyze_spectral_frames(windows: np.ndarray, sample_rate: int) -> np.ndarray
         1.0,
     )
 
-    silent = total_pwr <= 1e-12
+    silent = (~np.isfinite(total_pwr)) | (total_pwr <= 1e-12)
     if np.any(silent):
         f_norm[silent] = 0.0
         ton[silent] = 0.0
+    f_norm = np.nan_to_num(f_norm, nan=0.0, posinf=1.0, neginf=0.0)
+    ton = np.nan_to_num(ton, nan=0.0, posinf=1.0, neginf=0.0)
 
     out = np.empty((arr.shape[0], 2), dtype=np.uint8)
     out[:, 0] = np.clip(np.rint(f_norm * 255.0), 0, 255).astype(np.uint8)
@@ -255,6 +271,12 @@ def deserialize_peaks(blob: bytes) -> PeakData:
         duration, start_sec, end_sec, rate, channels, points = struct.unpack(
             _HEADER_FMT, blob[offset : offset + _HEADER_SIZE]
         )
+        if rate <= 0 or channels <= 0 or points <= 0:
+            raise ValueError("Invalid spectral peak blob dimensions")
+        if not (
+            math.isfinite(duration) and math.isfinite(start_sec) and math.isfinite(end_sec)
+        ):
+            raise ValueError("Invalid spectral peak blob timestamps")
         peaks_bytes = channels * points * 2 * 4
         spec_bytes = channels * points * 2
         payload = blob[offset + _HEADER_SIZE :]
@@ -263,6 +285,8 @@ def deserialize_peaks(blob: bytes) -> PeakData:
         arr = np.frombuffer(payload[:peaks_bytes], dtype=np.float32).reshape(
             (channels, points, 2)
         ).copy()
+        if not np.all(np.isfinite(arr)):
+            arr = np.nan_to_num(arr, nan=0.0, posinf=1.0, neginf=-1.0)
         spec = np.frombuffer(payload[peaks_bytes:], dtype=np.uint8).reshape(
             (channels, points, 2)
         ).copy()
@@ -282,11 +306,17 @@ def deserialize_peaks(blob: bytes) -> PeakData:
     duration, start_sec, end_sec, rate, channels, points = struct.unpack(
         _HEADER_FMT, blob[:_HEADER_SIZE]
     )
+    if rate <= 0 or channels <= 0 or points <= 0:
+        raise ValueError("Invalid peak blob dimensions")
+    if not (math.isfinite(duration) and math.isfinite(start_sec) and math.isfinite(end_sec)):
+        raise ValueError("Invalid peak blob timestamps")
     expected_bytes = channels * points * 2 * 4
     payload = blob[_HEADER_SIZE:]
     if len(payload) != expected_bytes:
         raise ValueError("Invalid peak blob payload size")
     arr = np.frombuffer(payload, dtype=np.float32).reshape((channels, points, 2)).copy()
+    if not np.all(np.isfinite(arr)):
+        arr = np.nan_to_num(arr, nan=0.0, posinf=1.0, neginf=-1.0)
     return PeakData(
         duration_seconds=duration,
         sample_rate_hz=rate,
@@ -400,9 +430,10 @@ def _compute_peaks_from_chunks(
     batch_buckets: list[list[int]] = [[] for _ in range(channels)]
     batch_windows: list[list[np.ndarray]] = [[] for _ in range(channels)]
 
-    for block in chunks:
+    for raw_block in chunks:
         if cancel_event is not None and cancel_event.is_set():
             raise PeakCancelledError("Peak calculation cancelled")
+        block = _sanitize_audio_block(raw_block)
         n = int(block.shape[0])
         if n == 0:
             continue
@@ -540,7 +571,7 @@ def _compute_peaks_from_chunks(
             if end_b > anchor_b + 1:
                 spectral[:, anchor_b + 1 : end_b, :] = spectral[:, anchor_b : anchor_b + 1, :]
 
-    empty = ~np.isfinite(mins)
+    empty = (~np.isfinite(mins)) | (~np.isfinite(maxs)) | (mins > maxs)
     mins[empty] = 0.0
     maxs[empty] = 0.0
     peaks = np.empty((channels, buckets, 2), dtype=np.float32)
@@ -665,6 +696,8 @@ def encode_thumbnail_amplitudes(amps: np.ndarray) -> bytes:
     arr = np.asarray(amps, dtype=np.float32)
     if arr.size == 0:
         return b""
+    if not np.all(np.isfinite(arr)):
+        arr = np.nan_to_num(arr, nan=0.0, posinf=1.0, neginf=0.0)
     quantized = np.clip(np.rint(np.sqrt(np.clip(arr, 0.0, 1.0)) * 255.0), 0, 255)
     return quantized.astype(np.uint8).tobytes()
 
@@ -680,7 +713,7 @@ def shape_thumbnail_envelope(blob: bytes) -> np.ndarray:
 def thumbnail_width_fraction(duration_seconds: float) -> float:
     """Map audio duration to inline waveform width fraction in ``[0.20, 1.00]`` (log scale)."""
     dur = float(duration_seconds)
-    if dur <= 0.0:
+    if not math.isfinite(dur) or dur <= 0.0:
         return 1.0
     if dur <= THUMB_REF_MIN_SECONDS:
         return MIN_THUMB_WIDTH_FRAC
@@ -790,6 +823,7 @@ def _accumulate_block_peaks(
     total_frames: int,
     buckets: int,
 ) -> None:
+    block = _sanitize_audio_block(block)
     n = int(block.shape[0])
     if n <= 0:
         return
@@ -872,9 +906,10 @@ def _compute_mono_thumb_and_spectral_from_chunks(
         batch_buckets.clear()
         batch_windows.clear()
 
-    for block in chunks:
+    for raw_block in chunks:
         if cancel_event is not None and cancel_event.is_set():
             raise PeakCancelledError("Peak calculation cancelled")
+        block = _sanitize_audio_block(raw_block)
         n = int(block.shape[0])
         if n == 0:
             continue
@@ -1022,7 +1057,7 @@ def compute_thumbnail_with_spectral(
                         span = max(1, f1 - f0)
                         take = min(max(1024, n_fft), span)
                         start = f0 + max(0, (span - take) // 2)
-                        block = wav.read_frames(start, take)
+                        block = _sanitize_audio_block(wav.read_frames(start, take))
                         if block.shape[0] > 0:
                             amps[bucket] = float(np.max(np.abs(block)))
                             windows[bucket] = _slice_mono_fft_window(block, n_fft)
@@ -1039,6 +1074,7 @@ def compute_thumbnail_with_spectral(
             pass
 
     try:
+        need_reopen = False
         with open_audio_file(file_path) as handle:
             total_frames = int(handle.frames)
             sample_rate = int(handle.samplerate)
@@ -1046,7 +1082,11 @@ def compute_thumbnail_with_spectral(
                 return b"", b""
             buckets = min(points, total_frames)
             duration = total_frames / sample_rate
-            if (not is_video_path(file_path)) and duration > LARGE_COMPRESSED_SECONDS and handle.seekable():
+            if (
+                (not is_video_path(file_path))
+                and duration > LARGE_COMPRESSED_SECONDS
+                and handle.seekable()
+            ):
                 amps = np.zeros(buckets, dtype=np.float32)
                 n_fft = spectral_fft_size(sample_rate)
                 windows = np.zeros((buckets, n_fft), dtype=np.float32)
@@ -1058,31 +1098,64 @@ def compute_thumbnail_with_spectral(
                         take = min(max(1024, n_fft), span)
                         start = f0 + max(0, (span - take) // 2)
                         handle.seek(start)
-                        block = handle.read(frames=take, dtype="float32", always_2d=True)
+                        block = _sanitize_audio_block(
+                            handle.read(frames=take, dtype="float32", always_2d=True)
+                        )
                         if block.shape[0] > 0:
                             amps[bucket] = float(np.max(np.abs(block)))
                             windows[bucket] = _slice_mono_fft_window(block, n_fft)
                     spectral = analyze_spectral_frames(windows, sample_rate)
                     return encode_thumbnail_amplitudes(amps), spectral.tobytes()
                 except Exception:
-                    handle.seek(0)
+                    try:
+                        handle.seek(0)
+                    except Exception:
+                        need_reopen = True
 
-            def _sf_chunks() -> Iterator[np.ndarray]:
-                remaining = total_frames
-                while remaining > 0:
-                    to_read = min(65536, remaining)
-                    block = handle.read(frames=to_read, dtype="float32", always_2d=True)
-                    if block.shape[0] == 0:
-                        break
-                    remaining -= int(block.shape[0])
-                    yield block
+            if not need_reopen:
 
-            return _compute_mono_thumb_and_spectral_from_chunks(
-                _sf_chunks(),
-                total_frames=total_frames,
-                sample_rate=sample_rate,
-                buckets=buckets,
-            )
+                def _sf_chunks() -> Iterator[np.ndarray]:
+                    remaining = total_frames
+                    while remaining > 0:
+                        to_read = min(65536, remaining)
+                        block = handle.read(frames=to_read, dtype="float32", always_2d=True)
+                        if block.shape[0] == 0:
+                            break
+                        remaining -= int(block.shape[0])
+                        yield block
+
+                return _compute_mono_thumb_and_spectral_from_chunks(
+                    _sf_chunks(),
+                    total_frames=total_frames,
+                    sample_rate=sample_rate,
+                    buckets=buckets,
+                )
+
+        if need_reopen:
+            with open_audio_file(file_path) as handle:
+                total_frames = int(handle.frames)
+                sample_rate = int(handle.samplerate)
+                if total_frames <= 0 or sample_rate <= 0:
+                    return b"", b""
+                buckets = min(points, total_frames)
+
+                def _sf_chunks_reopened() -> Iterator[np.ndarray]:
+                    remaining = total_frames
+                    while remaining > 0:
+                        to_read = min(65536, remaining)
+                        block = handle.read(frames=to_read, dtype="float32", always_2d=True)
+                        if block.shape[0] == 0:
+                            break
+                        remaining -= int(block.shape[0])
+                        yield block
+
+                return _compute_mono_thumb_and_spectral_from_chunks(
+                    _sf_chunks_reopened(),
+                    total_frames=total_frames,
+                    sample_rate=sample_rate,
+                    buckets=buckets,
+                )
+        return b"", b""
     except UnsupportedFormatError:
         return b"", b""
 
@@ -1113,7 +1186,7 @@ def compute_thumbnail_peaks(
                         span = max(1, f1 - f0)
                         take = min(1024, span)
                         start = f0 + max(0, (span - take) // 2)
-                        block = wav.read_frames(start, take)
+                        block = _sanitize_audio_block(wav.read_frames(start, take))
                         if block.shape[0] > 0:
                             amps[bucket] = float(np.max(np.abs(block)))
                 else:
@@ -1132,6 +1205,7 @@ def compute_thumbnail_peaks(
             pass
 
     try:
+        need_reopen = False
         with open_audio_file(file_path) as handle:
             total_frames = int(handle.frames)
             sample_rate = int(handle.samplerate)
@@ -1141,7 +1215,11 @@ def compute_thumbnail_peaks(
             duration = total_frames / sample_rate
             amps = np.zeros(buckets, dtype=np.float32)
             used_stride = False
-            if (not is_video_path(file_path)) and duration > LARGE_COMPRESSED_SECONDS and handle.seekable():
+            if (
+                (not is_video_path(file_path))
+                and duration > LARGE_COMPRESSED_SECONDS
+                and handle.seekable()
+            ):
                 try:
                     for bucket in range(buckets):
                         f0 = (bucket * total_frames) // buckets
@@ -1150,14 +1228,19 @@ def compute_thumbnail_peaks(
                         take = min(1024, span)
                         start = f0 + max(0, (span - take) // 2)
                         handle.seek(start)
-                        block = handle.read(frames=take, dtype="float32", always_2d=True)
+                        block = _sanitize_audio_block(
+                            handle.read(frames=take, dtype="float32", always_2d=True)
+                        )
                         if block.shape[0] > 0:
                             amps[bucket] = float(np.max(np.abs(block)))
                     used_stride = True
                 except Exception:
                     amps.fill(0.0)
-                    handle.seek(0)
-            if not used_stride:
+                    try:
+                        handle.seek(0)
+                    except Exception:
+                        need_reopen = True
+            if not used_stride and not need_reopen:
                 chunk_frames = 65536
                 frame_offset = 0
                 while frame_offset < total_frames:
@@ -1168,6 +1251,29 @@ def compute_thumbnail_peaks(
                         break
                     _accumulate_block_peaks(amps, block, frame_offset, total_frames, buckets)
                     frame_offset += n
-            return encode_thumbnail_amplitudes(amps)
+                return encode_thumbnail_amplitudes(amps)
+            if used_stride:
+                return encode_thumbnail_amplitudes(amps)
+
+        if need_reopen:
+            with open_audio_file(file_path) as handle:
+                total_frames = int(handle.frames)
+                sample_rate = int(handle.samplerate)
+                if total_frames <= 0 or sample_rate <= 0:
+                    return b""
+                buckets = min(points, total_frames)
+                amps = np.zeros(buckets, dtype=np.float32)
+                chunk_frames = 65536
+                frame_offset = 0
+                while frame_offset < total_frames:
+                    to_read = min(chunk_frames, total_frames - frame_offset)
+                    block = handle.read(frames=to_read, dtype="float32", always_2d=True)
+                    n = block.shape[0]
+                    if n == 0:
+                        break
+                    _accumulate_block_peaks(amps, block, frame_offset, total_frames, buckets)
+                    frame_offset += n
+                return encode_thumbnail_amplitudes(amps)
+        return b""
     except UnsupportedFormatError:
         return b""
