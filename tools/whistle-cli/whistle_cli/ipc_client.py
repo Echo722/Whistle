@@ -59,7 +59,14 @@ def _atomic_write_text(dst: Path, text: str) -> None:
     tmp = dst.with_name(f".{dst.name}.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp")
     try:
         tmp.write_text(text, encoding="utf-8")
-        os.replace(tmp, dst)
+        for attempt in range(6):
+            try:
+                os.replace(tmp, dst)
+                return
+            except PermissionError:
+                if os.name != "nt" or attempt == 5:
+                    raise
+                time.sleep(0.02 * (attempt + 1))
     except Exception:
         tmp.unlink(missing_ok=True)
         raise
@@ -76,9 +83,15 @@ def read_saved_config() -> dict[str, Any] | None:
         return None
 
 
-def write_saved_config(payload: dict[str, Any]) -> Path:
+def write_saved_config(payload: dict[str, Any], *, merge: bool = True) -> Path:
     p = config_path()
-    _atomic_write_text(p, json.dumps(payload, indent=2, ensure_ascii=False))
+    merged: dict[str, Any] = {}
+    if merge:
+        existing = read_saved_config()
+        if isinstance(existing, dict):
+            merged.update(existing)
+    merged.update(payload)
+    _atomic_write_text(p, json.dumps(merged, indent=2, ensure_ascii=False))
     return p
 
 

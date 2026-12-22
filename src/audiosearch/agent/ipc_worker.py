@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 import threading
 import time
@@ -25,18 +26,28 @@ HEARTBEAT_FILENAME = "worker.heartbeat.json"
 DEFAULT_IDLE_TIMEOUT_SEC = 1200.0  # 20 minutes
 POLL_INTERVAL_SEC = 0.02  # 20 ms
 HEARTBEAT_INTERVAL_SEC = 2.0
+_VALID_REQ_ID_RE = re.compile(r"\A[A-Za-z0-9_-]+\Z")
 
 
 def ipc_dir_for_db(db_path: str | Path) -> Path:
     return Path(db_path).resolve().parent / IPC_DIRNAME
 
 
-def _atomic_write_json(dst: Path, payload: dict[str, Any]) -> None:
+def _atomic_write_json(
+    dst: Path, payload: dict[str, Any], *, indent: int | None = None
+) -> None:
     dst.parent.mkdir(parents=True, exist_ok=True)
     tmp = dst.with_name(f".{dst.name}.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp")
     try:
-        tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
-        os.replace(tmp, dst)
+        tmp.write_text(json.dumps(payload, indent=indent, ensure_ascii=False), encoding="utf-8")
+        for attempt in range(6):
+            try:
+                os.replace(tmp, dst)
+                return
+            except PermissionError:
+                if os.name != "nt" or attempt == 5:
+                    raise
+                time.sleep(0.02 * (attempt + 1))
     except Exception:
         tmp.unlink(missing_ok=True)
         raise
@@ -76,6 +87,8 @@ def read_live_heartbeat(ipc_dir: Path, *, max_age_sec: float = 8.0) -> dict[str,
         return None
     try:
         data = json.loads(hb_path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return None
         pid = int(data.get("pid") or 0)
         hb_ts = float(data.get("heartbeat_at") or 0.0)
         if (time.time() - hb_ts) > max_age_sec:
@@ -167,7 +180,7 @@ class WhistleIpcServer:
         try:
             if hb_path.is_file():
                 data = json.loads(hb_path.read_text(encoding="utf-8"))
-                if int(data.get("pid") or -1) == os.getpid():
+                if isinstance(data, dict) and int(data.get("pid") or -1) == os.getpid():
                     hb_path.unlink(missing_ok=True)
         except (OSError, ValueError, json.JSONDecodeError):
             pass
@@ -208,22 +221,77 @@ class WhistleIpcServer:
             }
         raise ValueError(f"Unknown IPC action: {action!r}")
 
-    def _process_one_request(self, req_path: Path) -> None:
+    def _resolve_safe_res_path(self, req_id: str) -> Path | None:
+        if not _VALID_REQ_ID_RE.fullmatch(req_id):
+            return None
+        try:
+            ipc_root = self.ipc_dir.resolve()
+            res_path = (ipc_root / f"{req_id}.res.json").resolve()
+        except OSError:
+            return None
+        if res_path.parent != ipc_root:
+            return None
+        return res_path
+
+    def _process_one_request(self, req_path: Path) -> bool:
         try:
             raw = req_path.read_text(encoding="utf-8")
+        except OSError:
+            return False
+        except UnicodeDecodeError:
+            try:
+                req_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return False
+
+        try:
             req = json.loads(raw)
-        except (OSError, json.JSONDecodeError):
-            return
+        except (json.JSONDecodeError, RecursionError):
+            try:
+                req_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return False
+
         try:
             req_path.unlink()
         except OSError:
             # Another worker or caller already claimed/cleaned it.
-            return
+            return False
 
-        req_id = str(req.get("id") or req_path.stem.removesuffix(".req"))
+        if not isinstance(req, dict):
+            stem_id = req_path.stem.removesuffix(".req")
+            res_path = self._resolve_safe_res_path(stem_id)
+            if res_path is not None:
+                try:
+                    _atomic_write_json(
+                        res_path,
+                        {
+                            "id": stem_id,
+                            "ok": False,
+                            "result": None,
+                            "error": "ValueError: IPC request payload must be a JSON object",
+                        },
+                    )
+                except OSError:
+                    pass
+            return False
+
+        raw_id = req.get("id")
+        if raw_id is None or raw_id == "":
+            req_id = req_path.stem.removesuffix(".req")
+        elif isinstance(raw_id, str):
+            req_id = raw_id
+        else:
+            return False
+
+        res_path = self._resolve_safe_res_path(req_id)
+        if res_path is None:
+            return False
+
         action = str(req.get("action") or "")
         params = req.get("params") if isinstance(req.get("params"), dict) else {}
-        res_path = self.ipc_dir / f"{req_id}.res.json"
         self._last_activity = time.monotonic()
 
         try:
@@ -242,6 +310,7 @@ class WhistleIpcServer:
         except OSError:
             pass
         self._write_heartbeat()
+        return True
 
     def serve_forever(self) -> None:
         self.ipc_dir.mkdir(parents=True, exist_ok=True)
@@ -257,7 +326,11 @@ class WhistleIpcServer:
                 processed = False
                 try:
                     entries = sorted(
-                        (p for p in self.ipc_dir.iterdir() if p.name.endswith(".req.json")),
+                        (
+                            p
+                            for p in self.ipc_dir.iterdir()
+                            if p.name.endswith(".req.json") and p.is_file()
+                        ),
                         key=lambda p: p.stat().st_mtime_ns,
                     )
                 except OSError:
@@ -266,8 +339,8 @@ class WhistleIpcServer:
                 for req_path in entries:
                     if self._stop_event.is_set():
                         break
-                    self._process_one_request(req_path)
-                    processed = True
+                    if self._process_one_request(req_path):
+                        processed = True
 
                 now = time.monotonic()
                 if (now - last_hb) >= HEARTBEAT_INTERVAL_SEC:
@@ -332,11 +405,14 @@ def write_global_cli_config(
     models_dir: Path | None = None,
     runner_exe: Path | None = None,
     runtime_kind: str | None = None,
+    appdata_dir: Path | None = None,
 ) -> Path | None:
     """Persist ``%APPDATA%/whistle-cli/config.json`` so CLI locates Whistle from any folder."""
-    if os.environ.get("PYTEST_CURRENT_TEST"):
+    if appdata_dir is None and os.environ.get("PYTEST_CURRENT_TEST"):
         return None
-    if sys.platform == "win32":
+    if appdata_dir is not None:
+        base = Path(appdata_dir)
+    elif sys.platform == "win32":
         base = Path(os.environ.get("APPDATA") or (Path.home() / "AppData" / "Roaming"))
     elif sys.platform == "darwin":
         base = Path.home() / "Library" / "Application Support"
@@ -344,6 +420,15 @@ def write_global_cli_config(
         base = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
 
     cfg_path = base / "whistle-cli" / "config.json"
+    existing: dict[str, Any] = {}
+    if cfg_path.is_file():
+        try:
+            parsed = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
+            if isinstance(parsed, dict):
+                existing = parsed
+        except (OSError, json.JSONDecodeError):
+            pass
+
     resolved_db = Path(db_path).resolve()
     data_dir = resolved_db.parent
     frozen = bool(getattr(sys, "frozen", False))
@@ -362,15 +447,22 @@ def write_global_cli_config(
 
         models_dir = resolve_hf_cache_root(resolved_db)
 
-    payload = {
+    payload: dict[str, Any] = {
+        **existing,
         "data_dir": str(data_dir),
         "db_path": str(resolved_db),
         "models_dir": str(models_dir) if models_dir is not None else "",
         "runtime_kind": kind,
         "runner_exe": str(runner_exe),
     }
+    if kind == "frozen":
+        payload["pythonpath"] = ""
+    else:
+        src_dir = Path(__file__).resolve().parents[2]
+        if (src_dir / "audiosearch" / "__init__.py").is_file():
+            payload["pythonpath"] = str(src_dir)
     try:
-        _atomic_write_json(cfg_path, payload)
+        _atomic_write_json(cfg_path, payload, indent=2)
         return cfg_path
     except OSError:
         return None

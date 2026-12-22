@@ -12,6 +12,8 @@ import os
 import shutil
 import subprocess
 import sys
+import time
+import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
 from importlib import resources
@@ -57,6 +59,96 @@ def _norm_dir_key(p: str | Path) -> str:
     return s.rstrip("\\/").casefold() if os.name == "nt" else s.rstrip("/")
 
 
+def _safe_is_file(path: Path) -> bool:
+    try:
+        return path.is_file()
+    except OSError:
+        return False
+
+
+def _is_within_dir(candidate: Path, root: Path) -> bool:
+    try:
+        cand_norm = os.path.normcase(os.path.normpath(str(candidate.resolve())))
+        root_norm = os.path.normcase(os.path.normpath(str(root.resolve())))
+        return os.path.commonpath([cand_norm, root_norm]) == root_norm
+    except (OSError, ValueError):
+        return False
+
+
+def _is_unsafe_python_or_venv_dir(directory: Path) -> bool:
+    """Return True if ``directory`` belongs to a Python interpreter or virtualenv."""
+    try:
+        resolved = directory.resolve()
+    except OSError:
+        resolved = directory
+
+    if any(part.casefold() == ".venv" for part in resolved.parts):
+        return True
+    if _safe_is_file(resolved / "pyvenv.cfg") or _safe_is_file(resolved.parent / "pyvenv.cfg"):
+        return True
+
+    virt_env = os.environ.get("VIRTUAL_ENV", "").strip()
+    if virt_env and _is_within_dir(resolved, Path(virt_env)):
+        return True
+
+    if not getattr(sys, "frozen", False):
+        exe_parent = Path(sys.executable).resolve().parent
+        if _is_within_dir(resolved, exe_parent):
+            return True
+        prefix_p = Path(sys.prefix).resolve() if sys.prefix else None
+        base_prefix_str = getattr(sys, "base_prefix", "")
+        base_p = Path(base_prefix_str).resolve() if base_prefix_str else None
+        if prefix_p is not None and (os.name == "nt" or prefix_p != base_p):
+            if _is_within_dir(resolved, prefix_p):
+                return True
+        if base_p is not None:
+            if os.name == "nt":
+                if _is_within_dir(resolved, base_p):
+                    return True
+            else:
+                base_keys = {_norm_dir_key(base_p), _norm_dir_key(base_p / "bin")}
+                if _norm_dir_key(resolved) in base_keys:
+                    return True
+
+    return False
+
+
+def _resolve_entry_path(entry: Path) -> Path:
+    """Resolve only the parent directory so symlinked CLI launchers are not dereferenced."""
+    try:
+        return entry.parent.resolve() / entry.name
+    except OSError:
+        return entry
+
+
+def _find_external_whistle_cli() -> Path | None:
+    """Find ``whistle-cli`` on PATH, skipping any Python/virtualenv directories."""
+    first = shutil.which("whistle-cli")
+    if not first:
+        return None
+    first_p = _resolve_entry_path(Path(first))
+    if not _is_unsafe_python_or_venv_dir(first_p.parent):
+        return first_p
+
+    cli_names = ("whistle-cli.exe", "whistle-cli.cmd") if os.name == "nt" else ("whistle-cli",)
+    for raw_entry in os.environ.get("PATH", "").split(os.pathsep):
+        cleaned = raw_entry.strip().strip('"')
+        if not cleaned:
+            continue
+        entry_dir = Path(os.path.expandvars(cleaned))
+        try:
+            resolved_dir = entry_dir.resolve()
+        except OSError:
+            resolved_dir = entry_dir
+        if _is_unsafe_python_or_venv_dir(resolved_dir):
+            continue
+        for cname in cli_names:
+            cand = resolved_dir / cname
+            if _safe_is_file(cand):
+                return cand
+    return None
+
+
 def _read_bundled_skill_bytes() -> bytes:
     try:
         ref = resources.files("whistle_cli").joinpath("skill_data", "SKILL.md")
@@ -70,7 +162,7 @@ def _read_bundled_skill_bytes() -> bytes:
     here = Path(__file__).resolve()
     repo_root = here.parents[3]
     cand = repo_root / "tools" / "whistle-cli" / "whistle_cli" / "skill_data" / "SKILL.md"
-    if cand.is_file():
+    if _safe_is_file(cand):
         return cand.read_bytes()
     raise FileNotFoundError("Bundled whistle-cli SKILL.md could not be located.")
 
@@ -85,8 +177,6 @@ def _read_win32_user_path() -> tuple[str, int]:
             val, reg_type = winreg.QueryValueEx(key, "Path")
             return str(val or ""), int(reg_type)
     except FileNotFoundError:
-        return "", int(winreg.REG_EXPAND_SZ)
-    except OSError:
         return "", int(winreg.REG_EXPAND_SZ)
 
 
@@ -162,7 +252,11 @@ def ensure_dir_on_user_path(
                 changed = True
             continue
         # Drop old Whistle directory if the portable folder was moved/deleted.
-        if prev_key and ekey == prev_key and not Path(os.path.expandvars(entry)).exists():
+        if (
+            prev_key
+            and ekey == prev_key
+            and not Path(os.path.expandvars(entry.strip('"'))).exists()
+        ):
             changed = True
             continue
         cleaned.append(entry)
@@ -189,7 +283,11 @@ def detect_skill_destinations(home_dir: Path | None = None) -> list[tuple[str, P
         ("gemini", home / ".gemini", home / ".gemini" / "skills"),
     )
     for name, probe_dir, skills_root in optional_clients:
-        if probe_dir.is_dir():
+        try:
+            is_dir = probe_dir.is_dir()
+        except OSError:
+            is_dir = False
+        if is_dir:
             out.append((name, skills_root))
     return out
 
@@ -204,11 +302,14 @@ def inspect_cli_integration_status(
     """Fast (<5 ms) zero-subprocess check of whistle-cli PATH, config.json, and installed Skills."""
     home = Path(home_dir) if home_dir is not None else Path.home()
     appdata = Path(appdata_dir) if appdata_dir is not None else _default_appdata_dir()
-    resolved_db = Path(db_path).resolve()
+    try:
+        resolved_db = Path(db_path).resolve()
+    except OSError:
+        resolved_db = Path(db_path)
 
     cfg_file = appdata / "whistle-cli" / "config.json"
     cfg_data: dict[str, Any] = {}
-    if cfg_file.is_file():
+    if _safe_is_file(cfg_file):
         try:
             parsed = json.loads(cfg_file.read_text(encoding="utf-8-sig"))
             if isinstance(parsed, dict):
@@ -224,38 +325,63 @@ def inspect_cli_integration_status(
             cfg_db_matches = Path(str(cfg_data["db_path"])).resolve() == resolved_db
         except OSError:
             cfg_db_matches = False
-        runner_exists = Path(str(cfg_data["runner_exe"])).is_file()
+        runner_exists = _safe_is_file(Path(str(cfg_data["runner_exe"])))
 
     # Check both current process PATH and persistent Windows User PATH
+    is_frozen = bool(getattr(sys, "frozen", False))
     cli_names = ("whistle-cli.exe", "whistle-cli.cmd") if os.name == "nt" else ("whistle-cli",)
-    which_hit = shutil.which("whistle-cli")
-    user_path_raw, _ = read_user_path()
+    if is_frozen:
+        which_hit = shutil.which("whistle-cli")
+    else:
+        ext_hit = _find_external_whistle_cli()
+        which_hit = str(ext_hit) if ext_hit is not None else None
+
+    user_path_read_failed = False
+    try:
+        user_path_raw, _ = read_user_path()
+    except OSError:
+        user_path_raw = ""
+        user_path_read_failed = True
+
     user_path_hit: str | None = None
-    for entry in (e.strip() for e in user_path_raw.split(os.pathsep) if e.strip()):
-        entry_dir = Path(os.path.expandvars(entry.strip('"')))
+    for raw_entry in user_path_raw.split(os.pathsep):
+        cleaned = raw_entry.strip().strip('"').strip()
+        if not cleaned:
+            continue
+        expanded = os.path.expandvars(cleaned).strip().strip('"').strip()
+        if not expanded:
+            continue
+        entry_dir = Path(expanded)
+        if not is_frozen and _is_unsafe_python_or_venv_dir(entry_dir):
+            continue
         for cname in cli_names:
             cand = entry_dir / cname
-            if cand.is_file():
+            if _safe_is_file(cand):
                 user_path_hit = str(cand)
                 break
         if user_path_hit:
             break
 
     cli_exe = user_path_hit or which_hit or ""
-    cli_on_path = bool(cli_exe and Path(cli_exe).is_file())
+    cli_on_path = bool(cli_exe and _safe_is_file(Path(cli_exe)))
 
     installed_targets: list[str] = []
     for name, skills_root in detect_skill_destinations(home):
-        if (skills_root / SKILL_NAME / "SKILL.md").is_file():
+        if _safe_is_file(skills_root / SKILL_NAME / "SKILL.md"):
             installed_targets.append(name)
 
-    needs_repair = not (
+    needs_repair = user_path_read_failed or not (
         configured and cfg_db_matches and runner_exists and cli_on_path and installed_targets
     )
 
     if not needs_repair:
         targets_str = ", ".join(installed_targets)
         summary = f"当前状态：已就绪 · whistle-cli 已加入 PATH · 已部署 Skill ({targets_str})"
+    elif user_path_read_failed:
+        summary = (
+            "当前状态：无法读取系统用户 PATH（权限受限或注册表异常），"
+            "请检查环境权限后点击右侧按钮重试部署"
+        )
     elif configured and (not runner_exists or not cfg_db_matches):
         summary = "当前状态：检测到曲库或程序目录变更，点击右侧按钮一键修复路径与 Skill"
     else:
@@ -291,11 +417,13 @@ def deploy_cli_and_skills(
     data_dir = resolved_db.parent
 
     cfg_file = appdata / "whistle-cli" / "config.json"
+    existing_cfg: dict[str, Any] = {}
     prev_cli_dir = ""
-    if cfg_file.is_file():
+    if _safe_is_file(cfg_file):
         try:
             old = json.loads(cfg_file.read_text(encoding="utf-8-sig"))
             if isinstance(old, dict):
+                existing_cfg = old
                 prev_cli_dir = str(old.get("cli_bin_dir") or "")
         except (OSError, json.JSONDecodeError):
             pass
@@ -314,12 +442,12 @@ def deploy_cli_and_skills(
         gui_cand = exe_dir / ("Whistle.exe" if os.name == "nt" else "Whistle")
         runner_exe = (
             cli_cand
-            if cli_cand.is_file()
-            else (gui_cand if gui_cand.is_file() else Path(sys.executable).resolve())
+            if _safe_is_file(cli_cand)
+            else (gui_cand if _safe_is_file(gui_cand) else Path(sys.executable).resolve())
         )
         runtime_kind = "frozen"
         pythonpath_str = ""
-        if cli_cand.is_file():
+        if _safe_is_file(cli_cand):
             cli_bin_dir = exe_dir
             cli_exe_path = str(cli_cand)
         elif os.name == "nt":
@@ -361,28 +489,49 @@ def deploy_cli_and_skills(
         here = Path(__file__).resolve()
         src_dir = here.parents[2]
         repo_root = src_dir.parent
-        pythonpath_str = str(src_dir) if (src_dir / "audiosearch" / "__init__.py").is_file() else ""
+        pythonpath_str = (
+            str(src_dir) if _safe_is_file(src_dir / "audiosearch" / "__init__.py") else ""
+        )
 
         local_bin = home / ".local" / "bin"
         local_cli = local_bin / cli_bin_name
-        existing_which = shutil.which("whistle-cli")
+        existing_which = _find_external_whistle_cli()
         pkg_dir = repo_root / "tools" / "whistle-cli"
         uv_exe = shutil.which("uv")
+        allow_uv_install = home_dir is None or home.resolve() == Path.home().resolve()
 
-        if not local_cli.is_file() and not existing_which and uv_exe and pkg_dir.is_dir():
-            popen_kw: dict[str, Any] = {"capture_output": True, "text": True, "timeout": 30}
+        if (
+            allow_uv_install
+            and not _safe_is_file(local_cli)
+            and existing_which is None
+            and uv_exe
+            and pkg_dir.is_dir()
+        ):
+            popen_kw: dict[str, Any] = {
+                "capture_output": True,
+                "text": True,
+                "encoding": "utf-8",
+                "errors": "replace",
+                "timeout": 30,
+            }
             if os.name == "nt":
                 popen_kw["creationflags"] = 0x08000000  # CREATE_NO_WINDOW
-            proc = subprocess.run([uv_exe, "tool", "install", "--force", str(pkg_dir)], **popen_kw)
-            if proc.returncode == 0 and local_cli.is_file():
-                notes.append("已通过 uv 自动编译安装 whistle-cli 可执行文件")
+            try:
+                proc = subprocess.run(
+                    [uv_exe, "tool", "install", "--force", str(pkg_dir)],
+                    **popen_kw,
+                )
+                if proc.returncode == 0 and _safe_is_file(local_cli):
+                    notes.append("已通过 uv 自动编译安装 whistle-cli 可执行文件")
+            except (OSError, subprocess.SubprocessError):
+                pass
 
-        if local_cli.is_file():
+        if _safe_is_file(local_cli):
             cli_bin_dir = local_bin
             cli_exe_path = str(local_cli)
-        elif existing_which:
-            cli_exe_path = str(Path(existing_which).resolve())
-            cli_bin_dir = Path(cli_exe_path).parent
+        elif existing_which is not None:
+            cli_exe_path = str(existing_which)
+            cli_bin_dir = existing_which.parent
         else:
             # Pure fallback shim if neither frozen nor uv is available
             local_bin.mkdir(parents=True, exist_ok=True)
@@ -422,6 +571,7 @@ def deploy_cli_and_skills(
     )
 
     cfg_payload = {
+        **existing_cfg,
         "data_dir": str(data_dir),
         "db_path": str(resolved_db),
         "models_dir": str(models_dir) if models_dir is not None else "",
@@ -431,9 +581,20 @@ def deploy_cli_and_skills(
         "cli_bin_dir": str(cli_bin_dir),
     }
     cfg_file.parent.mkdir(parents=True, exist_ok=True)
-    tmp_cfg = cfg_file.with_suffix(".json.tmp")
-    tmp_cfg.write_text(json.dumps(cfg_payload, indent=2, ensure_ascii=False), encoding="utf-8")
-    os.replace(tmp_cfg, cfg_file)
+    tmp_cfg = cfg_file.with_name(f".{cfg_file.name}.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp")
+    try:
+        tmp_cfg.write_text(json.dumps(cfg_payload, indent=2, ensure_ascii=False), encoding="utf-8")
+        for attempt in range(6):
+            try:
+                os.replace(tmp_cfg, cfg_file)
+                break
+            except PermissionError:
+                if os.name != "nt" or attempt == 5:
+                    raise
+                time.sleep(0.02 * (attempt + 1))
+    except Exception:
+        tmp_cfg.unlink(missing_ok=True)
+        raise
 
     skill_bytes = _read_bundled_skill_bytes()
     installed_skills: list[tuple[str, Path]] = []

@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import ctypes
 import os
+import shutil
 import sys
 from importlib import resources
 from pathlib import Path
 
-from whistle_cli.ipc_client import write_saved_config
+from whistle_cli.ipc_client import read_saved_config, write_saved_config
 
 SKILL_NAME = "whistle-cli"
 SKILL_TARGETS = ("agents", "antigravity", "claude", "codex", "cursor", "gemini")
@@ -138,6 +139,152 @@ def configure_whistle(
     return cfg_file
 
 
+def _norm_dir_key(p: str | Path) -> str:
+    s = os.path.normpath(os.path.expandvars(str(p).strip().strip('"')))
+    return s.rstrip("\\/").casefold() if os.name == "nt" else s.rstrip("/")
+
+
+def _is_within_dir(candidate: Path, root: Path) -> bool:
+    try:
+        cand_norm = os.path.normcase(os.path.normpath(str(candidate.resolve())))
+        root_norm = os.path.normcase(os.path.normpath(str(root.resolve())))
+        return os.path.commonpath([cand_norm, root_norm]) == root_norm
+    except (OSError, ValueError):
+        return False
+
+
+def _is_unsafe_python_or_venv_dir(directory: Path) -> bool:
+    """Return True if ``directory`` belongs to a Python interpreter or virtualenv."""
+    try:
+        resolved = directory.resolve()
+    except OSError:
+        resolved = directory
+
+    if any(part.casefold() == ".venv" for part in resolved.parts):
+        return True
+    try:
+        if (resolved / "pyvenv.cfg").is_file() or (resolved.parent / "pyvenv.cfg").is_file():
+            return True
+    except OSError:
+        pass
+
+    virt_env = os.environ.get("VIRTUAL_ENV", "").strip()
+    if virt_env and _is_within_dir(resolved, Path(virt_env)):
+        return True
+
+    if not getattr(sys, "frozen", False):
+        exe_parent = Path(sys.executable).resolve().parent
+        if _is_within_dir(resolved, exe_parent):
+            return True
+        prefix_p = Path(sys.prefix).resolve() if sys.prefix else None
+        base_prefix_str = getattr(sys, "base_prefix", "")
+        base_p = Path(base_prefix_str).resolve() if base_prefix_str else None
+        if prefix_p is not None and (os.name == "nt" or prefix_p != base_p):
+            if _is_within_dir(resolved, prefix_p):
+                return True
+        if base_p is not None:
+            if os.name == "nt":
+                if _is_within_dir(resolved, base_p):
+                    return True
+            else:
+                base_keys = {_norm_dir_key(base_p), _norm_dir_key(base_p / "bin")}
+                if _norm_dir_key(resolved) in base_keys:
+                    return True
+
+    return False
+
+
+def _resolve_entry_path(entry: Path) -> Path:
+    """Resolve only the parent directory so symlinked CLI launchers are not dereferenced."""
+    try:
+        return entry.parent.resolve() / entry.name
+    except OSError:
+        return entry
+
+
+def _find_external_whistle_cli() -> Path | None:
+    """Find ``whistle-cli`` on PATH, skipping any Python/virtualenv directories."""
+    first = shutil.which("whistle-cli")
+    if not first:
+        return None
+    first_p = _resolve_entry_path(Path(first))
+    if not _is_unsafe_python_or_venv_dir(first_p.parent):
+        return first_p
+
+    cli_names = ("whistle-cli.exe", "whistle-cli.cmd") if os.name == "nt" else ("whistle-cli",)
+    for raw_entry in os.environ.get("PATH", "").split(os.pathsep):
+        cleaned = raw_entry.strip().strip('"')
+        if not cleaned:
+            continue
+        entry_dir = Path(os.path.expandvars(cleaned))
+        try:
+            resolved_dir = entry_dir.resolve()
+        except OSError:
+            resolved_dir = entry_dir
+        if _is_unsafe_python_or_venv_dir(resolved_dir):
+            continue
+        for cname in cli_names:
+            cand = resolved_dir / cname
+            try:
+                if cand.is_file():
+                    return cand
+            except OSError:
+                continue
+    return None
+
+
+def _resolve_setup_cli_dir(
+    *,
+    home: Path,
+    portable_runner: Path | None = None,
+) -> Path | None:
+    """Locate the standalone ``whistle-cli`` bin directory safe to add to User PATH."""
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+
+    cli_names = ("whistle-cli.exe", "whistle-cli.cmd") if os.name == "nt" else ("whistle-cli",)
+    cli_names_cf = {n.casefold() for n in cli_names}
+
+    # 1. If launched directly via an external whistle-cli binary outside Python/.venv
+    argv0 = sys.argv[0] if sys.argv else ""
+    if argv0:
+        try:
+            argv_p = Path(argv0).expanduser()
+            if argv_p.name.casefold() in cli_names_cf and argv_p.is_file():
+                argv_dir = argv_p.parent.resolve()
+                if not _is_unsafe_python_or_venv_dir(argv_dir):
+                    return argv_dir
+        except OSError:
+            pass
+
+    # 2. Standard `uv tool install` target (~/.local/bin) when whistle-cli is present
+    local_bin = home / ".local" / "bin"
+    if not _is_unsafe_python_or_venv_dir(local_bin):
+        for cname in cli_names:
+            try:
+                if (local_bin / cname).is_file():
+                    return local_bin.resolve()
+            except OSError:
+                continue
+
+    # 3. External whistle-cli on PATH (excluding .venv / sys.prefix / Python dirs)
+    ext_cli = _find_external_whistle_cli()
+    if ext_cli is not None:
+        return ext_cli.parent
+
+    # 4. Portable frozen runner discovered by configure_whistle (e.g. --dir D:\Whistle)
+    if portable_runner is not None:
+        try:
+            if portable_runner.is_file():
+                pdir = portable_runner.parent.resolve()
+                if not _is_unsafe_python_or_venv_dir(pdir):
+                    return pdir
+        except OSError:
+            pass
+
+    return None
+
+
 def _add_dir_to_win32_user_path(target_dir: Path) -> bool:
     if sys.platform != "win32":
         return False
@@ -149,7 +296,7 @@ def _add_dir_to_win32_user_path(target_dir: Path) -> bool:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment", 0, winreg.KEY_READ) as key:
             raw_val, reg_type = winreg.QueryValueEx(key, "Path")
             raw_path = str(raw_val or "")
-    except OSError:
+    except FileNotFoundError:
         raw_path, reg_type = "", int(winreg.REG_EXPAND_SZ)
 
     entries = [e.strip() for e in raw_path.split(";") if e.strip()]
@@ -191,13 +338,24 @@ def setup_all(
         whistle_dir = str(Path(sys.executable).resolve().parent)
     configure_whistle(whistle_dir=whistle_dir, db_path=db_path, models_dir=models_dir)
 
-    cli_dir = Path(sys.executable).resolve().parent
-    if _add_dir_to_win32_user_path(cli_dir):
-        print(f"user PATH added : {cli_dir}")
-    else:
-        print(f"user PATH ok    : {cli_dir}")
+    saved_cfg = read_saved_config() or {}
+    portable_runner: Path | None = None
+    if saved_cfg.get("runtime_kind") == "frozen" and saved_cfg.get("runner_exe"):
+        portable_runner = Path(str(saved_cfg["runner_exe"]))
 
     home = Path.home()
+    cli_dir = _resolve_setup_cli_dir(home=home, portable_runner=portable_runner)
+    if cli_dir is not None:
+        if _add_dir_to_win32_user_path(cli_dir):
+            print(f"user PATH added : {cli_dir}")
+        else:
+            print(f"user PATH ok    : {cli_dir}")
+        write_saved_config({"cli_bin_dir": str(cli_dir)})
+    else:
+        print(
+            "user PATH skip  : no standalone whistle-cli found outside Python/.venv; "
+            "run `uv tool install --force ./tools/whistle-cli` or deploy from Whistle Settings."
+        )
     skill_bytes = resources.files("whistle_cli").joinpath("skill_data", "SKILL.md").read_bytes()
     auto_targets = [
         ("agents", True, home / ".agents" / "skills"),
