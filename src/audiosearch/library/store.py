@@ -342,11 +342,18 @@ class LibraryStore:
         self._local.tx_depth = depth + 1
         try:
             yield conn
-        except BaseException:
-            self._local.tx_depth = depth
             if depth == 0:
                 if conn.in_transaction:
-                    conn.rollback()
+                    conn.commit()
+            else:
+                conn.execute(f"RELEASE SAVEPOINT {sp_name}")
+        except BaseException:
+            if depth == 0:
+                if conn.in_transaction:
+                    try:
+                        conn.rollback()
+                    except sqlite3.Error:
+                        pass
             else:
                 try:
                     conn.execute(f"ROLLBACK TO SAVEPOINT {sp_name}")
@@ -354,13 +361,8 @@ class LibraryStore:
                 except sqlite3.Error:
                     pass
             raise
-        else:
+        finally:
             self._local.tx_depth = depth
-            if depth == 0:
-                if conn.in_transaction:
-                    conn.commit()
-            else:
-                conn.execute(f"RELEASE SAVEPOINT {sp_name}")
 
     def interrupt_thread(self, thread_id: int | None) -> bool:
         """Safely interrupt tracked SQLite connection(s) owned by ``thread_id``."""
@@ -2041,6 +2043,29 @@ class LibraryStore:
         )
         return [(str(r["field"]), str(r["value"]), str(r["source"]), int(r["dirty"])) for r in rows]
 
+    def get_metadata_field_rows_batch(
+        self, file_ids: list[int]
+    ) -> dict[int, list[tuple[str, str, str, int]]]:
+        """Fetch ``metadata_fields`` rows for many ``file_ids`` in chunked batch queries."""
+        unique_ids = list(dict.fromkeys(int(fid) for fid in file_ids))
+        out: dict[int, list[tuple[str, str, str, int]]] = {fid: [] for fid in unique_ids}
+        if not unique_ids:
+            return out
+        conn = self._conn()
+        for i in range(0, len(unique_ids), 500):
+            chunk = unique_ids[i : i + 500]
+            ph = ",".join("?" for _ in chunk)
+            rows = conn.execute(
+                f"SELECT file_id, field, value, source, dirty FROM metadata_fields "
+                f"WHERE file_id IN ({ph}) ORDER BY file_id, field",
+                chunk,
+            ).fetchall()
+            for r in rows:
+                out[int(r["file_id"])].append(
+                    (str(r["field"]), str(r["value"]), str(r["source"]), int(r["dirty"]))
+                )
+        return out
+
     def get_canonical_metadata(self, file_id: int) -> dict[str, tuple[str, str, bool]]:
         rec = self.get_file(int(file_id))
         if rec is None:
@@ -2797,10 +2822,30 @@ class LibraryStore:
         fid = int(file_id)
         now = time.time()
         with self.transaction() as conn:
+            del_conds: list[str] = ["source = 'embedded'"]
+            del_params: list[Any] = [fid]
+            if not preserve_existing_dirty:
+                if clear_dirty_fields is None:
+                    del_conds.append("dirty = 1")
+                else:
+                    fields_to_clear = [
+                        str(f) for f in clear_dirty_fields if str(f) in FIELD_SPEC_MAP
+                    ]
+                    if fields_to_clear:
+                        ph_clr = ",".join("?" for _ in fields_to_clear)
+                        del_conds.append(f"(dirty = 1 AND field IN ({ph_clr}))")
+                        del_params.extend(fields_to_clear)
+            if not keep_dirty or preserve_existing_dirty:
+                ph_edit = ",".join("?" for _ in EDITABLE_FIELD_KEYS)
+                del_conds.append(f"(dirty = 0 AND field IN ({ph_edit}))")
+                del_params.extend(EDITABLE_FIELD_KEYS)
+            # Execute DELETE before any SELECT so SQLite acquires the RESERVED write lock
+            # immediately (honoring busy_timeout instead of failing on SHARED->RESERVED upgrade).
             conn.execute(
-                "DELETE FROM metadata_fields WHERE file_id = ? AND source = 'embedded'",
-                (fid,),
+                f"DELETE FROM metadata_fields WHERE file_id = ? AND ({' OR '.join(del_conds)})",
+                del_params,
             )
+
             existing_dirty: dict[str, str] = {}
             if preserve_existing_dirty:
                 existing_dirty = {
@@ -2811,48 +2856,40 @@ class LibraryStore:
                         (fid,),
                     ).fetchall()
                 }
-            elif clear_dirty_fields is None:
-                conn.execute(
-                    "DELETE FROM metadata_fields WHERE file_id = ? AND dirty = 1",
-                    (fid,),
-                )
-            else:
-                fields_to_clear = [
-                    str(f) for f in clear_dirty_fields if str(f) in FIELD_SPEC_MAP
-                ]
-                if fields_to_clear:
-                    placeholders = ",".join("?" for _ in fields_to_clear)
-                    conn.execute(
-                        f"DELETE FROM metadata_fields "
-                        f"WHERE file_id = ? AND dirty = 1 AND field IN ({placeholders})",
-                        [fid, *fields_to_clear],
-                    )
-            if not keep_dirty or preserve_existing_dirty:
-                placeholders = ",".join("?" for _ in EDITABLE_FIELD_KEYS)
-                conn.execute(
-                    f"DELETE FROM metadata_fields "
-                    f"WHERE file_id = ? AND dirty = 0 AND field IN ({placeholders})",
-                    [fid, *EDITABLE_FIELD_KEYS],
-                )
+
             if embedded_fields:
-                conn.executemany(
-                    """
-                    INSERT INTO metadata_fields(file_id, field, value, source, dirty, updated_at)
-                    VALUES (?, ?, ?, 'embedded', 0, ?)
-                    ON CONFLICT(file_id, field) DO UPDATE SET
-                        value = CASE
-                            WHEN metadata_fields.dirty = 0 THEN excluded.value
-                            ELSE metadata_fields.value
-                        END,
-                        source = CASE
-                            WHEN metadata_fields.dirty = 0 THEN 'embedded'
-                            ELSE metadata_fields.source
-                        END,
-                        updated_at = excluded.updated_at
-                    """,
-                    [(fid, fname, fval, now) for fname, fval in embedded_fields],
-                )
+                dedup_emb: dict[str, str] = {}
+                for fname, fval in embedded_fields:
+                    dedup_emb[fname] = fval
+                emb_items = list(dedup_emb.items())
+                for i in range(0, len(emb_items), 100):
+                    chunk = emb_items[i : i + 100]
+                    vals_sql = ",".join("(?, ?, ?, 'embedded', 0, ?)" for _ in chunk)
+                    flat: list[Any] = []
+                    for fname, fval in chunk:
+                        flat.extend((fid, fname, fval, now))
+                    conn.execute(
+                        f"""
+                        INSERT INTO metadata_fields(
+                            file_id, field, value, source, dirty, updated_at
+                        )
+                        VALUES {vals_sql}
+                        ON CONFLICT(file_id, field) DO UPDATE SET
+                            value = CASE
+                                WHEN metadata_fields.dirty = 0 THEN excluded.value
+                                ELSE metadata_fields.value
+                            END,
+                            source = CASE
+                                WHEN metadata_fields.dirty = 0 THEN 'embedded'
+                                ELSE metadata_fields.source
+                            END,
+                            updated_at = excluded.updated_at
+                        """,
+                        flat,
+                    )
+
             if keep_dirty and canonical_values:
+                dirty_batch: list[tuple[str, str]] = []
                 for ck, cv in canonical_values.items():
                     if ck not in FIELD_SPEC_MAP:
                         continue
@@ -2860,25 +2897,74 @@ class LibraryStore:
                         if existing_dirty[ck] != cv and conflicts_out is not None:
                             conflicts_out.append(ck)
                         continue
+                    dirty_batch.append((ck, cv))
+                if dirty_batch:
+                    vals_sql = ",".join("(?, ?, ?, 'user', 1, ?)" for _ in dirty_batch)
+                    flat_d: list[Any] = []
+                    for ck, cv in dirty_batch:
+                        flat_d.extend((fid, ck, cv, now))
                     conn.execute(
-                        """
+                        f"""
                         INSERT INTO metadata_fields(
                             file_id, field, value, source, dirty, updated_at
                         )
-                        VALUES (?, ?, ?, 'user', 1, ?)
+                        VALUES {vals_sql}
                         ON CONFLICT(file_id, field) DO UPDATE SET
                             value = excluded.value,
                             source = excluded.source,
                             dirty = excluded.dirty,
                             updated_at = excluded.updated_at
                         """,
-                        (fid, ck, cv, now),
+                        flat_d,
                     )
-            conn.execute(
-                "UPDATE files SET size_bytes = ?, mtime_ns = ?, bext_json = ?, ixml_json = ?, "
-                "indexed_at = ? WHERE id = ?",
-                (int(size_bytes), int(mtime_ns), bext_json, ixml_json, now, fid),
-            )
+
+            row = conn.execute(
+                "SELECT f.*, r.path AS root_path, r.label AS root_label, "
+                "r.is_online AS root_online "
+                "FROM files f JOIN roots r ON r.id = f.root_id WHERE f.id = ?",
+                (fid,),
+            ).fetchone()
+            if row is not None:
+                raw_rows = conn.execute(
+                    "SELECT field, value, source, dirty FROM metadata_fields WHERE file_id = ?",
+                    (fid,),
+                ).fetchall()
+                raw_list = [
+                    (str(r["field"]), str(r["value"]), str(r["source"]), int(r["dirty"]))
+                    for r in raw_rows
+                ]
+                rec = _row_to_file(row)
+                canonical = extract_canonical_from_raw(
+                    rec, raw_list, allow_record_fallback=False
+                )
+                rel_parts = str(row["rel_path"]).split("/")
+                pkg_fb = rel_parts[0] if len(rel_parts) > 1 else str(row["root_label"])
+                desc, pkg, emb_text = compute_file_summary_columns(
+                    canonical, raw_list, fallback_package=pkg_fb
+                )
+                if fallback_package and not str(pkg or "").strip():
+                    pkg = fallback_package
+                conn.execute(
+                    "UPDATE files SET size_bytes = ?, mtime_ns = ?, bext_json = ?, ixml_json = ?, "
+                    "indexed_at = ?, description = ?, package = ?, embedded_text = ? WHERE id = ?",
+                    (
+                        int(size_bytes),
+                        int(mtime_ns),
+                        bext_json,
+                        ixml_json,
+                        now,
+                        desc,
+                        pkg,
+                        emb_text,
+                        fid,
+                    ),
+                )
+            else:
+                conn.execute(
+                    "UPDATE files SET size_bytes = ?, mtime_ns = ?, bext_json = ?, ixml_json = ?, "
+                    "indexed_at = ? WHERE id = ?",
+                    (int(size_bytes), int(mtime_ns), bext_json, ixml_json, now, fid),
+                )
             conn.execute(
                 "UPDATE waveform_cache SET mtime_ns = ? WHERE file_id = ?",
                 (int(mtime_ns), fid),
@@ -2887,11 +2973,6 @@ class LibraryStore:
                 "UPDATE waveform_thumbs SET mtime_ns = ? WHERE file_id = ?",
                 (int(mtime_ns), fid),
             )
-            self._refresh_file_summary_conn(conn, fid)
-            if fallback_package:
-                row = conn.execute("SELECT package FROM files WHERE id = ?", (fid,)).fetchone()
-                if row is not None and not str(row["package"] or "").strip():
-                    conn.execute("UPDATE files SET package = ? WHERE id = ?", (fallback_package, fid))
         self.bump_index_version()
 
     # -- waveform cache ----------------------------------------------------

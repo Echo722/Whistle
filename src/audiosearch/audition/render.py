@@ -22,21 +22,43 @@ _HIGH_BIT_SUBTYPES = frozenset(
 )
 
 
+def _utf16_code_units(text: str) -> int:
+    """Return UTF-16 code-unit length (NTFS filename component length metric)."""
+    return sum(2 if ord(ch) > 0xFFFF else 1 for ch in text)
+
+
+def _truncate_utf16(text: str, max_units: int) -> str:
+    """Truncate ``text`` at whole code-point boundaries within ``max_units`` UTF-16 units."""
+    if max_units <= 0 or not text:
+        return ""
+    used = 0
+    chars: list[str] = []
+    for ch in text:
+        cost = 2 if ord(ch) > 0xFFFF else 1
+        if used + cost > max_units:
+            break
+        chars.append(ch)
+        used += cost
+    return "".join(chars)
+
+
 def _fit_target_filename(stem: str, suffix_tail: str) -> str:
     """Trim ``stem`` so ``stem + suffix_tail`` stays safely under filesystem limits."""
-    max_stem = max(1, _MAX_TARGET_NAME_CHARS - len(suffix_tail))
-    fitted = stem[:max_stem].rstrip(" .") if len(stem) > max_stem else stem
+    suffix_units = _utf16_code_units(suffix_tail)
+    max_stem_units = max(1, _MAX_TARGET_NAME_CHARS - suffix_units)
+    if _utf16_code_units(stem) > max_stem_units:
+        fitted = _truncate_utf16(stem, max_stem_units).rstrip(" .")
+    else:
+        fitted = stem
     if not fitted:
-        fitted = "clip"
-    name = f"{fitted}{suffix_tail}"
+        fitted = _truncate_utf16("clip", max_stem_units) or "c"
     if os.name != "nt":
         suffix_bytes = len(suffix_tail.encode("utf-8", errors="surrogateescape"))
         budget = max(1, _MAX_TARGET_NAME_CHARS - suffix_bytes)
-        while len(fitted.encode("utf-8", errors="surrogateescape")) > budget and len(fitted) > 1:
+        while fitted and len(fitted.encode("utf-8", errors="surrogateescape")) > budget:
             fitted = fitted[:-1]
-        fitted = fitted.rstrip(" .") or "clip"
-        name = f"{fitted}{suffix_tail}"
-    return name
+        fitted = fitted.rstrip(" .") or (_truncate_utf16("clip", budget) or "c")
+    return f"{fitted}{suffix_tail}"
 
 
 def render_range(

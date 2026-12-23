@@ -32,6 +32,7 @@ from audiosearch.catalog.embedded import (
     BEXT_FIXED_BYTES,
     MAX_METADATA_CHUNK_BYTES,
     EmbeddedStatus,
+    parse_embedded_stream,
     parse_ixml_bytes_safe,
     read_embedded_metadata,
 )
@@ -41,7 +42,7 @@ from audiosearch.library.metadata_fields import (
     extract_canonical_from_raw,
 )
 from audiosearch.library.scanner import _read_non_wav_tags
-from audiosearch.library.store import LibraryStore, safe_path_exists
+from audiosearch.library.store import LibraryStore
 
 SUPPORTED_WRITE_EXTS = frozenset({"wav", "mp3", "flac", "ogg", "opus", "aif", "aiff"})
 _COPY_BUF_BYTES = 1024 * 1024
@@ -49,9 +50,74 @@ _MPEG_WALK_BUF_BYTES = 256 * 1024
 _RIFF_MAX_PAYLOAD = 0xFFFFFFF0
 _WIN_REPLACE_BACKOFFS = (0.02, 0.04, 0.06, 0.08, 0.10)
 _BATCH_LOCK_FILENAME = "write.lock"
+_PLAN_FILENAME = "plan.json"
 _OGG_AUDIO_HASH_VERSION = 2
+_O_BINARY = getattr(os, "O_BINARY", 0)
 _ACTIVE_WRITE_BATCHES_LOCK = threading.Lock()
 _ACTIVE_WRITE_BATCHES: set[str] = set()
+
+
+def _read_small_bytes_fast(
+    path: Path, max_bytes: int = _COPY_BUF_BYTES
+) -> tuple[bytes | None, os.stat_result]:
+    """Single-open fast read for files ``<= max_bytes`` using raw OS descriptors."""
+    fd = os.open(str(path), os.O_RDONLY | _O_BINARY)
+    try:
+        st = os.fstat(fd)
+        size = st.st_size
+        if size > max_bytes:
+            return None, st
+        if size == 0:
+            return b"", st
+        chunks: list[bytes] = []
+        rem = size
+        while rem > 0:
+            buf = os.read(fd, rem)
+            if not buf:
+                break
+            chunks.append(buf)
+            rem -= len(buf)
+        raw = chunks[0] if len(chunks) == 1 else b"".join(chunks)
+        return raw, st
+    finally:
+        os.close(fd)
+
+
+def _read_json_file_fast(path: Path) -> Any:
+    """Read and parse a UTF-8 JSON file with minimal OS syscalls."""
+    fd = os.open(str(path), os.O_RDONLY | _O_BINARY)
+    try:
+        first = os.read(fd, 1_048_576)
+        if len(first) < 1_048_576:
+            raw = first
+        else:
+            parts = [first]
+            while True:
+                buf = os.read(fd, 1_048_576)
+                if not buf:
+                    break
+                parts.append(buf)
+            raw = b"".join(parts)
+    finally:
+        os.close(fd)
+    return json.loads(raw.decode("utf-8"))
+
+
+def _write_bytes_fsync_fast(path: Path, data: bytes | bytearray) -> None:
+    """Write ``data`` to ``path`` via raw OS fd with ``os.fsync`` in minimal syscalls."""
+    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | _O_BINARY, 0o666)
+    try:
+        mv = memoryview(data)
+        total = len(mv)
+        written = 0
+        while written < total:
+            n = os.write(fd, mv[written:])
+            if n <= 0:
+                raise OSError("short write while persisting file")
+            written += n
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
 
 def _lock_fd_nonblocking(fd: int) -> None:
@@ -116,8 +182,6 @@ def _release_batch_file_lock(fd: int, lock_path: Path, *, unlink: bool = True) -
 
 def _is_batch_file_lock_held(batch_dir: Path) -> bool:
     lock_path = batch_dir / _BATCH_LOCK_FILENAME
-    if not safe_path_exists(lock_path):
-        return False
     try:
         fd = os.open(str(lock_path), os.O_RDWR)
     except FileNotFoundError:
@@ -148,36 +212,152 @@ def is_write_batch_active(batch_id: str, backup_dir: str | Path) -> bool:
     return _is_batch_file_lock_held(Path(backup_dir))
 
 
-def _inspect_pending_manifest_recoverable(batch_id: str, batch_dir: Path) -> bool:
-    """Return True if an interrupted ``pending`` batch has valid manifest & backup entries."""
-    if not str(batch_dir or "").strip():
-        return False
-    manifest_path = batch_dir / "manifest.json"
-    if not safe_path_exists(manifest_path):
+def _planned_item_confirmed_untouched(pitem: dict[str, Any], path: Path) -> bool:
+    """Return True only when ``path`` still matches its pre-write ``(size, mtime_ns)`` exactly."""
+    sz_before = pitem.get("file_size_before")
+    mt_before = pitem.get("file_mtime_ns_before")
+    if sz_before is None or mt_before is None or not str(path or "").strip():
         return False
     try:
-        if not manifest_path.is_file():
-            return False
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except Exception:
+        st = path.stat()
+    except OSError:
         return False
-    if not isinstance(manifest, dict) or str(manifest.get("batch_id", "")) != batch_id:
+    return int(st.st_size) == int(sz_before) and int(st.st_mtime_ns) == int(mt_before)
+
+
+def _read_json_dict_if_matches_batch(path: Path, batch_id: str) -> dict[str, Any] | None:
+    try:
+        raw = _read_json_file_fast(path)
+    except Exception:
+        return None
+    if isinstance(raw, dict) and str(raw.get("batch_id", "")) == batch_id:
+        return raw
+    return None
+
+
+def _load_batch_plan_and_manifest(
+    batch_id: str, batch_dir: Path
+) -> tuple[dict[str, Any] | None, list[dict[str, Any]], bool]:
+    """Load ``manifest.json`` and/or WAL ``plan.json`` for ``batch_id``.
+
+    Returns ``(manifest_dict_or_none, merged_planned_list, has_manifest_or_plan)``.
+    ``manifest.json`` entries/planned states override ``plan.json`` when both exist.
+    """
+    manifest = _read_json_dict_if_matches_batch(batch_dir / "manifest.json", batch_id)
+    plan_data = _read_json_dict_if_matches_batch(batch_dir / _PLAN_FILENAME, batch_id)
+
+    if manifest is None and plan_data is None:
+        return None, [], False
+
+    merged_by_fid: dict[int, dict[str, Any]] = {}
+    ordered_fids: list[int] = []
+    for src in (plan_data, manifest):
+        if src is None:
+            continue
+        raw_planned = src.get("planned")
+        if not isinstance(raw_planned, list):
+            continue
+        for pitem in raw_planned:
+            if not isinstance(pitem, dict):
+                continue
+            try:
+                fid = int(pitem["file_id"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if fid not in merged_by_fid:
+                ordered_fids.append(fid)
+                merged_by_fid[fid] = dict(pitem)
+            else:
+                merged_by_fid[fid].update(pitem)
+    merged_planned = [merged_by_fid[fid] for fid in ordered_fids]
+    if manifest is None:
+        assert plan_data is not None
+        manifest = {
+            "batch_id": batch_id,
+            "created_at": plan_data.get("created_at", 0.0),
+            "planned": merged_planned,
+            "entries": [],
+        }
+    return manifest, merged_planned, True
+
+
+def _inspect_pending_manifest_recoverable(batch_id: str, batch_dir: Path) -> bool:
+    """Return True if an interrupted ``pending`` batch has valid manifest/plan & backups."""
+    if not str(batch_dir or "").strip():
+        return False
+    manifest, merged_planned, has_meta = _load_batch_plan_and_manifest(batch_id, batch_dir)
+    if not has_meta or manifest is None:
         return False
     entries = manifest.get("entries")
-    if not isinstance(entries, list) or not entries:
+    if not isinstance(entries, list):
         return False
+
+    recorded_backup_files: set[str] = set()
+    recorded_file_ids: set[int] = set()
     for entry in entries:
-        if not isinstance(entry, dict) or entry.get("reverted"):
+        if not isinstance(entry, dict):
             continue
+        if "file_id" in entry:
+            try:
+                recorded_file_ids.add(int(entry["file_id"]))
+            except (TypeError, ValueError):
+                pass
         backup_name = str(entry.get("backup_file") or "").strip()
-        if not backup_name or Path(backup_name).name != backup_name:
+        if backup_name and Path(backup_name).name == backup_name:
+            recorded_backup_files.add(backup_name)
+        if entry.get("reverted"):
             continue
-        backup_path = batch_dir / backup_name
+        if backup_name and Path(backup_name).name == backup_name:
+            try:
+                if stat.S_ISREG((batch_dir / backup_name).stat().st_mode):
+                    return True
+            except OSError:
+                continue
+
+    # Check for unrecorded per-file backups in batch_dir (e.g. manifest flush hit ENOSPC).
+    try:
+        with os.scandir(batch_dir) as it:
+            for d_entry in it:
+                name = d_entry.name
+                if not name.lower().endswith(".json"):
+                    continue
+                if name in ("manifest.json", _PLAN_FILENAME) or name.startswith("."):
+                    continue
+                if name in recorded_backup_files:
+                    continue
+                try:
+                    if not d_entry.is_file(follow_symlinks=False):
+                        continue
+                    brec = _read_json_file_fast(Path(d_entry.path))
+                except Exception:
+                    return True
+                if not isinstance(brec, dict):
+                    continue
+                fid_raw = brec.get("file_id")
+                if fid_raw is not None:
+                    try:
+                        if int(fid_raw) in recorded_file_ids:
+                            continue
+                    except (TypeError, ValueError):
+                        pass
+                if "payload" in brec and "audio_sha256" in brec:
+                    return True
+    except OSError:
+        pass
+
+    # Also treat as recoverable/needing reconciliation if any planned target changed on disk.
+    for pitem in merged_planned:
+        if str(pitem.get("state") or "") == "aborted_untouched":
+            continue
         try:
-            if safe_path_exists(backup_path) and backup_path.is_file():
-                return True
-        except OSError:
+            fid = int(pitem["file_id"])
+        except (KeyError, TypeError, ValueError):
             continue
+        if fid in recorded_file_ids:
+            continue
+        raw_p = str(pitem.get("path") or "").strip()
+        if not raw_p or not _planned_item_confirmed_untouched(pitem, Path(raw_p)):
+            return True
     return False
 
 
@@ -320,6 +500,9 @@ class FileWritePreview:
     target_values: dict[str, str]
     audio_sha256: str
     dirty_updates: dict[str, str] = field(default_factory=dict)
+    file_size_before: int | None = None
+    file_mtime_ns_before: int | None = None
+    before_canonical: dict[str, str] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -379,9 +562,30 @@ def _stream_hash(stream: BinaryIO, start: int, length: int) -> str:
     return h.hexdigest()
 
 
+def _hash_wav_data_from_bytes(raw: bytes, filename: str) -> str:
+    size_total = len(raw)
+    if size_total < 12 or raw[:4] != b"RIFF" or raw[8:12] != b"WAVE":
+        raise ValueError(f"仅支持标准 RIFF/WAVE 文件写回与校验：{filename}")
+    mv = memoryview(raw)
+    pos = 12
+    while pos + 8 <= size_total:
+        cid = raw[pos : pos + 4]
+        csize = struct.unpack_from("<I", raw, pos + 4)[0]
+        body_start = pos + 8
+        if cid == b"data":
+            if csize == 0xFFFFFFFF or body_start + csize > size_total:
+                raise ValueError("WAV data chunk 长度无效或被截断")
+            return hashlib.sha256(mv[body_start : body_start + csize]).hexdigest()
+        pos = body_start + csize + (csize & 1)
+    raise ValueError(f"未找到 WAV data chunk：{filename}")
+
+
 def hash_wav_data_chunk(path: Path) -> str:
     """Compute SHA-256 of the exact RIFF/WAVE ``data`` chunk payload."""
-    size_total = path.stat().st_size
+    raw, st = _read_small_bytes_fast(path, _COPY_BUF_BYTES)
+    if raw is not None:
+        return _hash_wav_data_from_bytes(raw, path.name)
+    size_total = st.st_size
     with path.open("rb") as fh:
         hdr = fh.read(12)
         if len(hdr) < 12 or hdr[:4] != b"RIFF" or hdr[8:12] != b"WAVE":
@@ -830,6 +1034,22 @@ def compute_audio_hash(
     raise ValueError(f"不支持写回的文件格式：.{ext_low}")
 
 
+def _wav_fast_hash_enabled() -> bool:
+    return (
+        hash_wav_data_chunk is _DEFAULT_HASH_WAV_DATA_CHUNK
+        and compute_audio_hash is _DEFAULT_COMPUTE_AUDIO_HASH
+    )
+
+
+def _wav_fast_meta_enabled() -> bool:
+    return read_embedded_metadata is _DEFAULT_READ_EMBEDDED_METADATA
+
+
+_DEFAULT_HASH_WAV_DATA_CHUNK = hash_wav_data_chunk
+_DEFAULT_COMPUTE_AUDIO_HASH = compute_audio_hash
+_DEFAULT_READ_EMBEDDED_METADATA = read_embedded_metadata
+
+
 # --------------------------------------------------------------------------- WAV chunk helpers
 def _utf8_prefix(text: str, max_bytes: int) -> bytes:
     raw = text.encode("utf-8", errors="replace")
@@ -850,27 +1070,53 @@ def _pad_chunk_slot(chunk_id: bytes, body: bytes) -> bytes:
     return chunk_id + struct.pack("<I", len(body)) + body + pad
 
 
-def _walk_riff_chunks(path: Path) -> list[tuple[bytes, int, int]]:
-    file_size = path.stat().st_size
-    with path.open("rb") as fh:
-        hdr = fh.read(12)
-        if len(hdr) < 12 or hdr[:4] != b"RIFF" or hdr[8:12] != b"WAVE":
-            raise ValueError(f"仅支持标准 RIFF/WAVE 文件写回：{path.name}")
-        chunks: list[tuple[bytes, int, int]] = []
-        pos = 12
-        while pos + 8 <= file_size:
-            fh.seek(pos)
-            ch = fh.read(8)
-            if len(ch) < 8:
-                break
-            cid = ch[:4]
-            csize = struct.unpack("<I", ch[4:8])[0]
-            body_start = pos + 8
-            if body_start + csize > file_size:
-                raise ValueError(f"WAV chunk {_safe_cid(cid)} 长度超出文件末尾")
-            chunks.append((cid, body_start, csize))
-            pos = body_start + csize + (csize & 1)
+def _walk_riff_chunks_bytes(raw: bytes, filename: str) -> list[tuple[bytes, int, int]]:
+    file_size = len(raw)
+    if file_size < 12 or raw[:4] != b"RIFF" or raw[8:12] != b"WAVE":
+        raise ValueError(f"仅支持标准 RIFF/WAVE 文件写回：{filename}")
+    chunks: list[tuple[bytes, int, int]] = []
+    pos = 12
+    while pos + 8 <= file_size:
+        cid = raw[pos : pos + 4]
+        csize = struct.unpack_from("<I", raw, pos + 4)[0]
+        body_start = pos + 8
+        if body_start + csize > file_size:
+            raise ValueError(f"WAV chunk {_safe_cid(cid)} 长度超出文件末尾")
+        chunks.append((cid, body_start, csize))
+        pos = body_start + csize + (csize & 1)
     return chunks
+
+
+def _walk_riff_chunks_fh(
+    fh: BinaryIO, file_size: int, filename: str
+) -> list[tuple[bytes, int, int]]:
+    fh.seek(0)
+    hdr = fh.read(12)
+    if len(hdr) < 12 or hdr[:4] != b"RIFF" or hdr[8:12] != b"WAVE":
+        raise ValueError(f"仅支持标准 RIFF/WAVE 文件写回：{filename}")
+    chunks: list[tuple[bytes, int, int]] = []
+    pos = 12
+    while pos + 8 <= file_size:
+        fh.seek(pos)
+        ch = fh.read(8)
+        if len(ch) < 8:
+            break
+        cid = ch[:4]
+        csize = struct.unpack("<I", ch[4:8])[0]
+        body_start = pos + 8
+        if body_start + csize > file_size:
+            raise ValueError(f"WAV chunk {_safe_cid(cid)} 长度超出文件末尾")
+        chunks.append((cid, body_start, csize))
+        pos = body_start + csize + (csize & 1)
+    return chunks
+
+
+def _walk_riff_chunks(path: Path) -> list[tuple[bytes, int, int]]:
+    raw, st = _read_small_bytes_fast(path, _COPY_BUF_BYTES)
+    if raw is not None:
+        return _walk_riff_chunks_bytes(raw, path.name)
+    with path.open("rb") as fh:
+        return _walk_riff_chunks_fh(fh, st.st_size, path.name)
 
 
 def _safe_cid(cid: bytes) -> str:
@@ -1044,6 +1290,68 @@ def _build_ixml_body(
     return ElementTree.tostring(root, encoding="utf-8", xml_declaration=True)
 
 
+@dataclass(frozen=True, slots=True)
+class _WavManagedLayout:
+    bext_body: bytes | None
+    info_body: bytes | None
+    ixml_body: bytes | None
+    data_idx: int | None
+    first_idx: dict[str, int | None]
+    has_following: dict[str, bool]
+
+
+def _compute_wav_chunk_ops(
+    layout: _WavManagedLayout,
+    *,
+    new_bext: bytes | None,
+    new_info: bytes | None,
+    new_ixml: bytes | None,
+) -> dict[str, dict[str, Any]]:
+    """Record per-chunk write action and original slot anchors for loss-free WAV undo."""
+    old_map = {
+        "bext": layout.bext_body,
+        "info": layout.info_body,
+        "ixml": layout.ixml_body,
+    }
+    new_map = {
+        "bext": new_bext,
+        "info": new_info,
+        "ixml": new_ixml,
+    }
+    actions: dict[str, str] = {}
+    for kind in ("bext", "info", "ixml"):
+        old_b = old_map[kind]
+        new_b = new_map[kind]
+        if old_b is None and new_b is None:
+            actions[kind] = "unchanged"
+        elif old_b is None and new_b is not None:
+            actions[kind] = "inserted"
+        elif old_b is not None and new_b is None:
+            actions[kind] = "deleted"
+        elif old_b == new_b:
+            actions[kind] = "unchanged"
+        else:
+            actions[kind] = "updated"
+
+    deleted_indices = {
+        layout.first_idx[k]
+        for k in ("bext", "info", "ixml")
+        if actions[k] == "deleted" and layout.first_idx[k] is not None
+    }
+    ops: dict[str, dict[str, Any]] = {}
+    for kind in ("bext", "info", "ixml"):
+        entry: dict[str, Any] = {"action": actions[kind]}
+        orig_idx = layout.first_idx[kind]
+        if orig_idx is not None:
+            stable_pos = orig_idx - sum(1 for di in deleted_indices if di < orig_idx)
+            entry["orig_index"] = orig_idx
+            entry["stable_pos"] = stable_pos
+            entry["after_data"] = bool(layout.data_idx is not None and orig_idx > layout.data_idx)
+            entry["before_same_kind"] = bool(layout.has_following[kind])
+        ops[kind] = entry
+    return ops
+
+
 def _write_wav_chunks_atomic(
     path: Path,
     *,
@@ -1052,80 +1360,214 @@ def _write_wav_chunks_atomic(
     new_ixml: bytes | None,
     drop_absent_managed: bool = False,
     verify_embedded: bool = True,
+    chunk_ops: dict[str, dict[str, Any]] | None = None,
+    pre_hash: str | None = None,
+    orig_stat: os.stat_result | None = None,
+    orig_raw: bytes | None = None,
+    orig_chunks: list[tuple[bytes, int, int]] | None = None,
+    verify_meta_out: list[Any] | None = None,
 ) -> None:
     """Rebuild RIFF/WAVE file atomically preserving all unknown chunks and exact ``data`` stream."""
-    old_mtime_ns = path.stat().st_mtime_ns
-    pre_hash = hash_wav_data_chunk(path)
-    chunks = _walk_riff_chunks(path)
     tmp_path = path.with_name(f".audiosearch_tmp_{uuid.uuid4().hex[:10]}_{path.name}")
-
     out_items: list[tuple[str, bytes, int, int, bytes | None]] = []
-    # Locate the first existing occurrence of each managed chunk across the whole file
-    # (whether before or after `data`) so updates/removals happen in place without duplication.
-    first_bext_idx: int | None = None
-    first_info_idx: int | None = None
-    first_ixml_idx: int | None = None
-    handled_bext = False
-    handled_info = False
-    handled_ixml = False
 
-    with path.open("rb") as src:
-        for idx, (cid, offset, size) in enumerate(chunks):
-            if cid == b"bext" and first_bext_idx is None:
-                first_bext_idx = idx
-            elif cid == b"iXML" and first_ixml_idx is None:
-                first_ixml_idx = idx
-            elif cid == b"LIST" and first_info_idx is None and size >= 4:
-                src.seek(offset)
-                if src.read(4) == b"INFO":
-                    first_info_idx = idx
+    raw_mem: bytes | None = orig_raw
+    st: os.stat_result | None = orig_stat
+    src_fh: BinaryIO | None = None
+    try:
+        if raw_mem is None:
+            raw_mem, st_read = _read_small_bytes_fast(path, _COPY_BUF_BYTES)
+            if st is None:
+                st = st_read
+        elif st is None:
+            st = path.stat()
 
+        assert st is not None
+        file_size = st.st_size
+        old_mtime_ns = st.st_mtime_ns
+        orig_mode = stat.S_IMODE(st.st_mode)
+
+        if raw_mem is not None:
+            chunks = (
+                orig_chunks
+                if orig_chunks is not None
+                else _walk_riff_chunks_bytes(raw_mem, path.name)
+            )
+            if pre_hash is None:
+                if _wav_fast_hash_enabled():
+                    pre_hash = _hash_wav_data_from_bytes(raw_mem, path.name)
+                else:
+                    pre_hash = hash_wav_data_chunk(path)
+        else:
+            src_fh = path.open("rb")
+            chunks = (
+                orig_chunks
+                if orig_chunks is not None
+                else _walk_riff_chunks_fh(src_fh, file_size, path.name)
+            )
+            if pre_hash is None:
+                data_span: tuple[int, int] | None = None
+                for cid, off, sz in chunks:
+                    if cid == b"data":
+                        if sz == 0xFFFFFFFF or off + sz > file_size:
+                            raise ValueError("WAV data chunk 长度无效或被截断")
+                        data_span = (off, sz)
+                        break
+                if data_span is None:
+                    raise ValueError(f"未找到 WAV data chunk：{path.name}")
+                pre_hash = _stream_hash(src_fh, data_span[0], data_span[1])
+
+        first_bext_idx: int | None = None
+        first_info_idx: int | None = None
+        first_ixml_idx: int | None = None
+        chunk_kinds: list[str | None] = []
         for idx, (cid, offset, size) in enumerate(chunks):
-            if idx == first_bext_idx:
-                handled_bext = True
-                if new_bext is not None:
-                    out_items.append(("mem", b"bext", 0, 0, new_bext))
+            kind: str | None = None
+            if cid == b"bext":
+                kind = "bext"
+                if first_bext_idx is None:
+                    first_bext_idx = idx
+            elif cid == b"iXML":
+                kind = "ixml"
+                if first_ixml_idx is None:
+                    first_ixml_idx = idx
+            elif cid == b"LIST" and size >= 4:
+                if raw_mem is not None:
+                    head4 = raw_mem[offset : offset + 4]
+                else:
+                    assert src_fh is not None
+                    src_fh.seek(offset)
+                    head4 = src_fh.read(4)
+                if head4 == b"INFO":
+                    kind = "info"
+                    if first_info_idx is None:
+                        first_info_idx = idx
+            chunk_kinds.append(kind)
+
+        if chunk_ops is not None:
+            # Slot-aware undo: never overwrite a surviving sibling chunk when restoring a deletion.
+            body_by_kind = {"bext": new_bext, "info": new_info, "ixml": new_ixml}
+            cid_by_kind = {"bext": b"bext", "info": b"LIST", "ixml": b"iXML"}
+            first_idx_by_kind = {
+                "bext": first_bext_idx,
+                "info": first_info_idx,
+                "ixml": first_ixml_idx,
+            }
+            actions = {
+                k: str((chunk_ops.get(k) or {}).get("action") or "unchanged")
+                for k in ("bext", "info", "ixml")
+            }
+
+            base_items: list[tuple[str, bytes, int, int, bytes | None]] = []
+            base_data_idx: int | None = None
+            base_first_surviving: dict[str, int] = {}
+            updated_handled: set[str] = set()
+
+            for idx, (cid, offset, size) in enumerate(chunks):
+                kind = chunk_kinds[idx]
+                if kind is not None and idx == first_idx_by_kind[kind]:
+                    act = actions[kind]
+                    if act == "inserted":
+                        continue
+                    if act == "updated":
+                        updated_handled.add(kind)
+                        old_body = body_by_kind[kind]
+                        if old_body is not None:
+                            base_items.append(("mem", cid_by_kind[kind], 0, 0, old_body))
+                        continue
+                if cid == b"data" and base_data_idx is None:
+                    base_data_idx = len(base_items)
+                if kind is not None and kind not in base_first_surviving:
+                    base_first_surviving[kind] = len(base_items)
+                base_items.append(("copy", cid, offset, size, None))
+
+            to_insert: list[tuple[int, int, int, bytes, bytes]] = []
+            for order_fallback, kind in enumerate(("bext", "info", "ixml")):
+                act = actions[kind]
+                old_body = body_by_kind[kind]
+                if old_body is None:
                     continue
-                if drop_absent_managed:
+                if act != "deleted" and not (act == "updated" and kind not in updated_handled):
                     continue
-                out_items.append(("copy", cid, offset, size, None))
-                continue
-            if idx == first_ixml_idx:
-                handled_ixml = True
-                if new_ixml is not None:
-                    out_items.append(("mem", b"iXML", 0, 0, new_ixml))
-                    continue
-                if drop_absent_managed:
-                    continue
-                out_items.append(("copy", cid, offset, size, None))
-                continue
-            if idx == first_info_idx:
-                handled_info = True
-                if new_info is not None:
-                    out_items.append(("mem", b"LIST", 0, 0, new_info))
-                    continue
-                if drop_absent_managed:
-                    continue
-                out_items.append(("copy", cid, offset, size, None))
-                continue
-            if cid == b"data":
-                if first_bext_idx is None and not handled_bext and new_bext is not None:
-                    out_items.append(("mem", b"bext", 0, 0, new_bext))
+                op = chunk_ops.get(kind) or {}
+                raw_sp = op.get("stable_pos")
+                if isinstance(raw_sp, int):
+                    pos = max(0, min(raw_sp, len(base_items)))
+                elif op.get("after_data") is False and base_data_idx is not None:
+                    pos = base_data_idx
+                else:
+                    pos = len(base_items)
+                if op.get("after_data") is True and base_data_idx is not None:
+                    pos = max(pos, base_data_idx + 1)
+                elif op.get("after_data") is False and base_data_idx is not None:
+                    pos = min(pos, base_data_idx)
+                if op.get("before_same_kind") is True and kind in base_first_surviving:
+                    pos = min(pos, base_first_surviving[kind])
+                raw_oi = op.get("orig_index")
+                oi = raw_oi if isinstance(raw_oi, int) else order_fallback
+                to_insert.append((pos, oi, order_fallback, cid_by_kind[kind], old_body))
+
+            to_insert.sort(key=lambda t: (t[0], t[1], t[2]))
+            inserts_at: dict[int, list[tuple[str, bytes, int, int, bytes | None]]] = {}
+            for pos, _oi, _fb, ins_cid, ins_body in to_insert:
+                inserts_at.setdefault(pos, []).append(("mem", ins_cid, 0, 0, ins_body))
+
+            for b_idx, item in enumerate(base_items):
+                if b_idx in inserts_at:
+                    out_items.extend(inserts_at[b_idx])
+                out_items.append(item)
+            if len(base_items) in inserts_at:
+                out_items.extend(inserts_at[len(base_items)])
+        else:
+            handled_bext = False
+            handled_info = False
+            handled_ixml = False
+            for idx, (cid, offset, size) in enumerate(chunks):
+                if idx == first_bext_idx:
                     handled_bext = True
-                if first_info_idx is None and not handled_info and new_info is not None:
-                    out_items.append(("mem", b"LIST", 0, 0, new_info))
-                    handled_info = True
-                if first_ixml_idx is None and not handled_ixml and new_ixml is not None:
-                    out_items.append(("mem", b"iXML", 0, 0, new_ixml))
+                    if new_bext is not None:
+                        out_items.append(("mem", b"bext", 0, 0, new_bext))
+                        continue
+                    if drop_absent_managed:
+                        continue
+                    out_items.append(("copy", cid, offset, size, None))
+                    continue
+                if idx == first_ixml_idx:
                     handled_ixml = True
-            out_items.append(("copy", cid, offset, size, None))
+                    if new_ixml is not None:
+                        out_items.append(("mem", b"iXML", 0, 0, new_ixml))
+                        continue
+                    if drop_absent_managed:
+                        continue
+                    out_items.append(("copy", cid, offset, size, None))
+                    continue
+                if idx == first_info_idx:
+                    handled_info = True
+                    if new_info is not None:
+                        out_items.append(("mem", b"LIST", 0, 0, new_info))
+                        continue
+                    if drop_absent_managed:
+                        continue
+                    out_items.append(("copy", cid, offset, size, None))
+                    continue
+                if cid == b"data":
+                    if first_bext_idx is None and not handled_bext and new_bext is not None:
+                        out_items.append(("mem", b"bext", 0, 0, new_bext))
+                        handled_bext = True
+                    if first_info_idx is None and not handled_info and new_info is not None:
+                        out_items.append(("mem", b"LIST", 0, 0, new_info))
+                        handled_info = True
+                    if first_ixml_idx is None and not handled_ixml and new_ixml is not None:
+                        out_items.append(("mem", b"iXML", 0, 0, new_ixml))
+                        handled_ixml = True
+                out_items.append(("copy", cid, offset, size, None))
 
-        if not handled_bext and new_bext is not None:
-            out_items.append(("mem", b"bext", 0, 0, new_bext))
-        if not handled_info and new_info is not None:
-            out_items.append(("mem", b"LIST", 0, 0, new_info))
-        if not handled_ixml and new_ixml is not None:
-            out_items.append(("mem", b"iXML", 0, 0, new_ixml))
+            if not handled_bext and new_bext is not None:
+                out_items.append(("mem", b"bext", 0, 0, new_bext))
+            if not handled_info and new_info is not None:
+                out_items.append(("mem", b"LIST", 0, 0, new_info))
+            if not handled_ixml and new_ixml is not None:
+                out_items.append(("mem", b"iXML", 0, 0, new_ixml))
 
         riff_payload = 4  # b"WAVE"
         for mode, _cid, _off, csize, body in out_items:
@@ -1135,53 +1577,114 @@ def _write_wav_chunks_atomic(
             raise ValueError("写入后 RIFF 体积超过 4GB 上限（需 RF64），已中止写回")
 
         try:
-            with tmp_path.open("wb") as dst:
-                dst.write(b"RIFF")
-                dst.write(struct.pack("<I", riff_payload))
-                dst.write(b"WAVE")
+            if raw_mem is not None:
+                out_buf = bytearray(8 + riff_payload)
+                out_buf[0:4] = b"RIFF"
+                struct.pack_into("<I", out_buf, 4, riff_payload)
+                out_buf[8:12] = b"WAVE"
+                pos_out = 12
                 for mode, cid, offset, csize, body in out_items:
                     if mode == "mem":
                         assert body is not None
-                        dst.write(_pad_chunk_slot(cid, body))
+                        slot = _pad_chunk_slot(cid, body)
+                        out_buf[pos_out : pos_out + len(slot)] = slot
+                        pos_out += len(slot)
                     else:
-                        dst.write(cid)
-                        dst.write(struct.pack("<I", csize))
-                        src.seek(offset)
-                        rem = csize
-                        while rem > 0:
-                            buf = src.read(min(_COPY_BUF_BYTES, rem))
-                            if not buf:
-                                raise ValueError("复制原始 chunk 时文件意外结束")
-                            dst.write(buf)
-                            rem -= len(buf)
+                        out_buf[pos_out : pos_out + 4] = cid
+                        struct.pack_into("<I", out_buf, pos_out + 4, csize)
+                        pos_out += 8
+                        out_buf[pos_out : pos_out + csize] = raw_mem[offset : offset + csize]
+                        pos_out += csize
                         if csize & 1:
-                            dst.write(b"\x00")
-                dst.flush()
-                os.fsync(dst.fileno())
+                            out_buf[pos_out] = 0
+                            pos_out += 1
+                _write_bytes_fsync_fast(tmp_path, out_buf)
+            else:
+                assert src_fh is not None
+                with tmp_path.open("wb") as dst:
+                    pending = bytearray()
+                    pending.extend(b"RIFF")
+                    pending.extend(struct.pack("<I", riff_payload))
+                    pending.extend(b"WAVE")
+                    for mode, cid, offset, csize, body in out_items:
+                        if mode == "mem":
+                            assert body is not None
+                            pending.extend(_pad_chunk_slot(cid, body))
+                            if len(pending) >= _COPY_BUF_BYTES:
+                                dst.write(pending)
+                                pending.clear()
+                        else:
+                            pending.extend(cid)
+                            pending.extend(struct.pack("<I", csize))
+                            if csize <= 262_144:
+                                src_fh.seek(offset)
+                                buf = src_fh.read(csize)
+                                if len(buf) < csize:
+                                    raise ValueError("复制原始 chunk 时文件意外结束")
+                                pending.extend(buf)
+                                if csize & 1:
+                                    pending.append(0)
+                                if len(pending) >= _COPY_BUF_BYTES:
+                                    dst.write(pending)
+                                    pending.clear()
+                            else:
+                                if pending:
+                                    dst.write(pending)
+                                    pending.clear()
+                                src_fh.seek(offset)
+                                rem = csize
+                                while rem > 0:
+                                    buf = src_fh.read(min(_COPY_BUF_BYTES, rem))
+                                    if not buf:
+                                        raise ValueError("复制原始 chunk 时文件意外结束")
+                                    dst.write(buf)
+                                    rem -= len(buf)
+                                if csize & 1:
+                                    pending.append(0)
+                    if pending:
+                        dst.write(pending)
+                    dst.flush()
+                    os.fsync(dst.fileno())
         except Exception:
             tmp_path.unlink(missing_ok=True)
             raise
+    finally:
+        if src_fh is not None:
+            src_fh.close()
 
     try:
-        post_hash = hash_wav_data_chunk(tmp_path)
+        fast_hash = _wav_fast_hash_enabled()
+        fast_meta = _wav_fast_meta_enabled()
+        tmp_raw: bytes | None = None
+        if fast_hash or (verify_embedded and fast_meta):
+            tmp_raw, _tmp_st = _read_small_bytes_fast(tmp_path, _COPY_BUF_BYTES)
+        if fast_hash and tmp_raw is not None:
+            post_hash = _hash_wav_data_from_bytes(tmp_raw, tmp_path.name)
+        else:
+            post_hash = hash_wav_data_chunk(tmp_path)
         if post_hash != pre_hash:
             raise AudioIntegrityError(
                 f"WAV 音频数据块写前后哈希不一致（{pre_hash[:12]} != {post_hash[:12]}），"
                 "已中止并回滚"
             )
         if verify_embedded:
-            verify_meta = read_embedded_metadata(tmp_path)
+            if fast_meta and tmp_raw is not None:
+                verify_meta = parse_embedded_stream(io.BytesIO(tmp_raw), file_size=len(tmp_raw))
+            else:
+                verify_meta = read_embedded_metadata(tmp_path)
             if verify_meta.status in (
                 EmbeddedStatus.MALFORMED,
                 EmbeddedStatus.FAILED,
                 EmbeddedStatus.PARTIAL,
             ):
                 raise ValueError(f"写回后 WAV 元数据自检未通过：{'; '.join(verify_meta.notes)}")
-        try:
-            shutil.copymode(path, tmp_path)
-        except OSError:
-            pass
-        _ensure_mtime_advanced(tmp_path, old_mtime_ns)
+            if verify_meta_out is not None:
+                verify_meta_out.append(verify_meta)
+        if os.name != "nt":
+            try:
+                os.chmod(tmp_path, orig_mode)
+            except OSError:
+                pass
         _replace_file_atomic(tmp_path, path)
         _ensure_mtime_advanced(path, old_mtime_ns)
     except Exception:
@@ -1189,38 +1692,131 @@ def _write_wav_chunks_atomic(
         raise
 
 
-def _read_wav_managed_chunks(path: Path) -> tuple[bytes | None, bytes | None, bytes | None]:
-    chunks = _walk_riff_chunks(path)
+def _inspect_wav_managed_chunks_impl(
+    path: Path, *, with_hash: bool = False
+) -> tuple[
+    _WavManagedLayout,
+    str | None,
+    os.stat_result,
+    bytes | None,
+    list[tuple[bytes, int, int]],
+]:
     bext_body: bytes | None = None
     info_body: bytes | None = None
     ixml_body: bytes | None = None
-    with path.open("rb") as fh:
-        for cid, off, sz in chunks:
-            if cid == b"bext" and bext_body is None:
-                if sz > MAX_METADATA_CHUNK_BYTES:
-                    raise ValueError(
-                        f"WAV chunk bext 超过大小上限（{sz} > {MAX_METADATA_CHUNK_BYTES}）"
-                    )
-                fh.seek(off)
-                bext_body = fh.read(sz)
-            elif cid == b"iXML" and ixml_body is None:
-                if sz > MAX_METADATA_CHUNK_BYTES:
-                    raise ValueError(
-                        f"WAV chunk iXML 超过大小上限（{sz} > {MAX_METADATA_CHUNK_BYTES}）"
-                    )
-                fh.seek(off)
-                ixml_body = fh.read(sz)
-            elif cid == b"LIST" and info_body is None and sz >= 4:
-                fh.seek(off)
-                lt = fh.read(4)
-                if lt == b"INFO":
+    data_idx: int | None = None
+    data_span: tuple[int, int] | None = None
+    first_idx: dict[str, int | None] = {"bext": None, "info": None, "ixml": None}
+    has_following: dict[str, bool] = {"bext": False, "info": False, "ixml": False}
+    data_hash: str | None = None
+
+    raw_mem, st = _read_small_bytes_fast(path, _COPY_BUF_BYTES)
+    file_size = st.st_size
+    fh: BinaryIO | None = None
+    try:
+        if raw_mem is not None:
+            chunks = _walk_riff_chunks_bytes(raw_mem, path.name)
+        else:
+            fh = path.open("rb")
+            chunks = _walk_riff_chunks_fh(fh, file_size, path.name)
+
+        for idx, (cid, off, sz) in enumerate(chunks):
+            if cid == b"data" and data_idx is None:
+                data_idx = idx
+                data_span = (off, sz)
+            elif cid == b"bext":
+                if first_idx["bext"] is None:
                     if sz > MAX_METADATA_CHUNK_BYTES:
                         raise ValueError(
-                            f"WAV chunk LIST/INFO 超过大小上限（{sz} > {MAX_METADATA_CHUNK_BYTES}）"
+                            f"WAV chunk bext 超过大小上限（{sz} > {MAX_METADATA_CHUNK_BYTES}）"
                         )
+                    first_idx["bext"] = idx
+                    if raw_mem is not None:
+                        bext_body = raw_mem[off : off + sz]
+                    else:
+                        assert fh is not None
+                        fh.seek(off)
+                        bext_body = fh.read(sz)
+                else:
+                    has_following["bext"] = True
+            elif cid == b"iXML":
+                if first_idx["ixml"] is None:
+                    if sz > MAX_METADATA_CHUNK_BYTES:
+                        raise ValueError(
+                            f"WAV chunk iXML 超过大小上限（{sz} > {MAX_METADATA_CHUNK_BYTES}）"
+                        )
+                    first_idx["ixml"] = idx
+                    if raw_mem is not None:
+                        ixml_body = raw_mem[off : off + sz]
+                    else:
+                        assert fh is not None
+                        fh.seek(off)
+                        ixml_body = fh.read(sz)
+                else:
+                    has_following["ixml"] = True
+            elif cid == b"LIST" and sz >= 4:
+                if raw_mem is not None:
+                    head4 = raw_mem[off : off + 4]
+                else:
+                    assert fh is not None
                     fh.seek(off)
-                    info_body = fh.read(sz)
-    return bext_body, info_body, ixml_body
+                    head4 = fh.read(4)
+                if head4 == b"INFO":
+                    if first_idx["info"] is None:
+                        if sz > MAX_METADATA_CHUNK_BYTES:
+                            raise ValueError(
+                                "WAV chunk LIST/INFO 超过大小上限"
+                                f"（{sz} > {MAX_METADATA_CHUNK_BYTES}）"
+                            )
+                        first_idx["info"] = idx
+                        if raw_mem is not None:
+                            info_body = raw_mem[off : off + sz]
+                        else:
+                            assert fh is not None
+                            fh.seek(off)
+                            info_body = fh.read(sz)
+                    else:
+                        has_following["info"] = True
+
+        if with_hash:
+            if data_span is None:
+                raise ValueError(f"未找到 WAV data chunk：{path.name}")
+            d_off, d_sz = data_span
+            if d_sz == 0xFFFFFFFF or d_off + d_sz > file_size:
+                raise ValueError("WAV data chunk 长度无效或被截断")
+            if raw_mem is not None:
+                data_hash = hashlib.sha256(memoryview(raw_mem)[d_off : d_off + d_sz]).hexdigest()
+            else:
+                assert fh is not None
+                data_hash = _stream_hash(fh, d_off, d_sz)
+    finally:
+        if fh is not None:
+            fh.close()
+
+    return (
+        _WavManagedLayout(
+            bext_body=bext_body,
+            info_body=info_body,
+            ixml_body=ixml_body,
+            data_idx=data_idx,
+            first_idx=first_idx,
+            has_following=has_following,
+        ),
+        data_hash,
+        st,
+        raw_mem,
+        chunks,
+    )
+
+
+def _inspect_wav_managed_chunks(path: Path) -> _WavManagedLayout:
+    layout, _hash, _st, _raw, _chunks = _inspect_wav_managed_chunks_impl(path, with_hash=False)
+    return layout
+
+
+def _read_wav_managed_chunks(path: Path) -> tuple[bytes | None, bytes | None, bytes | None]:
+    layout = _inspect_wav_managed_chunks(path)
+    return layout.bext_body, layout.info_body, layout.ixml_body
 
 
 # --------------------------------------------------------------------------- mutagen writers
@@ -1721,34 +2317,38 @@ def _mp3_has_real_tags(path: Path) -> bool:
         return False
 
 
-def _read_disk_metadata_snapshot(
-    path: Path, ext: str
-) -> tuple[str, str, list[tuple[str, str]]]:
-    """Read freshly written metadata from ``path`` for DB resync."""
-    ext_low = ext.lower().lstrip(".")
+def _embedded_meta_to_snapshot(meta: Any) -> tuple[str, str, list[tuple[str, str]]]:
     bext_dict: dict[str, str] = {}
     ixml_dict: dict[str, str] = {}
     emb_fields: list[tuple[str, str]] = []
-    if ext_low == "wav":
-        meta = read_embedded_metadata(path)
-        seen_sources: set[str] = set()
-        for item in meta.values:
-            if item.source not in seen_sources:
-                seen_sources.add(item.source)
-                emb_fields.append((item.source, item.value))
-            if item.family == "bext":
-                bext_dict.setdefault(item.field, item.value)
-            elif item.family == "ixml":
-                ixml_dict.setdefault(item.source, item.value)
-    elif ext_low == "mp3" and not _mp3_has_real_tags(path):
-        emb_fields = []
-    else:
-        _d, _p, emb_fields = _read_non_wav_tags(path)
+    seen_sources: set[str] = set()
+    for item in meta.values:
+        if item.source not in seen_sources:
+            seen_sources.add(item.source)
+            emb_fields.append((item.source, item.value))
+        if item.family == "bext":
+            bext_dict.setdefault(item.field, item.value)
+        elif item.family == "ixml":
+            ixml_dict.setdefault(item.source, item.value)
     return (
         json.dumps(bext_dict, ensure_ascii=False),
         json.dumps(ixml_dict, ensure_ascii=False),
         emb_fields,
     )
+
+
+def _read_disk_metadata_snapshot(
+    path: Path, ext: str
+) -> tuple[str, str, list[tuple[str, str]]]:
+    """Read freshly written metadata from ``path`` for DB resync."""
+    ext_low = ext.lower().lstrip(".")
+    if ext_low == "wav":
+        return _embedded_meta_to_snapshot(read_embedded_metadata(path))
+    if ext_low == "mp3" and not _mp3_has_real_tags(path):
+        emb_fields: list[tuple[str, str]] = []
+    else:
+        _d, _p, emb_fields = _read_non_wav_tags(path)
+    return "{}", "{}", emb_fields
 
 
 def _read_disk_canonical_baseline(path: Path, ext: str) -> dict[str, str]:
@@ -1763,10 +2363,7 @@ def _write_json_atomic(target: Path, data: dict[str, Any]) -> None:
     tmp = target.with_name(f".{target.name}.{uuid.uuid4().hex[:8]}.tmp")
     raw = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
     try:
-        with tmp.open("wb") as fh:
-            fh.write(raw)
-            fh.flush()
-            os.fsync(fh.fileno())
+        _write_bytes_fsync_fast(tmp, raw)
         _replace_file_atomic(tmp, target)
     except Exception:
         tmp.unlink(missing_ok=True)
@@ -1779,6 +2376,9 @@ def _restore_payload_to_path(
     payload: dict[str, Any],
     *,
     mp3_has_id3v1: bool | None = None,
+    pre_hash: str | None = None,
+    orig_stat: os.stat_result | None = None,
+    orig_raw: bytes | None = None,
 ) -> None:
     if payload["format"] == "wav":
         old_bext = (
@@ -1796,6 +2396,8 @@ def _restore_payload_to_path(
             if payload.get("ixml_b64") is not None
             else None
         )
+        raw_chunk_ops = payload.get("chunk_ops")
+        chunk_ops = raw_chunk_ops if isinstance(raw_chunk_ops, dict) else None
         _write_wav_chunks_atomic(
             path,
             new_bext=old_bext,
@@ -1803,6 +2405,10 @@ def _restore_payload_to_path(
             new_ixml=old_ixml,
             drop_absent_managed=True,
             verify_embedded=False,
+            chunk_ops=chunk_ops,
+            pre_hash=pre_hash,
+            orig_stat=orig_stat,
+            orig_raw=orig_raw,
         )
     else:
         _write_mutagen_atomic(
@@ -1814,16 +2420,22 @@ def _restore_payload_to_path(
 
 
 # --------------------------------------------------------------------------- public API
-def _is_writable_file(path: Path) -> bool:
+def _stat_writable_file(path: Path) -> tuple[os.stat_result | None, str | None]:
+    """Single-stat writability probe returning ``(stat_result, error_reason)``."""
     try:
         st = path.stat()
-        if not stat.S_ISREG(st.st_mode):
-            return False
-        if not (st.st_mode & stat.S_IWRITE):
-            return False
-        return os.access(path, os.W_OK | os.R_OK)
     except OSError:
-        return False
+        return None, "missing"
+    if not stat.S_ISREG(st.st_mode) or not (st.st_mode & stat.S_IWRITE):
+        return None, "readonly"
+    if os.name != "nt" and not os.access(path, os.W_OK | os.R_OK):
+        return None, "readonly"
+    return st, None
+
+
+def _is_writable_file(path: Path) -> bool:
+    st, _err = _stat_writable_file(path)
+    return st is not None
 
 
 def build_write_back_preview(
@@ -1840,6 +2452,7 @@ def build_write_back_preview(
         return WriteBackPreview(items=(), skipped=())
 
     recs = store.get_files_by_ids(target_ids)
+    meta_rows_by_id = store.get_metadata_field_rows_batch(target_ids)
     items: list[FileWritePreview] = []
     skipped: list[SkippedWriteItem] = []
 
@@ -1847,7 +2460,7 @@ def build_write_back_preview(
         rec = recs.get(fid)
         if rec is None:
             continue
-        raw_rows = store.get_metadata_field_rows(fid)
+        raw_rows = meta_rows_by_id.get(fid, [])
         dirty_updates = {f: v for f, v, _src, d in raw_rows if d and f in FIELD_SPEC_MAP}
         if not dirty_updates:
             skipped.append(
@@ -1864,27 +2477,89 @@ def build_write_back_preview(
             )
             continue
 
-        if not rec.is_available or not safe_path_exists(rec.full_path):
+        if not rec.is_available:
             skipped.append(
                 SkippedWriteItem(fid, rec.filename, str(rec.full_path), "文件离线或不存在")
             )
             continue
 
-        if not _is_writable_file(rec.full_path):
-            skipped.append(
-                SkippedWriteItem(fid, rec.filename, str(rec.full_path), "文件为只读或无写入权限")
-            )
-            continue
-
-        try:
-            before_canonical = _read_disk_canonical_baseline(rec.full_path, ext_low)
-        except Exception as exc:
-            skipped.append(
-                SkippedWriteItem(
-                    fid, rec.filename, str(rec.full_path), f"读取磁盘基线失败：{exc}"
+        if ext_low == "wav":
+            try:
+                raw_wav, st_preview = _read_small_bytes_fast(rec.full_path, _COPY_BUF_BYTES)
+            except OSError:
+                skipped.append(
+                    SkippedWriteItem(fid, rec.filename, str(rec.full_path), "文件离线或不存在")
                 )
-            )
-            continue
+                continue
+            if (
+                not stat.S_ISREG(st_preview.st_mode)
+                or not (st_preview.st_mode & stat.S_IWRITE)
+                or (os.name != "nt" and not os.access(rec.full_path, os.W_OK | os.R_OK))
+            ):
+                skipped.append(
+                    SkippedWriteItem(
+                        fid, rec.filename, str(rec.full_path), "文件为只读或无写入权限"
+                    )
+                )
+                continue
+            try:
+                if raw_wav is not None and _wav_fast_meta_enabled():
+                    meta_obj = parse_embedded_stream(io.BytesIO(raw_wav), file_size=len(raw_wav))
+                    _bj, _ij, emb_fields = _embedded_meta_to_snapshot(meta_obj)
+                    disk_rows = [(fn, fv, "embedded", 0) for fn, fv in emb_fields]
+                    canon = extract_canonical_from_raw(
+                        None, disk_rows, allow_record_fallback=False
+                    )
+                    before_canonical = {k: canon[k][0] for k in EDITABLE_FIELD_KEYS}
+                else:
+                    before_canonical = _read_disk_canonical_baseline(rec.full_path, ext_low)
+            except Exception as exc:
+                skipped.append(
+                    SkippedWriteItem(
+                        fid, rec.filename, str(rec.full_path), f"读取磁盘基线失败：{exc}"
+                    )
+                )
+                continue
+            try:
+                if raw_wav is not None and _wav_fast_hash_enabled():
+                    audio_sha = _hash_wav_data_from_bytes(raw_wav, rec.full_path.name)
+                else:
+                    audio_sha = compute_audio_hash(rec.full_path, ext_low)
+            except Exception as exc:
+                skipped.append(
+                    SkippedWriteItem(
+                        fid, rec.filename, str(rec.full_path), f"音频校验准备失败：{exc}"
+                    )
+                )
+                continue
+        else:
+            st_preview, write_err = _stat_writable_file(rec.full_path)
+            if write_err == "missing" or st_preview is None:
+                reason = "文件离线或不存在" if write_err == "missing" else "文件为只读或无写入权限"
+                skipped.append(
+                    SkippedWriteItem(fid, rec.filename, str(rec.full_path), reason)
+                )
+                continue
+
+            try:
+                before_canonical = _read_disk_canonical_baseline(rec.full_path, ext_low)
+            except Exception as exc:
+                skipped.append(
+                    SkippedWriteItem(
+                        fid, rec.filename, str(rec.full_path), f"读取磁盘基线失败：{exc}"
+                    )
+                )
+                continue
+
+            try:
+                audio_sha = compute_audio_hash(rec.full_path, ext_low)
+            except Exception as exc:
+                skipped.append(
+                    SkippedWriteItem(
+                        fid, rec.filename, str(rec.full_path), f"音频校验准备失败：{exc}"
+                    )
+                )
+                continue
 
         target_values = dict(before_canonical)
         target_values.update(dirty_updates)
@@ -1903,16 +2578,6 @@ def build_write_back_preview(
                     )
                 )
 
-        try:
-            audio_sha = compute_audio_hash(rec.full_path, ext_low)
-        except Exception as exc:
-            skipped.append(
-                SkippedWriteItem(
-                    fid, rec.filename, str(rec.full_path), f"音频校验准备失败：{exc}"
-                )
-            )
-            continue
-
         items.append(
             FileWritePreview(
                 file_id=fid,
@@ -1923,10 +2588,154 @@ def build_write_back_preview(
                 target_values=target_values,
                 audio_sha256=audio_sha,
                 dirty_updates=dict(dirty_updates),
+                file_size_before=int(st_preview.st_size),
+                file_mtime_ns_before=int(st_preview.st_mtime_ns),
+                before_canonical=before_canonical,
             )
         )
 
     return WriteBackPreview(items=tuple(items), skipped=tuple(skipped))
+
+
+class _ManifestFlushError(RuntimeError):
+    """Wrap an underlying manifest flush failure so the batch aborts immediately."""
+
+    def __init__(self, original: Exception) -> None:
+        super().__init__(str(original))
+        self.original = original
+
+
+def _verify_audio_hash_match(
+    path: Path,
+    ext: str,
+    expected_sha: str,
+    *,
+    ogg_hash_ver: Any = None,
+    mp3_had_v1: bool | None = None,
+) -> tuple[bool, str | None, str]:
+    """Verify current audio stream matches ``expected_sha``.
+
+    Returns ``(matched, resolved_ogg_mode, pre_v2_sha_or_cur_sha)`` where
+    ``resolved_ogg_mode`` is ``"v2"``, ``"v1"``, or ``None`` (non-Ogg).
+    """
+    ext_low = ext.lower().lstrip(".")
+    if ext_low not in ("ogg", "oga", "opus"):
+        cur_sha = compute_audio_hash(path, ext_low, mp3_has_id3v1=mp3_had_v1)
+        return cur_sha == expected_sha, None, cur_sha
+
+    ver_int = None if ogg_hash_ver is None else int(ogg_hash_ver)
+    if ver_int == 2:
+        cur_v2 = compute_audio_hash(path, ext_low)
+        return cur_v2 == expected_sha, "v2", cur_v2
+    if ver_int == 1:
+        cur_v1 = _hash_ogg_audio_packets_v1(path)
+        if cur_v1 != expected_sha:
+            return False, "v1", cur_v1
+        return True, "v1", compute_audio_hash(path, ext_low)
+    if ver_int is None:
+        cur_v2 = compute_audio_hash(path, ext_low)
+        if cur_v2 == expected_sha:
+            return True, "v2", cur_v2
+        cur_v1 = _hash_ogg_audio_packets_v1(path)
+        if cur_v1 == expected_sha:
+            return True, "v1", cur_v2
+        return False, None, cur_v2
+    raise ValueError(f"不支持的 Ogg 音频哈希版本：{ogg_hash_ver}")
+
+
+def _verify_and_restore_audio(
+    path: Path,
+    ext: str,
+    payload: dict[str, Any],
+    expected_sha: str,
+    *,
+    ogg_hash_ver: Any = None,
+    mp3_had_v1: bool | None = None,
+    orig_stat: os.stat_result | None = None,
+    post_wav_out: list[tuple[bytes, os.stat_result]] | None = None,
+) -> str:
+    """Verify pre-restore audio hash, restore payload, and verify post-restore audio integrity."""
+    ext_low = ext.lower().lstrip(".")
+    orig_raw: bytes | None = None
+    fast_wav_hash = ext_low == "wav" and _wav_fast_hash_enabled()
+    if fast_wav_hash:
+        raw_mem, st_read = _read_small_bytes_fast(path, _COPY_BUF_BYTES)
+        if orig_stat is None:
+            orig_stat = st_read
+        if raw_mem is not None:
+            orig_raw = raw_mem
+            cur_sha = _hash_wav_data_from_bytes(raw_mem, path.name)
+            matched = cur_sha == expected_sha
+            ogg_mode = None
+            pre_v2_sha = cur_sha
+        else:
+            matched, ogg_mode, pre_v2_sha = _verify_audio_hash_match(
+                path,
+                ext_low,
+                expected_sha,
+                ogg_hash_ver=ogg_hash_ver,
+                mp3_had_v1=mp3_had_v1,
+            )
+    else:
+        matched, ogg_mode, pre_v2_sha = _verify_audio_hash_match(
+            path,
+            ext_low,
+            expected_sha,
+            ogg_hash_ver=ogg_hash_ver,
+            mp3_had_v1=mp3_had_v1,
+        )
+    if not matched:
+        raise AudioIntegrityError(
+            "文件音频内容已与备份记录不一致，为防覆盖外部修改已拒绝撤销"
+        )
+    _restore_payload_to_path(
+        path,
+        ext_low,
+        payload,
+        mp3_has_id3v1=mp3_had_v1,
+        pre_hash=expected_sha if fast_wav_hash else None,
+        orig_stat=orig_stat,
+        orig_raw=orig_raw,
+    )
+    if ogg_mode == "v1":
+        post_v2 = compute_audio_hash(path, ext_low)
+        post_v1 = _hash_ogg_audio_packets_v1(path)
+        if post_v2 != pre_v2_sha or post_v1 != expected_sha:
+            raise AudioIntegrityError("撤销后音频哈希校验失败")
+        return post_v1
+    if fast_wav_hash:
+        post_raw, post_st = _read_small_bytes_fast(path, _COPY_BUF_BYTES)
+        if post_raw is not None:
+            post_sha = _hash_wav_data_from_bytes(post_raw, path.name)
+            if post_sha != expected_sha:
+                raise AudioIntegrityError("撤销后音频哈希校验失败")
+            if post_wav_out is not None:
+                post_wav_out.append((post_raw, post_st))
+            return post_sha
+    post_sha = compute_audio_hash(path, ext_low, mp3_has_id3v1=mp3_had_v1)
+    if post_sha != expected_sha:
+        raise AudioIntegrityError("撤销后音频哈希校验失败")
+    return post_sha
+
+
+def _backup_record_confirmed_untouched(
+    backup_rec: dict[str, Any], path: Path, ext: str
+) -> bool:
+    """Return True only when ``path`` provably has not been modified since ``backup_rec``."""
+    if not _planned_item_confirmed_untouched(backup_rec, path):
+        return False
+    before_raw = backup_rec.get("before_canonical")
+    if not isinstance(before_raw, dict):
+        return False
+    try:
+        disk_canon = _read_disk_canonical_baseline(path, ext)
+    except Exception:
+        return False
+    expected_non_empty = {
+        str(k): str(v) for k, v in before_raw.items() if str(k) in FIELD_SPEC_MAP and str(v)
+    }
+    actual_non_empty = {k: v for k, v in disk_canon.items() if v}
+    return actual_non_empty == expected_non_empty
 
 
 def execute_write_back(
@@ -1962,217 +2771,365 @@ def execute_write_back(
         )
 
         manifest_path = batch_dir / "manifest.json"
+        plan_path = batch_dir / _PLAN_FILENAME
         created_at = time.time()
         manifest_entries: list[dict[str, Any]] = []
-        manifest_dirty = True
+        planned_entries: list[dict[str, Any]] = []
+        planned_by_id: dict[int, dict[str, Any]] = {}
+        for item in preview.items:
+            sz0 = item.file_size_before
+            mt0 = item.file_mtime_ns_before
+            if sz0 is None or mt0 is None:
+                try:
+                    st0 = item.path.stat()
+                    sz0 = int(st0.st_size)
+                    mt0 = int(st0.st_mtime_ns)
+                except OSError:
+                    sz0 = None
+                    mt0 = None
+            p_entry: dict[str, Any] = {
+                "file_id": item.file_id,
+                "filename": item.filename,
+                "path": str(item.path),
+                "ext": item.ext,
+                "backup_file": f"{item.file_id}.json",
+                "audio_sha256": item.audio_sha256,
+                "file_size_before": sz0,
+                "file_mtime_ns_before": mt0,
+                "state": "planned",
+            }
+            if item.ext in ("ogg", "oga", "opus"):
+                p_entry["ogg_hash_version"] = _OGG_AUDIO_HASH_VERSION
+            planned_entries.append(p_entry)
+            planned_by_id[item.file_id] = p_entry
+        manifest_dirty = False
+        manifest_written_once = False
 
-        def _flush_manifest() -> None:
-            nonlocal manifest_dirty
+        # WAL plan: persist full batch intent BEFORE touching the first audio file.
+        try:
             _write_json_atomic(
-                manifest_path,
+                plan_path,
                 {
                     "batch_id": batch_id,
                     "created_at": created_at,
-                    "entries": manifest_entries,
+                    "planned": planned_entries,
                 },
             )
+        except Exception:
+            try:
+                store.update_write_batch_status(batch_id, "failed", file_count=0)
+            except Exception:
+                pass
+            raise
+
+        def _flush_manifest() -> None:
+            nonlocal manifest_dirty, manifest_written_once
+            try:
+                _write_json_atomic(
+                    manifest_path,
+                    {
+                        "batch_id": batch_id,
+                        "created_at": created_at,
+                        "planned": planned_entries,
+                        "entries": manifest_entries,
+                    },
+                )
+            except Exception as flush_exc:
+                raise _ManifestFlushError(flush_exc) from flush_exc
             manifest_dirty = False
+            manifest_written_once = True
 
         succeeded: list[WriteFileOutcome] = []
         failed: list[WriteFileOutcome] = []
         total = len(preview.items)
+        preview_ids = [it.file_id for it in preview.items]
+        live_recs = store.get_files_by_ids(preview_ids)
+        live_meta_rows = store.get_metadata_field_rows_batch(preview_ids)
 
-        for idx, item in enumerate(preview.items, start=1):
-            if on_progress is not None:
-                on_progress(idx, total, item.filename)
+        try:
+            for idx, item in enumerate(preview.items, start=1):
+                if on_progress is not None:
+                    on_progress(idx, total, item.filename)
 
-            rec = store.get_file(item.file_id)
-            if rec is None:
-                failed.append(
-                    WriteFileOutcome(
-                        item.file_id,
-                        item.filename,
-                        str(item.path),
-                        False,
-                        "库记录已不存在",
-                    )
-                )
-                continue
-
-            raw_rows = store.get_metadata_field_rows(item.file_id)
-            dirty_updates = {f: v for f, v, _src, d in raw_rows if d and f in FIELD_SPEC_MAP}
-            if not dirty_updates:
-                dirty_updates = dict(item.dirty_updates)
-            modified_fields = set(dirty_updates.keys())
-
-            pre_hash = item.audio_sha256
-            replaced_on_disk = False
-            manifest_entry: dict[str, Any] | None = None
-            backup_payload: dict[str, Any] | None = None
-            mp3_had_v1: bool | None = None
-
-            try:
-                # Re-read true disk baseline & fresh audio hash right before touching the file.
-                before_canonical = _read_disk_canonical_baseline(item.path, item.ext)
-                target_values = dict(before_canonical)
-                target_values.update(dirty_updates)
-
-                if item.ext == "wav":
-                    pre_hash = hash_wav_data_chunk(item.path)
-                    old_bext, old_info, old_ixml = _read_wav_managed_chunks(item.path)
-                    backup_payload = {
-                        "format": "wav",
-                        "bext_b64": (
-                            None
-                            if old_bext is None
-                            else base64.b64encode(old_bext).decode("ascii")
-                        ),
-                        "info_b64": (
-                            None
-                            if old_info is None
-                            else base64.b64encode(old_info).decode("ascii")
-                        ),
-                        "ixml_b64": (
-                            None
-                            if old_ixml is None
-                            else base64.b64encode(old_ixml).decode("ascii")
-                        ),
-                    }
-                else:
-                    tag_backup = _serialize_mutagen_backup(item.path, item.ext)
-                    if item.ext == "mp3":
-                        mp3_had_v1 = bool(tag_backup.get("had_v1", False))
-                    pre_hash = compute_audio_hash(
-                        item.path, item.ext, mp3_has_id3v1=mp3_had_v1
-                    )
-                    backup_payload = {
-                        "format": "mutagen",
-                        "tags": tag_backup,
-                    }
-
-                backup_file = batch_dir / f"{item.file_id}.json"
-                backup_record: dict[str, Any] = {
-                    "file_id": item.file_id,
-                    "path": str(item.path),
-                    "ext": item.ext,
-                    "audio_sha256": pre_hash,
-                    "before_canonical": {k: v for k, v in before_canonical.items() if v},
-                    "after_canonical": dict(target_values),
-                    "dirty_updates": dict(dirty_updates),
-                    "payload": backup_payload,
-                }
-                if item.ext in ("ogg", "oga", "opus"):
-                    backup_record["ogg_hash_version"] = _OGG_AUDIO_HASH_VERSION
-                _write_json_atomic(backup_file, backup_record)
-
-                if item.ext == "wav":
-                    new_bext = _build_bext_body(
-                        old_bext, target_values, modified_fields=modified_fields
-                    )
-                    new_info = _build_list_info_body(
-                        old_info, target_values, modified_fields=modified_fields
-                    )
-                    new_ixml = _build_ixml_body(
-                        old_ixml, target_values, modified_fields=modified_fields
-                    )
-                    _write_wav_chunks_atomic(
-                        item.path,
-                        new_bext=new_bext,
-                        new_info=new_info,
-                        new_ixml=new_ixml,
-                        drop_absent_managed=True,
-                        verify_embedded=True,
-                    )
-                else:
-                    _write_mutagen_atomic(
-                        item.path,
-                        item.ext,
-                        canonical=target_values,
-                        modified_fields=modified_fields,
-                        mp3_has_id3v1=mp3_had_v1,
-                    )
-
-                replaced_on_disk = True
-                manifest_entry = {
-                    "file_id": item.file_id,
-                    "filename": item.filename,
-                    "path": str(item.path),
-                    "backup_file": backup_file.name,
-                    "reverted": False,
-                }
-                if item.ext in ("ogg", "oga", "opus"):
-                    manifest_entry["ogg_hash_version"] = _OGG_AUDIO_HASH_VERSION
-                manifest_entries.append(manifest_entry)
-                manifest_dirty = True
-                _flush_manifest()
-
-                post_hash = compute_audio_hash(item.path, item.ext, mp3_has_id3v1=mp3_had_v1)
-                if post_hash != pre_hash:
-                    # Auto-rollback from backup immediately when post-replace verification diverges.
-                    rolled_back = False
-                    try:
-                        assert backup_payload is not None
-                        _restore_payload_to_path(
-                            item.path, item.ext, backup_payload, mp3_has_id3v1=mp3_had_v1
+                plan_item = planned_by_id[item.file_id]
+                rec = live_recs.get(item.file_id)
+                if rec is None:
+                    plan_item["state"] = "aborted_untouched"
+                    manifest_dirty = True
+                    failed.append(
+                        WriteFileOutcome(
+                            item.file_id,
+                            item.filename,
+                            str(item.path),
+                            False,
+                            "库记录已不存在",
                         )
-                        rolled_back = True
-                    except Exception:
+                    )
+                    continue
+
+                raw_rows = live_meta_rows.get(item.file_id, [])
+                dirty_updates = {f: v for f, v, _src, d in raw_rows if d and f in FIELD_SPEC_MAP}
+                if not dirty_updates:
+                    dirty_updates = dict(item.dirty_updates)
+                modified_fields = set(dirty_updates.keys())
+
+                pre_hash = item.audio_sha256
+                replaced_on_disk = False
+                backup_written = False
+                backup_file = batch_dir / f"{item.file_id}.json"
+                manifest_entry: dict[str, Any] | None = None
+                backup_payload: dict[str, Any] | None = None
+                mp3_had_v1: bool | None = None
+                verify_meta_box: list[Any] = []
+
+                try:
+                    # Re-read fresh audio hash & layout; reuse preview baseline only if unchanged.
+                    new_bext: bytes | None = None
+                    new_info: bytes | None = None
+                    new_ixml: bytes | None = None
+                    st_pre: os.stat_result | None = None
+                    wav_raw: bytes | None = None
+                    wav_chunks: list[tuple[bytes, int, int]] | None = None
+                    if item.ext == "wav":
+                        wav_layout, wav_hash, st_pre, wav_raw, wav_chunks = (
+                            _inspect_wav_managed_chunks_impl(item.path, with_hash=True)
+                        )
+                        assert wav_hash is not None
+                        pre_hash = wav_hash
+                        pre_size = int(st_pre.st_size)
+                        pre_mtime_ns = int(st_pre.st_mtime_ns)
+                        plan_item["file_size_before"] = pre_size
+                        plan_item["file_mtime_ns_before"] = pre_mtime_ns
+                        if (
+                            item.before_canonical is not None
+                            and pre_size == item.file_size_before
+                            and pre_mtime_ns == item.file_mtime_ns_before
+                            and pre_hash == item.audio_sha256
+                        ):
+                            before_canonical = dict(item.before_canonical)
+                        else:
+                            before_canonical = _read_disk_canonical_baseline(item.path, item.ext)
+                        target_values = dict(before_canonical)
+                        target_values.update(dirty_updates)
+                        new_bext = _build_bext_body(
+                            wav_layout.bext_body, target_values, modified_fields=modified_fields
+                        )
+                        new_info = _build_list_info_body(
+                            wav_layout.info_body, target_values, modified_fields=modified_fields
+                        )
+                        new_ixml = _build_ixml_body(
+                            wav_layout.ixml_body, target_values, modified_fields=modified_fields
+                        )
+                        chunk_ops = _compute_wav_chunk_ops(
+                            wav_layout,
+                            new_bext=new_bext,
+                            new_info=new_info,
+                            new_ixml=new_ixml,
+                        )
+                        backup_payload = {
+                            "format": "wav",
+                            "bext_b64": (
+                                None
+                                if wav_layout.bext_body is None
+                                else base64.b64encode(wav_layout.bext_body).decode("ascii")
+                            ),
+                            "info_b64": (
+                                None
+                                if wav_layout.info_body is None
+                                else base64.b64encode(wav_layout.info_body).decode("ascii")
+                            ),
+                            "ixml_b64": (
+                                None
+                                if wav_layout.ixml_body is None
+                                else base64.b64encode(wav_layout.ixml_body).decode("ascii")
+                            ),
+                            "chunk_ops": chunk_ops,
+                        }
+                    else:
+                        st_pre = item.path.stat()
+                        pre_size = int(st_pre.st_size)
+                        pre_mtime_ns = int(st_pre.st_mtime_ns)
+                        plan_item["file_size_before"] = pre_size
+                        plan_item["file_mtime_ns_before"] = pre_mtime_ns
+                        tag_backup = _serialize_mutagen_backup(item.path, item.ext)
+                        if item.ext == "mp3":
+                            mp3_had_v1 = bool(tag_backup.get("had_v1", False))
+                        pre_hash = compute_audio_hash(
+                            item.path, item.ext, mp3_has_id3v1=mp3_had_v1
+                        )
+                        if (
+                            item.before_canonical is not None
+                            and pre_size == item.file_size_before
+                            and pre_mtime_ns == item.file_mtime_ns_before
+                            and pre_hash == item.audio_sha256
+                        ):
+                            before_canonical = dict(item.before_canonical)
+                        else:
+                            before_canonical = _read_disk_canonical_baseline(item.path, item.ext)
+                        target_values = dict(before_canonical)
+                        target_values.update(dirty_updates)
+                        backup_payload = {
+                            "format": "mutagen",
+                            "tags": tag_backup,
+                        }
+
+                    backup_record: dict[str, Any] = {
+                        "file_id": item.file_id,
+                        "filename": item.filename,
+                        "path": str(item.path),
+                        "ext": item.ext,
+                        "audio_sha256": pre_hash,
+                        "file_size_before": pre_size,
+                        "file_mtime_ns_before": pre_mtime_ns,
+                        "before_canonical": {k: v for k, v in before_canonical.items() if v},
+                        "after_canonical": dict(target_values),
+                        "dirty_updates": dict(dirty_updates),
+                        "payload": backup_payload,
+                    }
+                    if item.ext in ("ogg", "oga", "opus"):
+                        backup_record["ogg_hash_version"] = _OGG_AUDIO_HASH_VERSION
+                    _write_json_atomic(backup_file, backup_record)
+                    backup_written = True
+
+                    if item.ext == "wav":
+                        _write_wav_chunks_atomic(
+                            item.path,
+                            new_bext=new_bext,
+                            new_info=new_info,
+                            new_ixml=new_ixml,
+                            drop_absent_managed=True,
+                            verify_embedded=True,
+                            pre_hash=pre_hash if _wav_fast_hash_enabled() else None,
+                            orig_stat=st_pre,
+                            orig_raw=wav_raw,
+                            orig_chunks=wav_chunks,
+                            verify_meta_out=verify_meta_box,
+                        )
+                    else:
+                        _write_mutagen_atomic(
+                            item.path,
+                            item.ext,
+                            canonical=target_values,
+                            modified_fields=modified_fields,
+                            mp3_has_id3v1=mp3_had_v1,
+                        )
+
+                    replaced_on_disk = True
+                    manifest_entry = {
+                        "file_id": item.file_id,
+                        "filename": item.filename,
+                        "path": str(item.path),
+                        "backup_file": backup_file.name,
+                        "reverted": False,
+                    }
+                    if item.ext in ("ogg", "oga", "opus"):
+                        manifest_entry["ogg_hash_version"] = _OGG_AUDIO_HASH_VERSION
+                    manifest_entries.append(manifest_entry)
+                    plan_item["state"] = "written"
+                    manifest_dirty = True
+                    _flush_manifest()
+
+                    post_st: os.stat_result | None = None
+                    if item.ext == "wav" and _wav_fast_hash_enabled():
+                        post_raw, post_st = _read_small_bytes_fast(item.path, _COPY_BUF_BYTES)
+                        if post_raw is not None:
+                            post_hash = _hash_wav_data_from_bytes(post_raw, item.path.name)
+                        else:
+                            post_hash = hash_wav_data_chunk(item.path)
+                    else:
+                        post_hash = compute_audio_hash(
+                            item.path, item.ext, mp3_has_id3v1=mp3_had_v1
+                        )
+                    if post_hash != pre_hash:
+                        # Auto-rollback immediately when post-replace verification diverges.
                         rolled_back = False
-                    if rolled_back and manifest_entry in manifest_entries:
-                        manifest_entries.remove(manifest_entry)
+                        try:
+                            assert backup_payload is not None
+                            _restore_payload_to_path(
+                                item.path,
+                                item.ext,
+                                backup_payload,
+                                mp3_has_id3v1=mp3_had_v1,
+                            )
+                            rolled_back = True
+                        except Exception:
+                            rolled_back = False
+                        if rolled_back and manifest_entry in manifest_entries:
+                            manifest_entries.remove(manifest_entry)
+                            plan_item["state"] = "aborted_untouched"
+                            backup_file.unlink(missing_ok=True)
+                            manifest_dirty = True
+                            _flush_manifest()
+                        raise AudioIntegrityError(
+                            f"写回后音频校验不一致（{pre_hash[:12]} != {post_hash[:12]}）"
+                            + ("，已从备份自动回滚" if rolled_back else "，自动回滚失败")
+                        )
+
+                    st = post_st if post_st is not None else item.path.stat()
+                    if verify_meta_box:
+                        bext_json, ixml_json, emb_fields = _embedded_meta_to_snapshot(
+                            verify_meta_box[0]
+                        )
+                    else:
+                        bext_json, ixml_json, emb_fields = _read_disk_metadata_snapshot(
+                            item.path, item.ext
+                        )
+                    store.sync_file_after_metadata_write(
+                        item.file_id,
+                        size_bytes=int(st.st_size),
+                        mtime_ns=int(st.st_mtime_ns),
+                        bext_json=bext_json,
+                        ixml_json=ixml_json,
+                        embedded_fields=emb_fields,
+                        canonical_values={},
+                        fallback_package="",
+                        keep_dirty=False,
+                        clear_dirty_fields=modified_fields,
+                    )
+                    succeeded.append(
+                        WriteFileOutcome(
+                            file_id=item.file_id,
+                            filename=item.filename,
+                            path=str(item.path),
+                            success=True,
+                            message="写回完成且音频哈希校验通过",
+                            audio_sha256_before=pre_hash,
+                            audio_sha256_after=post_hash,
+                        )
+                    )
+                except _ManifestFlushError:
+                    # Manifest cannot be persisted (e.g. ENOSPC): abort remaining files at once.
+                    raise
+                except Exception as exc:
+                    if not replaced_on_disk:
+                        plan_item["state"] = "aborted_untouched"
+                        if backup_written:
+                            backup_file.unlink(missing_ok=True)
+                        if manifest_entries:
+                            manifest_dirty = True
+                    elif manifest_entry is not None and manifest_dirty:
+                        _flush_manifest()
+                    failed.append(
+                        WriteFileOutcome(
+                            file_id=item.file_id,
+                            filename=item.filename,
+                            path=str(item.path),
+                            success=False,
+                            message=str(exc),
+                            audio_sha256_before=pre_hash,
+                        )
+                    )
+
+            for p_entry in planned_entries:
+                if p_entry.get("state") == "planned":
+                    p_entry["state"] = "aborted_untouched"
+                    if manifest_entries:
                         manifest_dirty = True
-                        _flush_manifest()
-                    raise AudioIntegrityError(
-                        f"写回后音频校验不一致（{pre_hash[:12]} != {post_hash[:12]}）"
-                        + ("，已从备份自动回滚" if rolled_back else "，自动回滚失败")
-                    )
+            if manifest_dirty or not manifest_written_once:
+                _flush_manifest()
+        except _ManifestFlushError as exc:
+            raise exc.original from exc
 
-                st = item.path.stat()
-                bext_json, ixml_json, emb_fields = _read_disk_metadata_snapshot(
-                    item.path, item.ext
-                )
-                store.sync_file_after_metadata_write(
-                    item.file_id,
-                    size_bytes=int(st.st_size),
-                    mtime_ns=int(st.st_mtime_ns),
-                    bext_json=bext_json,
-                    ixml_json=ixml_json,
-                    embedded_fields=emb_fields,
-                    canonical_values={},
-                    fallback_package="",
-                    keep_dirty=False,
-                    clear_dirty_fields=modified_fields,
-                )
-                succeeded.append(
-                    WriteFileOutcome(
-                        file_id=item.file_id,
-                        filename=item.filename,
-                        path=str(item.path),
-                        success=True,
-                        message="写回完成且音频哈希校验通过",
-                        audio_sha256_before=pre_hash,
-                        audio_sha256_after=post_hash,
-                    )
-                )
-            except Exception as exc:
-                if replaced_on_disk and manifest_entry is not None and manifest_dirty:
-                    try:
-                        _flush_manifest()
-                    except Exception:
-                        pass
-                failed.append(
-                    WriteFileOutcome(
-                        file_id=item.file_id,
-                        filename=item.filename,
-                        path=str(item.path),
-                        success=False,
-                        message=str(exc),
-                        audio_sha256_before=pre_hash,
-                    )
-                )
-
-        if manifest_dirty:
-            _flush_manifest()
         final_status = "committed" if (succeeded or manifest_entries) else "failed"
         store.update_write_batch_status(batch_id, final_status, file_count=len(succeeded))
         return WriteBatchResult(
@@ -2219,47 +3176,252 @@ def undo_write_batch(
         )
 
     manifest_path = batch_dir / "manifest.json"
-    if not safe_path_exists(manifest_path):
-        raise FileNotFoundError(f"备份清单不存在：{manifest_path}")
-
     with _active_write_batch(batch_id, batch_dir):
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest, planned_list, has_meta = _load_batch_plan_and_manifest(batch_id, batch_dir)
+        if not has_meta or manifest is None:
+            raise FileNotFoundError(f"备份清单不存在：{manifest_path}")
         entries = list(manifest.get("entries", []))
+        planned_by_fid: dict[int, dict[str, Any]] = {}
+        for pitem in planned_list:
+            try:
+                planned_by_fid[int(pitem["file_id"])] = pitem
+            except (KeyError, TypeError, ValueError):
+                continue
+
         restored: list[WriteFileOutcome] = []
         failed: list[WriteFileOutcome] = []
-        pending_entries = [e for e in entries if not e.get("reverted")]
-        total = len(pending_entries)
         previously_reverted = any(bool(e.get("reverted")) for e in entries)
+
+        recorded_fids: set[int] = set()
+        recorded_backup_files: set[str] = set()
+        for entry in entries:
+            if "file_id" in entry:
+                try:
+                    recorded_fids.add(int(entry["file_id"]))
+                except (TypeError, ValueError):
+                    pass
+            bname = str(entry.get("backup_file") or "").strip()
+            if bname and Path(bname).name == bname:
+                recorded_backup_files.add(bname)
+
+        # Collect work items: (entry_dict_or_none, fid, path_str, filename, backup_name, is_unrec)
+        work_items: list[tuple[dict[str, Any] | None, int, str, str, str, bool]] = []
+        for entry in entries:
+            if entry.get("reverted"):
+                continue
+            work_items.append(
+                (
+                    entry,
+                    int(entry["file_id"]),
+                    str(entry.get("path") or ""),
+                    str(entry.get("filename") or ""),
+                    str(entry.get("backup_file") or ""),
+                    False,
+                )
+            )
+
+        # Reconcile unrecorded backup files present in batch_dir (e.g. manifest flush ENOSPC).
+        covered_unrec_fids: set[int] = set()
+        dir_jsons: list[Path] = []
+        try:
+            with os.scandir(batch_dir) as it:
+                for d_entry in it:
+                    name = d_entry.name
+                    if not name.lower().endswith(".json"):
+                        continue
+                    if name in ("manifest.json", _PLAN_FILENAME) or name.startswith("."):
+                        continue
+                    if name in recorded_backup_files:
+                        continue
+                    try:
+                        if d_entry.is_file(follow_symlinks=False):
+                            dir_jsons.append(Path(d_entry.path))
+                    except OSError:
+                        continue
+            dir_jsons.sort(key=lambda p: p.name)
+        except OSError:
+            dir_jsons = []
+
+        for cand in dir_jsons:
+            try:
+                brec = _read_json_file_fast(cand)
+                if not isinstance(brec, dict) or "file_id" not in brec:
+                    raise ValueError("备份结构缺少 file_id")
+                fid = int(brec["file_id"])
+            except Exception as exc:
+                failed.append(
+                    WriteFileOutcome(
+                        0,
+                        cand.name,
+                        str(cand),
+                        False,
+                        f"未入清单的备份文件无法解析，无法确认恢复状态：{exc}",
+                    )
+                )
+                continue
+            if fid in recorded_fids or fid in covered_unrec_fids:
+                continue
+            covered_unrec_fids.add(fid)
+            p_info = planned_by_fid.get(fid) or {}
+            path_str = str(brec.get("path") or p_info.get("path") or "")
+            fname = str(
+                brec.get("filename")
+                or p_info.get("filename")
+                or (Path(path_str).name if path_str else cand.name)
+            )
+            work_items.append((None, fid, path_str, fname, cand.name, True))
+
+        # Batch-load all live FileRecords once instead of 2*N separate SQLite lookups.
+        lookup_fids: list[int] = list(
+            dict.fromkeys(
+                [fid for _e, fid, *_ in work_items if fid > 0]
+                + [
+                    int(pitem["file_id"])
+                    for pitem in planned_list
+                    if isinstance(pitem.get("file_id"), int)
+                    or (isinstance(pitem.get("file_id"), str) and pitem["file_id"].isdigit())
+                ]
+            )
+        )
+        live_recs = store.get_files_by_ids(lookup_fids) if lookup_fids else {}
+
+        # Reconcile planned items that have neither a manifest entry nor a backup file.
+        for pitem in planned_list:
+            if str(pitem.get("state") or "") == "aborted_untouched":
+                continue
+            try:
+                fid = int(pitem["file_id"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if fid in recorded_fids or fid in covered_unrec_fids:
+                continue
+            rec_now = live_recs.get(fid)
+            p_path = (
+                rec_now.full_path
+                if rec_now is not None
+                else Path(str(pitem.get("path") or ""))
+            )
+            p_name = (
+                rec_now.filename
+                if rec_now is not None
+                else str(pitem.get("filename") or p_path.name)
+            )
+            if _planned_item_confirmed_untouched(pitem, p_path):
+                continue
+            failed.append(
+                WriteFileOutcome(
+                    fid,
+                    p_name,
+                    str(p_path),
+                    False,
+                    "文件已变更或无法确认未修改，且缺少对应备份文件，无法标记为全部撤销",
+                )
+            )
+
+        total = len(work_items)
 
         def _flush_manifest() -> None:
             manifest["entries"] = entries
+            if planned_list:
+                manifest["planned"] = planned_list
             _write_json_atomic(manifest_path, manifest)
 
-        for idx, entry in enumerate(pending_entries, start=1):
-            fid = int(entry["file_id"])
-            rec_now = store.get_file(fid)
+        for idx, (entry, fid, fallback_path_str, fallback_fname, backup_name, is_unrec) in (
+            enumerate(work_items, start=1)
+        ):
+            rec_now = live_recs.get(fid)
             if rec_now is not None:
                 path = rec_now.full_path
                 filename = rec_now.filename
             else:
-                path = Path(str(entry["path"]))
-                filename = str(entry["filename"])
+                path = Path(fallback_path_str)
+                filename = fallback_fname or path.name
 
             if on_progress is not None:
                 on_progress(idx, total, filename)
 
-            backup_path = batch_dir / str(entry["backup_file"])
-            if not safe_path_exists(backup_path):
+            backup_path = batch_dir / backup_name
+            if not backup_name:
                 failed.append(
                     WriteFileOutcome(fid, filename, str(path), False, "缺少备份数据")
                 )
                 continue
 
-            backup_rec = json.loads(backup_path.read_text(encoding="utf-8"))
-            ext = str(backup_rec["ext"]).lower().lstrip(".")
-            expected_sha = str(backup_rec["audio_sha256"])
+            try:
+                backup_rec = _read_json_file_fast(backup_path)
+            except FileNotFoundError:
+                failed.append(
+                    WriteFileOutcome(fid, filename, str(path), False, "缺少备份数据")
+                )
+                continue
+            except OSError as exc:
+                failed.append(
+                    WriteFileOutcome(fid, filename, str(path), False, f"读取备份失败：{exc}")
+                )
+                continue
+            except Exception as exc:
+                failed.append(
+                    WriteFileOutcome(fid, filename, str(path), False, f"备份数据损坏：{exc}")
+                )
+                continue
 
-            if not _is_writable_file(path):
+            try:
+                ext = str(backup_rec["ext"]).lower().lstrip(".")
+                expected_sha = str(backup_rec["audio_sha256"])
+                payload = backup_rec["payload"]
+            except Exception as exc:
+                failed.append(
+                    WriteFileOutcome(fid, filename, str(path), False, f"备份数据损坏：{exc}")
+                )
+                continue
+
+            mp3_had_v1: bool | None = None
+            if ext == "mp3" and isinstance(payload, dict) and payload.get("format") == "mutagen":
+                tags_info = payload.get("tags") or {}
+                if "had_v1" in tags_info:
+                    mp3_had_v1 = bool(tags_info["had_v1"])
+
+            ogg_hash_ver = backup_rec.get("ogg_hash_version")
+            if ogg_hash_ver is None and entry is not None:
+                ogg_hash_ver = entry.get("ogg_hash_version")
+            if ogg_hash_ver is None:
+                ogg_hash_ver = backup_rec.get("audio_hash_version")
+
+            # For unrecorded backups, if disk file is provably unchanged since backup,
+            # verify audio integrity and record clean reconciliation without unnecessary rewrites.
+            if is_unrec and _backup_record_confirmed_untouched(backup_rec, path, ext):
+                try:
+                    matched, _mode, _sha = _verify_audio_hash_match(
+                        path,
+                        ext,
+                        expected_sha,
+                        ogg_hash_ver=ogg_hash_ver,
+                        mp3_had_v1=mp3_had_v1,
+                    )
+                    if not matched:
+                        raise AudioIntegrityError(
+                            "文件音频内容已与备份记录不一致，为防覆盖外部修改已拒绝撤销"
+                        )
+                    rec_entry: dict[str, Any] = {
+                        "file_id": fid,
+                        "filename": filename,
+                        "path": str(path),
+                        "backup_file": backup_name,
+                        "reverted": True,
+                    }
+                    if ext in ("ogg", "oga", "opus") and ogg_hash_ver is not None:
+                        rec_entry["ogg_hash_version"] = ogg_hash_ver
+                    entries.append(rec_entry)
+                    if fid in planned_by_fid:
+                        planned_by_fid[fid]["state"] = "aborted_untouched"
+                    _flush_manifest()
+                    continue
+                except Exception as exc:
+                    failed.append(WriteFileOutcome(fid, filename, str(path), False, str(exc)))
+                    continue
+
+            st_cur, _werr = _stat_writable_file(path)
+            if st_cur is None:
                 failed.append(
                     WriteFileOutcome(
                         fid, filename, str(path), False, "文件不存在或无写入权限"
@@ -2268,54 +3430,28 @@ def undo_write_batch(
                 continue
 
             try:
-                payload = backup_rec["payload"]
-                mp3_had_v1: bool | None = None
-                if ext == "mp3" and payload.get("format") == "mutagen":
-                    tags_info = payload.get("tags") or {}
-                    if "had_v1" in tags_info:
-                        mp3_had_v1 = bool(tags_info["had_v1"])
-
-                is_ogg_family = ext in ("ogg", "oga", "opus")
-                ogg_hash_ver = (
-                    backup_rec.get("ogg_hash_version")
-                    or entry.get("ogg_hash_version")
-                    or backup_rec.get("audio_hash_version")
+                post_wav_box: list[tuple[bytes, os.stat_result]] = []
+                post_sha = _verify_and_restore_audio(
+                    path,
+                    ext,
+                    payload,
+                    expected_sha,
+                    ogg_hash_ver=ogg_hash_ver,
+                    mp3_had_v1=mp3_had_v1,
+                    orig_stat=st_cur,
+                    post_wav_out=post_wav_box,
                 )
-                use_legacy_ogg_v1 = is_ogg_family and ogg_hash_ver is None
 
-                if use_legacy_ogg_v1:
-                    cur_v1_sha = _hash_ogg_audio_packets_v1(path)
-                    if cur_v1_sha != expected_sha:
-                        raise AudioIntegrityError(
-                            "文件音频内容已与备份记录不一致，为防覆盖外部修改已拒绝撤销"
-                        )
-                    pre_restore_v2_sha = compute_audio_hash(path, ext)
-                    _restore_payload_to_path(
-                        path, ext, payload, mp3_has_id3v1=mp3_had_v1
+                if post_wav_box and _wav_fast_meta_enabled():
+                    post_raw_w, st = post_wav_box[0]
+                    bext_json, ixml_json, emb_fields = _embedded_meta_to_snapshot(
+                        parse_embedded_stream(io.BytesIO(post_raw_w), file_size=len(post_raw_w))
                     )
-                    post_v2_sha = compute_audio_hash(path, ext)
-                    post_v1_sha = _hash_ogg_audio_packets_v1(path)
-                    if post_v2_sha != pre_restore_v2_sha or post_v1_sha != expected_sha:
-                        raise AudioIntegrityError("撤销后音频哈希校验失败")
-                    post_sha = post_v1_sha
                 else:
-                    cur_sha = compute_audio_hash(path, ext, mp3_has_id3v1=mp3_had_v1)
-                    if cur_sha != expected_sha:
-                        raise AudioIntegrityError(
-                            "文件音频内容已与备份记录不一致，为防覆盖外部修改已拒绝撤销"
-                        )
-                    _restore_payload_to_path(
-                        path, ext, payload, mp3_has_id3v1=mp3_had_v1
-                    )
-                    post_sha = compute_audio_hash(path, ext, mp3_has_id3v1=mp3_had_v1)
-                    if post_sha != expected_sha:
-                        raise AudioIntegrityError("撤销后音频哈希校验失败")
-
-                st = path.stat()
-                bext_json, ixml_json, emb_fields = _read_disk_metadata_snapshot(path, ext)
+                    st = path.stat()
+                    bext_json, ixml_json, emb_fields = _read_disk_metadata_snapshot(path, ext)
                 conflict_fields: list[str] = []
-                rec_after = store.get_file(fid)
-                if rec_after is not None:
+                if rec_now is not None:
                     if isinstance(backup_rec.get("dirty_updates"), dict):
                         restore_dirty = {
                             str(k): str(v)
@@ -2342,7 +3478,21 @@ def undo_write_batch(
                         conflicts_out=conflict_fields,
                     )
 
-                entry["reverted"] = True
+                if entry is not None:
+                    entry["reverted"] = True
+                else:
+                    new_entry: dict[str, Any] = {
+                        "file_id": fid,
+                        "filename": filename,
+                        "path": str(path),
+                        "backup_file": backup_name,
+                        "reverted": True,
+                    }
+                    if ext in ("ogg", "oga", "opus") and ogg_hash_ver is not None:
+                        new_entry["ogg_hash_version"] = ogg_hash_ver
+                    entries.append(new_entry)
+                if fid in planned_by_fid:
+                    planned_by_fid[fid]["state"] = "reverted"
                 _flush_manifest()
                 if conflict_fields:
                     conflict_desc = "、".join(

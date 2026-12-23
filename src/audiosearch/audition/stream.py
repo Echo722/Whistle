@@ -562,14 +562,35 @@ class StreamingPlayer:
                 all_done = False
         return all_done
 
+    def wait_for_all_workers(self, timeout: float = 3.0) -> bool:
+        """Synchronously wait for all active/stopping decoder workers to exit."""
+        return self._join_worker(timeout=timeout)
+
     def wait_for_workers(self, timeout: float = 2.0) -> bool:
         """Synchronously wait for all active/stopping decoder workers to exit."""
         return self._join_worker(timeout=timeout)
 
+    def is_current_path_in(self, paths: Iterable[Path | str]) -> bool:
+        """Return True if the active/current playback stream targets one of ``paths``."""
+        target_keys = {_norm_path_key(p) for p in paths}
+        if not target_keys:
+            return False
+        with self._lock:
+            if self._path is None or _norm_path_key(self._path) not in target_keys:
+                return False
+            cur_worker = self._worker_thread
+            return (
+                self._state == "playing"
+                or self._loading
+                or (cur_worker is not None and cur_worker.is_alive())
+            )
+
     def wait_for_paths(
-        self, paths: Iterable[Path | str], timeout: float = 2.0
+        self, paths: Iterable[Path | str] | None, timeout: float = 3.0
     ) -> bool:
-        """Wait for any active/stopping decoder worker touching ``paths`` to exit."""
+        """Wait for active/stopping decoder workers touching ``paths`` (or all if ``None``)."""
+        if paths is None:
+            return self.wait_for_all_workers(timeout=timeout)
         target_keys = {_norm_path_key(p) for p in paths}
         if not target_keys:
             return True

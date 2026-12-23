@@ -15,6 +15,8 @@ from audiosearch.library.natural_sort import (
 )
 
 SCHEMA_USER_VERSION = 7
+VIDEO_PROBE_VERSION = 2
+_VIDEO_EXT_NAMES: tuple[str, ...] = ("mp4", "mov", "mkv", "webm", "avi", "m4v")
 SYNC_NAT_BACKFILL_MAX_ROWS = 50_000
 
 SCHEMA_SQL = """
@@ -63,6 +65,7 @@ CREATE TABLE IF NOT EXISTS files (
     ixml_json TEXT NOT NULL DEFAULT '{}',
     is_available INTEGER NOT NULL DEFAULT 1,
     indexed_at REAL NOT NULL DEFAULT 0.0,
+    probe_version INTEGER NOT NULL DEFAULT 0,
     UNIQUE(root_id, rel_path)
 );
 
@@ -465,6 +468,27 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE files ADD COLUMN filename_nat TEXT NOT NULL DEFAULT ''")
     if "rel_path_nat" not in file_cols:
         conn.execute("ALTER TABLE files ADD COLUMN rel_path_nat TEXT NOT NULL DEFAULT ''")
+    if "probe_version" not in file_cols:
+        conn.execute("ALTER TABLE files ADD COLUMN probe_version INTEGER NOT NULL DEFAULT 0")
+        placeholders = ",".join("?" for _ in _VIDEO_EXT_NAMES)
+        video_ids = [
+            int(r[0])
+            for r in conn.execute(
+                f"SELECT id FROM files WHERE ext COLLATE NOCASE IN ({placeholders})",
+                _VIDEO_EXT_NAMES,
+            ).fetchall()
+        ]
+        for i in range(0, len(video_ids), 500):
+            chunk = video_ids[i : i + 500]
+            c_ph = ",".join("?" for _ in chunk)
+            conn.execute(
+                f"DELETE FROM waveform_cache WHERE file_id IN ({c_ph})",
+                chunk,
+            )
+            conn.execute(
+                f"DELETE FROM waveform_thumbs WHERE file_id IN ({c_ph})",
+                chunk,
+            )
 
     conn.execute(
         """

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import threading
 import time
 from collections.abc import Callable
@@ -325,6 +326,31 @@ class BatchRenameDialog(QDialog):
             self.status_label.setText(f"批量改名未完成：{msg}")
             self.refresh_all()
 
+    @staticmethod
+    def _resolve_batch_file_ids(batch: Any) -> list[int]:
+        manifest_raw = str(getattr(batch, "manifest_path", "") or "").strip()
+        if not manifest_raw:
+            return []
+        manifest_path = Path(manifest_raw)
+        if not safe_path_exists(manifest_path):
+            return []
+        try:
+            data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except Exception:
+            return []
+        entries = data.get("entries") if isinstance(data, dict) else None
+        if not isinstance(entries, list) or not entries:
+            return []
+        file_ids: list[int] = []
+        for entry in entries:
+            if not isinstance(entry, dict) or "file_id" not in entry:
+                return []
+            try:
+                file_ids.append(int(entry["file_id"]))
+            except (TypeError, ValueError):
+                return []
+        return list(dict.fromkeys(file_ids))
+
     def _on_undo_selected(self) -> None:
         row = self.batches_table.currentRow()
         if row < 0 and self.batches_table.selectionModel() is not None:
@@ -341,7 +367,7 @@ class BatchRenameDialog(QDialog):
             QMessageBox.information(self, "撤销改名批次", "所选改名批次已撤销或不可撤销。")
             return
         if self._before_disk_rename is not None:
-            self._before_disk_rename([])
+            self._before_disk_rename(self._resolve_batch_file_ids(batch))
         try:
             res = undo_rename_batch(self.store, batch.batch_id)
         except Exception as exc:

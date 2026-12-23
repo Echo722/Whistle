@@ -2,15 +2,20 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import sqlite3
+import statistics
 import struct
 import subprocess
 import sys
 import threading
+import time
+from fractions import Fraction
 from pathlib import Path
 
+import av
 import numpy as np
 import pytest
 import soundfile as sf
@@ -19,20 +24,25 @@ import audiosearch.browser.reaper_setup as reaper_setup_mod
 import audiosearch.library.batch_rename as rename_mod
 import audiosearch.library.metadata_writer as writer_mod
 import audiosearch.library.scanner as scanner_mod
+from audiosearch.audioio.video import probe_video
 from audiosearch.browser.main_window import create_app
 from audiosearch.browser.metadata_dialogs import WriteBackDialog
+from audiosearch.catalog.embedded import read_embedded_metadata
 from audiosearch.library.batch_rename import execute_batch_rename, undo_rename_batch
 from audiosearch.library.metadata_writer import (
     _active_write_batch,
     _hash_ogg_audio_packets_v1,
+    build_write_back_preview,
     compute_audio_hash,
     execute_write_back,
     is_write_batch_active,
     is_write_batch_recoverable,
     undo_write_batch,
 )
-from audiosearch.library.scanner import LibraryScanner, _case_fold_1to1
-from audiosearch.library.store import LibraryStore
+from audiosearch.library.peaks import PeakData, compute_file_peaks
+from audiosearch.library.scanner import LibraryScanner, _case_fold_1to1, _ParentScopedCaseIndex
+from audiosearch.library.schema import VIDEO_PROBE_VERSION
+from audiosearch.library.store import LibraryStore, QueryFilter
 from tests.ai.test_browser_ai_ui import _wait_until
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -741,3 +751,549 @@ def test_reaper_setup_atomic_write_retries_transient_permission_error(
     assert target.read_bytes() == b"-- ok\n"
     assert not list(target.parent.glob("*.tmp.*"))
     assert writer_mod.SUPPORTED_WRITE_EXTS >= {"wav", "mp3", "flac", "ogg", "opus"}
+
+
+# --- Follow-up P1 #1: WAV undo preserves sibling LIST/INFO & exact chunk slots ---
+
+
+def test_wav_undo_deleted_managed_chunk_preserves_following_sibling_chunks(
+    tmp_path: Path,
+) -> None:
+    root, store, _rid, scan = _init_library(tmp_path)
+    try:
+        fmt = struct.pack("<HHIIHH", 1, 1, 16000, 32000, 2, 16)
+        extra_info = _chunk(b"LIST", b"INFO" + _chunk(b"ISFT", b"Recorder ABC\x00"))
+        adtl = _chunk(b"LIST", b"adtl" + _chunk(b"labl", b"\x01\x00\x00\x00Marker\x00"))
+
+        # Case A: two trailing LIST/INFO chunks after data; deleting first must not touch second.
+        body_a = (
+            b"WAVE"
+            + _chunk(b"fmt ", fmt)
+            + _chunk(b"data", b"\x00" * 2000)
+            + _chunk(b"LIST", b"INFO" + _chunk(b"INAM", b"Original\x00"))
+            + extra_info
+            + adtl
+        )
+        wav_a = root / "double_after.wav"
+        orig_a = _chunk(b"RIFF", body_a)
+        wav_a.write_bytes(orig_a)
+
+        # Case B: first LIST/INFO before data, second LIST/INFO after data, plus simultaneous
+        # iXML insertion and bext update.
+        bext_old = bytearray(602)
+        bext_old[0:7] = b"olddesc"
+        body_b = (
+            b"WAVE"
+            + _chunk(b"fmt ", fmt)
+            + _chunk(b"bext", bytes(bext_old))
+            + _chunk(b"LIST", b"INFO" + _chunk(b"INAM", b"FrontName\x00"))
+            + _chunk(b"data", b"\x01" * 2000)
+            + extra_info
+        )
+        wav_b = root / "split_around_data.wav"
+        orig_b = _chunk(b"RIFF", body_b)
+        wav_b.write_bytes(orig_b)
+
+        _rep, rows = scan()
+        by_name = {r.filename: r.id for r in rows}
+        fid_a = by_name["double_after.wav"]
+        fid_b = by_name["split_around_data.wav"]
+
+        store.update_file_metadata(fid_a, {"fx_name": ""})
+        store.update_file_metadata(
+            fid_b, {"fx_name": "", "description": "updateddesc", "notes": "added-ixml"}
+        )
+        written = execute_write_back(store, [fid_a, fid_b])
+        assert written.status == "committed" and len(written.succeeded) == 2
+        assert extra_info in wav_a.read_bytes()
+        assert adtl in wav_a.read_bytes()
+        assert extra_info in wav_b.read_bytes()
+
+        undone = undo_write_batch(store, written.batch_id)
+        assert undone.status == "reverted"
+        assert wav_a.read_bytes() == orig_a
+        assert wav_b.read_bytes() == orig_b
+
+        # Case C: legacy backup without chunk_ops still undoes cleanly.
+        store.discard_dirty_metadata([fid_a])
+        store.update_file_metadata(fid_a, {"fx_name": "UpdatedLegacy"})
+        b_legacy = execute_write_back(store, [fid_a])
+        bak_path = Path(b_legacy.backup_dir) / f"{fid_a}.json"
+        brec = json.loads(bak_path.read_text(encoding="utf-8"))
+        assert "chunk_ops" in brec["payload"]
+        brec["payload"].pop("chunk_ops")
+        bak_path.write_text(json.dumps(brec, ensure_ascii=False), encoding="utf-8")
+        u_legacy = undo_write_batch(store, b_legacy.batch_id)
+        assert u_legacy.status == "reverted"
+        assert wav_a.read_bytes() == orig_a
+    finally:
+        store.close()
+
+
+# --- Follow-up P1 #2: Interrupted write-back WAL plan & full reconciliation ---
+
+
+def test_interrupted_write_back_enospc_aborts_and_reconciles_unrecorded_backups(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root, store, _rid, scan = _init_library(tmp_path)
+    db_path = store.db_path
+    try:
+        p1, p2, p3 = root / "a_first.wav", root / "b_second.wav", root / "c_third.wav"
+        for p, freq in ((p1, 220.0), (p2, 440.0), (p3, 660.0)):
+            _tone(p, freq=freq)
+        orig_bytes = [p.read_bytes() for p in (p1, p2, p3)]
+        _rep, rows = scan()
+        ids = [r.id for r in sorted(rows, key=lambda r: r.filename)]
+
+        # 1. ENOSPC on 2nd manifest.json write: file 1 & 2 replaced, file 3 MUST NOT be touched!
+        for fid in ids:
+            store.update_file_metadata(fid, {"description": "changed"})
+        real_write_json = writer_mod._write_json_atomic
+        attempts = {"n": 0}
+
+        def _enospc_on_second_manifest(path: Path, payload: dict) -> None:
+            if path.name == "manifest.json":
+                attempts["n"] += 1
+                if attempts["n"] >= 2:
+                    raise OSError(errno.ENOSPC, "simulated full backup volume")
+            return real_write_json(path, payload)
+
+        monkeypatch.setattr(writer_mod, "_write_json_atomic", _enospc_on_second_manifest)
+        with pytest.raises(OSError) as exc_info:
+            execute_write_back(store, ids)
+        monkeypatch.setattr(writer_mod, "_write_json_atomic", real_write_json)
+        assert exc_info.value.errno == errno.ENOSPC
+        assert p3.read_bytes() == orig_bytes[2], "ENOSPC 后仍继续改写了第 3 份文件"
+    finally:
+        store.close()
+
+    reopened = LibraryStore(db_path)
+    try:
+        batch = reopened.list_write_batches()[0]
+        assert batch.status == "pending"
+        assert is_write_batch_recoverable(batch) is True
+        manifest_data = json.loads(
+            (Path(batch.backup_dir) / "manifest.json").read_text(encoding="utf-8")
+        )
+        assert len(manifest_data["entries"]) == 1
+
+        # Undo reconciles entry #1 + unrecorded backup #2 + confirms untouched planned #3!
+        undo_res = undo_write_batch(reopened, batch.batch_id)
+        assert undo_res.status == "reverted"
+        assert [p.read_bytes() for p in (p1, p2, p3)] == orig_bytes
+        assert not any(read_embedded_metadata(p).description for p in (p1, p2, p3))
+
+        # 2. Missing backup for a modified planned file MUST stay partial_reverted (never reverted).
+        for fid in ids[:2]:
+            reopened.update_file_metadata(fid, {"description": "changed2"})
+        attempts["n"] = 0
+        monkeypatch.setattr(writer_mod, "_write_json_atomic", _enospc_on_second_manifest)
+        with pytest.raises(OSError):
+            execute_write_back(reopened, ids[:2])
+        monkeypatch.setattr(writer_mod, "_write_json_atomic", real_write_json)
+
+        batch2 = reopened.list_write_batches()[0]
+        b2_dir = Path(batch2.backup_dir)
+        (b2_dir / f"{ids[1]}.json").unlink()
+        u_part = undo_write_batch(reopened, batch2.batch_id)
+        assert u_part.status == "partial_reverted"
+        assert [o.file_id for o in u_part.restored] == [ids[0]]
+        assert [o.file_id for o in u_part.failed] == [ids[1]]
+        assert p1.read_bytes() == orig_bytes[0]
+        assert read_embedded_metadata(p2).description == "changed2"
+        # Retry still refuses to falsely mark as 'reverted'!
+        u_retry = undo_write_batch(reopened, batch2.batch_id)
+        assert u_retry.status == "partial_reverted"
+        assert [o.file_id for o in u_retry.failed] == [ids[1]]
+
+        # 3. ENOSPC on initial plan.json write touches ZERO audio files!
+        reopened.update_file_metadata(ids[2], {"description": "never-written"})
+
+        def _enospc_on_plan(path: Path, payload: dict) -> None:
+            if path.name == "plan.json":
+                raise OSError(errno.ENOSPC, "plan write failed")
+            return real_write_json(path, payload)
+
+        monkeypatch.setattr(writer_mod, "_write_json_atomic", _enospc_on_plan)
+        with pytest.raises(OSError):
+            execute_write_back(reopened, [ids[2]])
+        monkeypatch.setattr(writer_mod, "_write_json_atomic", real_write_json)
+        assert p3.read_bytes() == orig_bytes[2]
+        assert reopened.list_write_batches()[0].status == "failed"
+    finally:
+        reopened.close()
+
+
+# --- Follow-up P1 #3: Untagged Ogg/Opus v2 (f4342b1) & v1 (092a95a) undo compat ---
+
+
+def test_untagged_ogg_and_opus_v2_and_v1_backups_and_explicit_version_guard(
+    tmp_path: Path,
+) -> None:
+    root, store, _rid, scan = _init_library(tmp_path)
+    try:
+        ogg = root / "f4342b1.ogg"
+        opus = root / "f4342b1.opus"
+        _tone(ogg, freq=330.0)
+        opus_audio = (0.25 * np.sin(np.arange(9600) * 2.0 * np.pi * 440.0 / 48000)).astype(
+            np.float32
+        )
+        sf.write(str(opus), opus_audio, 48000, format="OGG", subtype="OPUS")
+        v2_ogg = compute_audio_hash(ogg, "ogg")
+        v2_opus = compute_audio_hash(opus, "opus")
+
+        _rep, rows = scan()
+        ids = [r.id for r in rows]
+        for fid in ids:
+            store.update_file_metadata(fid, {"fx_name": "untagged-v2"})
+        res = execute_write_back(store, ids)
+        assert res.status == "committed" and len(res.succeeded) == 2
+
+        # Strip ogg_hash_version while keeping v2 audio_sha256 (exact f4342b1 backup format).
+        bdir = Path(res.backup_dir)
+        mpath = bdir / "manifest.json"
+        manifest = json.loads(mpath.read_text(encoding="utf-8"))
+        for entry in manifest["entries"]:
+            entry.pop("ogg_hash_version", None)
+            bp = bdir / entry["backup_file"]
+            brec = json.loads(bp.read_text(encoding="utf-8"))
+            brec.pop("ogg_hash_version", None)
+            bp.write_text(json.dumps(brec, ensure_ascii=False), encoding="utf-8")
+        mpath.write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+
+        u_v2 = undo_write_batch(store, res.batch_id)
+        assert u_v2.status == "reverted", [f.message for f in u_v2.failed]
+        assert compute_audio_hash(ogg, "ogg") == v2_ogg
+        assert compute_audio_hash(opus, "opus") == v2_opus
+
+        # Explicit ogg_hash_version=2 MUST reject a v1 hash (no silent downgrade).
+        store.update_file_metadata(ids[0], {"fx_name": "strict-v2"})
+        res2 = execute_write_back(store, [ids[0]])
+        bp2 = Path(res2.backup_dir) / f"{ids[0]}.json"
+        brec2 = json.loads(bp2.read_text(encoding="utf-8"))
+        assert brec2["ogg_hash_version"] == 2
+        brec2["audio_sha256"] = _hash_ogg_audio_packets_v1(Path(brec2["path"]))
+        bp2.write_text(json.dumps(brec2, ensure_ascii=False), encoding="utf-8")
+        u_strict = undo_write_batch(store, res2.batch_id)
+        assert u_strict.status == "committed" and len(u_strict.failed) == 1
+        assert "不一致" in u_strict.failed[0].message
+    finally:
+        store.close()
+
+
+# --- Follow-up P1 #4: Deferred SQLite COMMIT failure rolls back tx & disk ---
+
+
+def test_deferred_commit_failure_rolls_back_transaction_and_disk_for_rename_and_undo(
+    tmp_path: Path,
+) -> None:
+    root, store, _rid, scan = _init_library(tmp_path)
+    db_path = store.db_path
+    try:
+        wav = root / "one.wav"
+        _tone(wav)
+        orig_bytes = wav.read_bytes()
+        fid = scan()[1][0].id
+
+        conn = store._conn()
+        conn.executescript(
+            """
+            CREATE TABLE ft_parent(id INTEGER PRIMARY KEY);
+            CREATE TABLE ft_child(
+                id INTEGER REFERENCES ft_parent(id) DEFERRABLE INITIALLY DEFERRED
+            );
+            CREATE TRIGGER reject_commit AFTER UPDATE OF status ON rename_batches
+            WHEN NEW.status='committed' BEGIN INSERT INTO ft_child VALUES(1); END;
+            """
+        )
+        res = execute_batch_rename(store, [fid], "renamed_{OrigName}")
+        assert res.status == "failed"
+        assert conn.in_transaction is False
+        assert wav.exists() and wav.read_bytes() == orig_bytes
+        assert not (root / "renamed_one.wav").exists()
+
+        # Drop commit trigger, run real rename, then fail undo COMMIT via deferred FK!
+        conn.execute("DROP TRIGGER reject_commit")
+        res_ok = execute_batch_rename(store, [fid], "renamed_{OrigName}")
+        assert res_ok.status == "committed"
+        assert (root / "renamed_one.wav").exists()
+
+        conn.executescript(
+            """
+            CREATE TRIGGER reject_revert AFTER UPDATE OF status ON rename_batches
+            WHEN NEW.status='reverted' BEGIN INSERT INTO ft_child VALUES(1); END;
+            """
+        )
+        with pytest.raises(sqlite3.IntegrityError):
+            undo_rename_batch(store, res_ok.batch_id)
+        assert conn.in_transaction is False
+        assert (root / "renamed_one.wav").exists()
+        assert not wav.exists()
+    finally:
+        store.close()
+
+    reopened = LibraryStore(db_path)
+    try:
+        rec = reopened.get_file(fid)
+        assert rec is not None and rec.filename == "renamed_one.wav"
+        assert reopened.get_rename_batch(res_ok.batch_id).status == "committed"
+    finally:
+        reopened.close()
+
+
+# --- Follow-up P1 #5: Independent Unicode parent dirs & 50k path index perf ---
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows NTFS Unicode parent coexistence")
+def test_independent_unicode_parent_dirs_never_exchange_ids(tmp_path: Path) -> None:
+    root, store, _rid, scan = _init_library(tmp_path)
+    try:
+        first = root / "\u1c90" / "x.wav"
+        second = root / "\u10d0" / "x.wav"
+        first_nested = root / "\u1c90" / "sub" / "y.wav"
+        second_nested = root / "\u10d0" / "sub" / "y.wav"
+        _tone(first)
+        _tone(first_nested)
+        _rep1, rows1 = scan()
+        by_rel1 = {r.rel_path: r.id for r in rows1}
+        fid_first = by_rel1["\u1c90/x.wav"]
+        fid_nested = by_rel1["\u1c90/sub/y.wav"]
+        store.update_file_metadata(fid_first, {"notes": "first only"})
+        store.set_note(fid_nested, "nested only")
+
+        if second.exists():
+            pytest.skip("当前卷将 U+1C90 与 U+10D0 视作同一目录")
+        _tone(second, frames=9000)
+        _tone(second_nested, frames=9000)
+        assert not first.samefile(second)
+
+        _rep2, rows2 = scan()
+        assert len(rows2) == 4
+        target = build_write_back_preview(store, [fid_first]).items[0].path
+        assert target.samefile(first)
+        assert store.get_file(fid_nested).full_path.samefile(first_nested)
+        assert store.get_file(fid_nested).note == "nested only"
+    finally:
+        store.close()
+
+
+def test_parent_scoped_case_index_50k_perf_and_cancel() -> None:
+    prefix = (
+        "音效素材库/电影大片/武器打击爆炸/核心素材包_2026_高清无损版/"
+        "Metal_Impacts_Heavy_Library/SubFolder_"
+    )
+    paths = [f"{prefix}{i // 50:04d}/FX_Impact_Heavy_Metal_Hit_{i:05d}.wav" for i in range(50_000)]
+    assert len(paths[0]) >= 109
+
+    ev = threading.Event()
+    times_ms: list[float] = []
+    idx: _ParentScopedCaseIndex | None = None
+    for _ in range(3):
+        t0 = time.perf_counter()
+        idx = _ParentScopedCaseIndex.build(paths, cancel_event=ev)
+        times_ms.append((time.perf_counter() - t0) * 1000.0)
+    assert idx is not None
+    assert len(idx._by_parent) == 1000
+    assert len(idx._folded) == 0  # Strictly lazy: zero upfront Unicode folding!
+    assert statistics.median(times_ms) < 200.0, f"50k init regression: {times_ms}"
+
+    # Cancellation stops build promptly.
+    ev.set()
+    cancelled = _ParentScopedCaseIndex.build(paths, cancel_event=ev)
+    assert len(cancelled._by_parent) == 0
+
+
+# --- Follow-up P2 #8: Upgrade refreshes legacy video metadata & waveform cache ---
+
+
+def _make_synthetic_mp4(
+    path: Path, *, video_sec: int, audio_sec: int, audio_delay_sec: int = 0
+) -> Path:
+    sr = 44100
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with av.open(str(path), mode="w") as dest:
+        video = dest.add_stream("mpeg4", rate=15)
+        video.width, video.height, video.pix_fmt = 64, 64, "yuv420p"
+        audio = dest.add_stream("aac", rate=sr)
+        audio.layout = "stereo"
+        for _ in range(15 * video_sec):
+            vf = av.VideoFrame.from_ndarray(np.zeros((64, 64, 3), dtype="uint8"), format="rgb24")
+            for pkt in video.encode(vf):
+                dest.mux(pkt)
+        for pkt in video.encode():
+            dest.mux(pkt)
+        total_samples = audio_sec * sr
+        for start in range(0, total_samples, 1024):
+            t = np.arange(start, min(start + 1024, total_samples)) / sr
+            mono = 0.35 * np.sin(2.0 * np.pi * 440.0 * t)
+            af = av.AudioFrame.from_ndarray(
+                np.stack([mono, mono]).astype("float32"), format="fltp", layout="stereo"
+            )
+            af.sample_rate = sr
+            af.time_base = Fraction(1, sr)
+            af.pts = start + audio_delay_sec * sr
+            for pkt in audio.encode(af):
+                dest.mux(pkt)
+        for pkt in audio.encode():
+            dest.mux(pkt)
+    return path
+
+
+def test_upgrade_migration_refreshes_legacy_video_metadata_and_peaks_preserving_audio(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "media"
+    delayed = _make_synthetic_mp4(root / "lag.mp4", video_sec=3, audio_sec=2, audio_delay_sec=1)
+    tail = _make_synthetic_mp4(root / "tail.mp4", video_sec=1, audio_sec=2, audio_delay_sec=0)
+    wav = root / "keep.wav"
+    _tone(wav)
+
+    db_path = tmp_path / "upgrade_video.sqlite3"
+    store = LibraryStore(db_path)
+    try:
+        rid = store.add_root(root).id
+        LibraryScanner(db_path).scan_root(rid)
+        recs = {r.filename: r for r in store.query_page(offset=0, limit=20)}
+        lag_id, tail_id, wav_id = recs["lag.mp4"].id, recs["tail.mp4"].id, recs["keep.wav"].id
+
+        # Attach user edits & collection membership that MUST survive upgrade re-probe.
+        store.set_note(tail_id, "keep-video-note")
+        store.set_favorites([tail_id], True)
+        coll = store.create_collection("VideoFavs")
+        store.add_files_to_collection(coll.id, [tail_id])
+        store.update_file_metadata(tail_id, {"notes": "dirty-video-note"})
+
+        # Seed stale legacy f4342b1 state: wrong duration on tail.mp4, bogus 2.023s peaks on lag,
+        # valid peaks on keep.wav, and drop probe_version column to simulate pre-upgrade schema.
+        stale_arr = np.zeros((2, 64, 2), dtype=np.float32)
+        stale_arr[:, :, 0] = -0.5
+        stale_arr[:, :, 1] = 0.5
+        stale_lag_peaks = PeakData(
+            duration_seconds=2.023,
+            sample_rate_hz=44100,
+            channel_count=2,
+            points=64,
+            peaks=stale_arr,
+        )
+        store.save_cached_peaks(
+            lag_id, recs["lag.mp4"].mtime_ns, stale_lag_peaks, requested_points=64
+        )
+        wav_peaks = compute_file_peaks(wav, points=64, mtime_ns=recs["keep.wav"].mtime_ns)
+        store.save_cached_peaks(wav_id, recs["keep.wav"].mtime_ns, wav_peaks, requested_points=64)
+
+        conn = store._conn()
+        with conn:
+            conn.execute("UPDATE files SET duration_sec = 1.0 WHERE id = ?", (tail_id,))
+            conn.execute("ALTER TABLE files DROP COLUMN probe_version")
+    finally:
+        store.close()
+
+    # Reopen store: schema migration adds probe_version & purges ONLY video caches.
+    upgraded = LibraryStore(db_path)
+    try:
+        recs_pre = {r.filename: r for r in upgraded.query_page(offset=0, limit=20)}
+        assert upgraded.get_cached_peaks(lag_id, recs_pre["lag.mp4"].mtime_ns, 64) is None
+        assert upgraded.get_cached_peaks(wav_id, recs_pre["keep.wav"].mtime_ns, 64) is not None
+
+        # First rescan: videos re-probed in place (audio skipped at 0 ms overhead).
+        rep1 = LibraryScanner(db_path).scan_root(rid)
+        assert rep1.updated == 2 and rep1.skipped == 1 and rep1.added == 0 and rep1.removed == 0
+
+        recs_after = {r.filename: r for r in upgraded.query_page(offset=0, limit=20)}
+        assert recs_after["tail.mp4"].id == tail_id
+        assert recs_after["lag.mp4"].id == lag_id
+        assert recs_after["tail.mp4"].duration_sec == pytest.approx(
+            probe_video(tail).duration_sec, abs=0.05
+        )
+        assert recs_after["tail.mp4"].note == "keep-video-note"
+        assert recs_after["tail.mp4"].favorite is True
+        assert upgraded.get_canonical_metadata(tail_id)["notes"] == (
+            "dirty-video-note",
+            "user",
+            True,
+        )
+        coll_ids = [
+            r.id
+            for r in upgraded.query_page(
+                offset=0, limit=20, filters=QueryFilter(collection_id=coll.id)
+            )
+        ]
+        assert coll_ids == [tail_id]
+        pv_row = upgraded._conn().execute(
+            "SELECT probe_version FROM files WHERE id = ?", (tail_id,)
+        ).fetchone()
+        assert int(pv_row["probe_version"]) == VIDEO_PROBE_VERSION
+        fresh_lag_dur = compute_file_peaks(delayed, points=64).duration_seconds
+        assert fresh_lag_dur == pytest.approx(3.0, abs=0.1)
+
+        # Second rescan: all 3 files skipped cleanly!
+        rep2 = LibraryScanner(db_path).scan_root(rid)
+        assert rep2.updated == 0 and rep2.skipped == 3
+    finally:
+        upgraded.close()
+
+
+# --- Follow-up P2 #9: Rename manifest persisted before disk move & truthful error ---
+
+
+def test_rename_persists_manifest_before_move_and_never_lies_about_missing_manifest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root, store, _rid, scan = _init_library(tmp_path)
+    try:
+        wav = root / "one.wav"
+        _tone(wav)
+        fid = scan()[1][0].id
+
+        # 1. Manifest write failure MUST abort before _two_phase_rename touches disk.
+        rename_called = {"n": 0}
+        real_rename = rename_mod._two_phase_rename
+        real_write_manifest = rename_mod._write_manifest_atomic
+
+        def _fail_manifest(path: Path, data: dict) -> None:
+            raise OSError(errno.ENOSPC, "simulated full backup volume")
+
+        def _spy_rename(pairs):
+            rename_called["n"] += 1
+            return real_rename(pairs)
+
+        monkeypatch.setattr(rename_mod, "_write_manifest_atomic", _fail_manifest)
+        monkeypatch.setattr(rename_mod, "_two_phase_rename", _spy_rename)
+        res = execute_batch_rename(store, [fid], "renamed_{OrigName}")
+        assert res.status == "failed"
+        assert rename_called["n"] == 0
+        assert wav.is_file()
+        assert res.manifest_path == ""
+        assert "已保留恢复清单" not in res.failed[0].message
+
+        # 2. If manifest disappears before DB failure + rollback failure, message MUST NOT lie.
+        created_manifests: list[Path] = []
+
+        def _record_manifest(path: Path, data: dict) -> None:
+            created_manifests.append(path)
+            return real_write_manifest(path, data)
+
+        calls = {"n": 0}
+
+        def _fail_second_rename_and_drop_manifest(pairs):
+            calls["n"] += 1
+            if calls["n"] == 2:
+                for mp in created_manifests:
+                    mp.unlink(missing_ok=True)
+                raise PermissionError("locked during rollback")
+            return real_rename(pairs)
+
+        monkeypatch.setattr(rename_mod, "_write_manifest_atomic", _record_manifest)
+        monkeypatch.setattr(rename_mod, "_two_phase_rename", _fail_second_rename_and_drop_manifest)
+        store._conn().execute(
+            "CREATE TRIGGER fail_commit_no_manifest BEFORE UPDATE OF status ON rename_batches "
+            "WHEN NEW.status='committed' BEGIN SELECT RAISE(ABORT, 'db fail'); END"
+        )
+        res2 = execute_batch_rename(store, [fid], "renamed_{OrigName}")
+        assert res2.status == "failed"
+        assert res2.manifest_path == ""
+        assert "已保留恢复清单" not in res2.failed[0].message
+        assert "恢复清单未写入或不存在" in res2.failed[0].message
+    finally:
+        store.close()

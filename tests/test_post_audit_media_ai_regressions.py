@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import json
+import logging
 import os
 import sqlite3
 import threading
 import time
 import wave
+from contextlib import contextmanager
 from fractions import Fraction
 from pathlib import Path
 from types import SimpleNamespace
@@ -25,11 +28,14 @@ from audiosearch.ai.vector_store import LibraryVectorIndex
 from audiosearch.audioio.decode import open_audio_file
 from audiosearch.audioio.video import open_video_audio, probe_video
 from audiosearch.audition import stream as stream_mod
-from audiosearch.audition.render import render_range
+from audiosearch.audition.render import _fit_target_filename, _utf16_code_units, render_range
 from audiosearch.audition.stream import StreamingPlayer
 from audiosearch.browser.audition_controller import AuditionController
 from audiosearch.browser.main_window import BrowserWindow, create_app
+from audiosearch.browser.metadata_dialogs import WriteBackDialog
+from audiosearch.browser.metadata_tools_dialogs import BatchRenameDialog
 from audiosearch.browser.video_preview import VideoFrameWorker
+from audiosearch.library.batch_rename import execute_batch_rename, undo_rename_batch
 from audiosearch.library.scanner import LibraryScanner
 from audiosearch.library.store import LibraryStore
 from audiosearch.retrieval.query.interpret import interpret
@@ -858,3 +864,258 @@ def test_bonus_ui_loading_phase_pause_via_play_button_and_space_key(
     finally:
         open_release.set()
         win.close()
+
+
+# ---------------------------------------------------------------------------
+# Follow-up P2 #6: Empty-ID prepare waits for all active workers + timeout + dialog IDs
+# ---------------------------------------------------------------------------
+
+
+def test_followup_p2_6_wait_for_all_workers_timeout_and_empty_prepare_releases_handle(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    root = tmp_path / "sfx"
+    wav = _write_tone_wav(root / "one.wav")
+    store = LibraryStore(tmp_path / "p2_6.sqlite3")
+    rid = store.add_root(root).id
+    LibraryScanner(store.db_path).scan_root(rid)
+    fid = store.query_page(offset=0, limit=10)[0].id
+
+    renamed_res = execute_batch_rename(store, [fid], "renamed_{OrigName}")
+    assert renamed_res.status == "committed"
+    cur_path = store.get_file(fid).full_path
+    assert cur_path.is_file()
+
+    opened = threading.Event()
+    release = threading.Event()
+
+    @contextmanager
+    def _held_open(file_path: Path):
+        with Path(file_path).open("rb"), sf.SoundFile(str(file_path)) as audio:
+            opened.set()
+            release.wait(5.0)
+            yield audio
+
+    monkeypatch.setattr(stream_mod, "open_audio_file", _held_open)
+    player = StreamingPlayer(_FakeSink(), 8000)
+    status_msgs: list[str] = []
+    fake_ui = SimpleNamespace(
+        audition=player,
+        _current_file=None,
+        store=store,
+        _stop_silent_video=lambda **kw: None,
+        inspector=SimpleNamespace(release_media_handles=lambda: None),
+        _peak_worker=SimpleNamespace(cancel_and_wait=lambda fids: None),
+        thumbnail_manager=SimpleNamespace(wait_for_files=lambda fids: None),
+        statusBar=lambda: SimpleNamespace(showMessage=lambda msg, _ms=0: status_msgs.append(msg)),
+    )
+    timer = threading.Timer(0.25, release.set)
+    try:
+        player.load_and_play(cur_path)
+        assert opened.wait(timeout=2.0)
+
+        # (a) stop() stays non-blocking while wait_for_all_workers / wait_for_paths(None)
+        # return False promptly on timeout without hanging.
+        t0 = time.perf_counter()
+        player.stop()
+        assert (time.perf_counter() - t0) < 0.25
+
+        t1 = time.perf_counter()
+        assert player.wait_for_all_workers(timeout=0.04) is False
+        assert (time.perf_counter() - t1) < 0.5
+
+        t2 = time.perf_counter()
+        assert player.wait_for_paths(None, timeout=0.04) is False
+        assert (time.perf_counter() - t2) < 0.5
+
+        # (b) Timeout in _prepare_files_for_disk_write logs a warning & updates status cleanly.
+        with caplog.at_level(logging.WARNING, logger="audiosearch.browser.main_window"):
+            BrowserWindow._prepare_files_for_disk_write(fake_ui, [], wait_timeout=0.04)
+        assert any("Timed out waiting" in rec.message for rec in caplog.records)
+        assert any("超时" in msg for msg in status_msgs)
+
+        # (c) Empty file_ids [] waits for active/stopping reader so undo rename succeeds.
+        timer.start()
+        BrowserWindow._prepare_files_for_disk_write(fake_ui, [], wait_timeout=3.0)
+        assert undo_rename_batch(store, renamed_res.batch_id).status == "reverted"
+        assert wav.is_file()
+
+        # (d) Unresolvable ID falls back to wait_for_all_workers on AuditionController too.
+        create_app([])
+        ctrl = AuditionController(rate=8000)
+        fake_sink = _FakeSink()
+        ctrl._sink = fake_sink
+        ctrl._player._sink = fake_sink
+        opened.clear()
+        release.clear()
+        timer2 = threading.Timer(0.2, release.set)
+        try:
+            ctrl.play_file(fid, wav)
+            assert opened.wait(timeout=2.0)
+            assert ctrl.wait_for_all_workers(timeout=0.04) is False
+            assert ctrl.wait_for_paths(None, timeout=0.04) is False
+            fake_ctrl_ui = SimpleNamespace(
+                audition=ctrl,
+                _current_file=None,
+                store=store,
+                _stop_silent_video=lambda **kw: None,
+                inspector=SimpleNamespace(release_media_handles=lambda: None),
+                _peak_worker=SimpleNamespace(cancel_and_wait=lambda fids: None),
+                thumbnail_manager=SimpleNamespace(wait_for_files=lambda fids: None),
+            )
+            timer2.start()
+            BrowserWindow._prepare_files_for_disk_write(fake_ctrl_ui, [999999], wait_timeout=3.0)
+            assert ctrl.wait_for_all_workers(timeout=0.05) is True
+            os.rename(wav, root / "after_ctrl_wait.wav")
+            assert (root / "after_ctrl_wait.wav").is_file()
+        finally:
+            timer2.cancel()
+            release.set()
+            ctrl.close()
+    finally:
+        timer.cancel()
+        release.set()
+        player.close()
+        store.close()
+
+
+def test_followup_p2_6_undo_dialogs_resolve_batch_file_ids_and_fallback(
+    tmp_path: Path,
+) -> None:
+    create_app([])
+    root = tmp_path / "sfx_dialogs"
+    wav1 = _write_tone_wav(root / "alpha.wav")
+    _write_tone_wav(root / "beta.wav")
+
+    store = LibraryStore(tmp_path / "p2_6_dialogs.sqlite3")
+    rid = store.add_root(root).id
+    LibraryScanner(store.db_path).scan_root(rid)
+    recs = {r.filename: r for r in store.query_page(offset=0, limit=10)}
+    fid1 = recs["alpha.wav"].id
+    fid2 = recs["beta.wav"].id
+
+    try:
+        # 1. BatchRenameDialog._on_undo_selected resolves manifest file_ids.
+        ren_res = execute_batch_rename(store, [fid1], "ren_{OrigName}")
+        assert ren_res.status == "committed"
+        seen_rename_ids: list[list[int]] = []
+        ren_dlg = BatchRenameDialog(
+            store,
+            [fid1, fid2],
+            before_disk_rename=lambda ids: seen_rename_ids.append(list(ids)),
+        )
+        try:
+            assert ren_dlg.batches_table.rowCount() == 1
+            ren_dlg.batches_table.setCurrentCell(0, 0)
+            ren_dlg._on_undo_selected()
+            assert seen_rename_ids == [[fid1]]
+            assert wav1.is_file()
+            assert BatchRenameDialog._resolve_batch_file_ids(
+                SimpleNamespace(manifest_path=str(tmp_path / "missing_manifest.json"))
+            ) == []
+        finally:
+            ren_dlg.close()
+
+        # 2. WriteBackDialog write->immediate-undo clears worker cleanly & resolves batch IDs.
+        store.update_file_metadata(fid1, {"description": "written-desc"}, source="user")
+        seen_wb_ids: list[list[int]] = []
+        wb_dlg = WriteBackDialog(
+            store,
+            None,
+            before_disk_write=lambda ids: seen_wb_ids.append(list(ids)),
+        )
+        try:
+            assert wb_dlg.preview_table.rowCount() == 1
+            wb_dlg._on_execute_write()
+            _pump_qt(lambda: wb_dlg.batches_table.rowCount() == 1, timeout=5.0)
+            assert wb_dlg._is_operation_running() is False
+            assert wb_dlg._worker_thread is None
+
+            # Simulate an interrupted batch having a sibling backup file outside manifest.json.
+            batch_rec = store.list_write_batches(limit=1)[0]
+            extra_backup = Path(batch_rec.backup_dir) / f"{fid2}.json"
+            extra_backup.write_text(json.dumps({"file_id": fid2}), encoding="utf-8")
+            assert WriteBackDialog._resolve_batch_file_ids(batch_rec) == [fid1, fid2]
+            extra_backup.unlink()
+
+            wb_dlg.batches_table.setCurrentCell(0, 0)
+            wb_dlg.batches_table.selectRow(0)
+            wb_dlg._on_undo_selected()
+            _pump_qt(
+                lambda: wb_dlg.batches_table.item(0, 3).text() == "已撤销",
+                timeout=5.0,
+            )
+            assert wb_dlg._is_operation_running() is False
+            assert wb_dlg._worker_thread is None
+            assert seen_wb_ids == [[fid1], [fid1]]
+            assert WriteBackDialog._resolve_batch_file_ids(
+                SimpleNamespace(backup_dir=str(tmp_path / "missing_backup_dir"))
+            ) == []
+        finally:
+            wb_dlg.close()
+    finally:
+        store.close()
+
+
+# ---------------------------------------------------------------------------
+# Follow-up P3 #7: Windows UTF-16 code-unit filename budget for render_range
+# ---------------------------------------------------------------------------
+
+
+def test_followup_p3_7_render_utf16_code_unit_budget_and_boundaries(
+    tmp_path: Path,
+) -> None:
+    out_dir = tmp_path / "renders"
+
+    # (a) Exact 256 UTF-16 unit repro: 192 ASCII + 16 astral emoji + pitch suffix.
+    source = _write_tone_wav(tmp_path / ("a" * 192 + "🎵" * 16 + ".wav"))
+    target = render_range(source, out_dir=out_dir, pitch_semitones=2.0)
+    assert target.is_file()
+    encoded = target.name.encode("utf-16-le")
+    assert len(encoded) // 2 == _utf16_code_units(target.name) <= 240
+
+    # (b) Near-limit emoji stems with pitch + preserve_pitch + fade remain distinct & valid.
+    emoji_a = _write_tone_wav(tmp_path / ("🎵" * 116 + "_1.wav"))
+    emoji_b = _write_tone_wav(tmp_path / ("🎵" * 116 + "_2.wav"))
+    out_a = render_range(
+        emoji_a,
+        out_dir=out_dir,
+        fade_ms=10.0,
+        pitch_semitones=2.0,
+        rate=1.25,
+        preserve_pitch=True,
+    )
+    out_b = render_range(
+        emoji_b,
+        out_dir=out_dir,
+        fade_ms=10.0,
+        pitch_semitones=2.0,
+        rate=1.25,
+        preserve_pitch=True,
+    )
+    assert out_a.is_file() and out_b.is_file()
+    assert out_a != out_b
+    assert out_a.name.endswith("_10ms_fade.wav") and "_pp" in out_a.stem
+    assert len(out_a.name.encode("utf-16-le")) // 2 <= 240
+    assert len(out_b.name.encode("utf-16-le")) // 2 <= 240
+
+    # (c) Odd UTF-16 budget boundary never splits astral surrogate pairs & strips trailing dots.
+    odd_suffix = "_" + "x" * 28 + ".wav"  # 33 UTF-16 units -> budget 207
+    fitted_odd = _fit_target_filename("a" * 192 + "🎵" * 16, odd_suffix)
+    assert fitted_odd.endswith(odd_suffix)
+    assert len(fitted_odd.encode("utf-16-le")) // 2 == 239 <= 240
+
+    tiny_suffix = "_" + "x" * 234 + ".wav"  # 239 UTF-16 units -> budget 1
+    fitted_tiny = _fit_target_filename("🎵" * 10, tiny_suffix)
+    assert fitted_tiny == f"c{tiny_suffix}"
+    assert len(fitted_tiny.encode("utf-16-le")) // 2 == 240
+
+    dots_only = _fit_target_filename("   ...   " + "🎵" * 20, "_" + "x" * 227 + ".wav")
+    assert dots_only == f"clip_{'x' * 227}.wav"
+    assert len(dots_only.encode("utf-16-le")) // 2 <= 240
+
+    trail_dots = _fit_target_filename("foo...   " + "🎵" * 20, "_" + "x" * 227 + ".wav")
+    assert trail_dots == f"foo_{'x' * 227}.wav"
+    assert len(trail_dots.encode("utf-16-le")) // 2 <= 240

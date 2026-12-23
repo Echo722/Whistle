@@ -177,8 +177,11 @@ class AuditionController(QObject):
     def device_available(self) -> bool:
         return self._sink.available()
 
+    def wait_for_all_workers(self, timeout: float = 3.0) -> bool:
+        return self._player.wait_for_all_workers(timeout=timeout)
+
     def wait_for_paths(
-        self, paths: Iterable[Path | str], timeout: float = 2.0
+        self, paths: Iterable[Path | str] | None, timeout: float = 3.0
     ) -> bool:
         return self._player.wait_for_paths(paths, timeout=timeout)
 

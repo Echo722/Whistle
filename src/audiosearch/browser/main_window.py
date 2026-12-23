@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
 import math
 import os
 import sqlite3
@@ -160,6 +161,8 @@ from audiosearch.library.store import (
 from audiosearch.library.ucs import parse_ucs_filename
 
 OVERVIEW_POINTS = 2048
+_DISK_WRITE_WAIT_TIMEOUT_SEC = 3.0
+logger = logging.getLogger(__name__)
 
 
 def _strip_one_shot_cli_args(argv: list[str]) -> list[str]:
@@ -7625,28 +7628,81 @@ class BrowserWindow(QMainWindow):
         else:
             self.statusBar().showMessage("选中文件名中未检测到可识别的 UCS 规范前缀", 3500)
 
-    def _prepare_files_for_disk_write(self, file_ids: list[int]) -> None:
+    def _prepare_files_for_disk_write(
+        self,
+        file_ids: list[int],
+        *,
+        wait_timeout: float = _DISK_WRITE_WAIT_TIMEOUT_SEC,
+    ) -> None:
         target_set = {int(fid) for fid in file_ids} if file_ids else set()
         target_paths: list[Path] = []
+        resolved_all_paths = False
         if target_set:
             try:
                 recs = self.store.get_files_by_ids(list(target_set))
-                target_paths = [rec.full_path for rec in recs.values()]
+                target_paths = [
+                    recs[fid].full_path for fid in target_set if fid in recs
+                ]
+                resolved_all_paths = len(target_paths) == len(target_set)
             except Exception:
                 target_paths = []
+                resolved_all_paths = False
         audition_fid = getattr(self.audition, "current_file_id", None)
         affects_playback = (
-            not target_set
+            not resolved_all_paths
             or (self._current_file is not None and self._current_file.id in target_set)
             or (audition_fid is not None and int(audition_fid) in target_set)
         )
+        if (
+            not affects_playback
+            and target_paths
+            and not hasattr(self.audition, "current_file_id")
+        ):
+            cur_checker = getattr(self.audition, "is_current_path_in", None)
+            if callable(cur_checker) and cur_checker(target_paths):
+                affects_playback = True
         if affects_playback:
             self.audition.stop()
             self._stop_silent_video(reset_pos=True, clear_state=True)
-        if target_paths:
+        released = True
+        if resolved_all_paths and target_paths:
             waiter = getattr(self.audition, "wait_for_paths", None)
             if callable(waiter):
-                waiter(target_paths)
+                released = bool(waiter(target_paths, timeout=wait_timeout))
+        else:
+            wait_all = getattr(self.audition, "wait_for_all_workers", None)
+            if callable(wait_all):
+                released = bool(wait_all(timeout=wait_timeout))
+            else:
+                wait_workers = getattr(self.audition, "wait_for_workers", None)
+                if callable(wait_workers):
+                    released = bool(wait_workers(timeout=wait_timeout))
+                else:
+                    waiter = getattr(self.audition, "wait_for_paths", None)
+                    if callable(waiter):
+                        try:
+                            released = bool(waiter(None, timeout=wait_timeout))
+                        except TypeError:
+                            released = True
+        if not released:
+            logger.warning(
+                "Timed out waiting %.1fs for audition decoder workers to release handles "
+                "(resolved_all_paths=%s, target_count=%d)",
+                wait_timeout,
+                resolved_all_paths,
+                len(target_set),
+            )
+            status_bar_fn = getattr(self, "statusBar", None)
+            if callable(status_bar_fn):
+                try:
+                    sb = status_bar_fn()
+                    if sb is not None:
+                        sb.showMessage(
+                            "等待试听解码线程释放文件句柄超时，将继续尝试磁盘操作",
+                            4000,
+                        )
+                except Exception:
+                    pass
         inspector_fid = getattr(self.inspector, "_current_file_id", None)
         if (
             not target_set
