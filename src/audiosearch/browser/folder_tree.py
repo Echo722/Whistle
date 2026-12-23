@@ -430,9 +430,15 @@ class FolderTree(QTreeWidget):
         keep_location: TreeLocation | None = None,
         keep_target: SidebarViewTarget | None = None,
     ) -> None:
-        expanded_folders = self._snapshot_expanded_folders()
+        expanded_physical = self._snapshot_expanded_folders()
+        expanded_collections = self._snapshot_expanded_collection_folders()
         self._suppress_signal = True
         try:
+            self._drag_item = None
+            self._drag_start_pos = None
+            self._press_prev_item = None
+            self._hover_branch_index = QModelIndex()
+            self._drop_indicator = None
             self.clear()
             total = self._store.total_file_count()
             self._all_item = QTreeWidgetItem(["全部素材"])
@@ -490,7 +496,21 @@ class FolderTree(QTreeWidget):
                 folders_with_sub = self._store.folder_ids_with_children(
                     [cf.folder_id for cf in all_cf_flat if cf.folder_id is not None]
                 )
-                verify_disk_each = len(all_cf_flat) <= 50
+                cf_offline_fids: set[int] = set()
+                cf_by_root: dict[int, list[tuple[int, str, int]]] = {}
+                for cf in all_cf_flat:
+                    if cf.folder_id is not None:
+                        f_obj = self._store.get_folder(cf.folder_id)
+                        if f_obj is not None:
+                            cf_by_root.setdefault(cf.root_id, []).append(
+                                (f_obj.id, f_obj.rel_path, f_obj.file_count)
+                            )
+                for rid, f_specs in cf_by_root.items():
+                    root_obj = roots_by_id.get(rid) or self._store.get_root(rid)
+                    if root_obj is not None and root_obj.is_online:
+                        cf_offline_fids.update(
+                            self._store.offline_folder_ids(rid, f_specs)
+                        )
                 for coll in collections:
                     c_item = QTreeWidgetItem([coll.name])
                     c_item.setData(0, _KIND_ROLE, KIND_COLLECTION)
@@ -499,26 +519,23 @@ class FolderTree(QTreeWidget):
                     c_item.setData(0, _COUNT_ROLE, f"{coll.file_count:,}")
                     c_item.setToolTip(
                         0,
-                        f"合集「{coll.name}」：包含 {coll.folder_count} 个目录 / 共 {coll.file_count:,} 条（支持直接拖入音频）",
+                        f"合集「{coll.name}」：包含 {coll.folder_count} 个目录 / "
+                        f"共 {coll.file_count:,} 条（支持直接拖入音频）",
                     )
                     self.addTopLevelItem(c_item)
                     for cf in all_cf_map.get(coll.id, ()):
-                        root_obj = roots_by_id.get(cf.root_id) or self._store.get_root(cf.root_id)
+                        root_obj = roots_by_id.get(cf.root_id) or self._store.get_root(
+                            cf.root_id
+                        )
                         root_path = cf.root_path
                         full = (
                             str(Path(root_path) / Path(cf.folder_rel_path))
                             if cf.folder_rel_path
                             else root_path
                         )
-                        root_online = (
-                            root_obj.is_online
-                            if root_obj is not None
-                            else safe_path_exists(root_path)
-                        )
-                        folder_online = (
-                            root_online and safe_path_exists(full)
-                            if verify_disk_each
-                            else root_online
+                        root_online = bool(root_obj.is_online) if root_obj is not None else False
+                        folder_online = root_online and (
+                            cf.folder_id is None or cf.folder_id not in cf_offline_fids
                         )
                         cf_item = QTreeWidgetItem([cf.label])
                         cf_item.setData(0, _KIND_ROLE, KIND_COLLECTION_FOLDER)
@@ -546,8 +563,12 @@ class FolderTree(QTreeWidget):
                 add_item.setToolTip(0, "点击创建虚拟合集分组（像 REAPER ME 分割线一样收纳常用目录与音频）")
                 self.addTopLevelItem(add_item)
 
-            for rid, rp in sorted(expanded_folders, key=lambda x: (x[0], len(x[1]))):
+            for rid, rp in sorted(expanded_physical, key=lambda x: (x[0], len(x[1]))):
                 self._expand_folder_path(rid, rp)
+            for cid, cf_id, rp in sorted(
+                expanded_collections, key=lambda x: (x[0], x[1], len(x[2]))
+            ):
+                self._expand_collection_folder_path(cid, cf_id, rp)
             if self._local_div is not None:
                 self._local_div.setExpanded(self._local_roots_expanded)
 
@@ -667,6 +688,8 @@ class FolderTree(QTreeWidget):
 
     def _snapshot_expanded_folders(self) -> set[tuple[int, str]]:
         out: set[tuple[int, str]] = set()
+        if self._local_div is None:
+            return out
 
         def _walk(item: QTreeWidgetItem) -> None:
             if item.isExpanded():
@@ -679,9 +702,97 @@ class FolderTree(QTreeWidget):
             for i in range(item.childCount()):
                 _walk(item.child(i))
 
-        for idx in range(self.topLevelItemCount()):
-            _walk(self.topLevelItem(idx))
+        for idx in range(self._local_div.childCount()):
+            _walk(self._local_div.child(idx))
         return out
+
+    def _snapshot_expanded_collection_folders(self) -> set[tuple[int, int, str]]:
+        out: set[tuple[int, int, str]] = set()
+
+        def _walk_cf(coll_id: int, cf_id: int, item: QTreeWidgetItem) -> None:
+            if item.isExpanded():
+                kind = item.data(0, _KIND_ROLE)
+                if kind == KIND_COLLECTION_FOLDER:
+                    out.add((coll_id, cf_id, ""))
+                elif kind == _KIND_FOLDER:
+                    rp = str(item.data(0, _REL_PATH_ROLE) or "")
+                    out.add((coll_id, cf_id, rp))
+            for i in range(item.childCount()):
+                _walk_cf(coll_id, cf_id, item.child(i))
+
+        for idx in range(self.topLevelItemCount()):
+            top = self.topLevelItem(idx)
+            if top.data(0, _KIND_ROLE) != KIND_COLLECTION:
+                continue
+            cid = top.data(0, _COLL_ID_ROLE)
+            if cid is None:
+                continue
+            for j in range(top.childCount()):
+                cf_item = top.child(j)
+                if cf_item.data(0, _KIND_ROLE) != KIND_COLLECTION_FOLDER:
+                    continue
+                cf_id = cf_item.data(0, _CF_ID_ROLE)
+                if cf_id is not None:
+                    _walk_cf(int(cid), int(cf_id), cf_item)
+        return out
+
+    def _find_collection_folder_item(
+        self, collection_id: int, cf_id: int
+    ) -> QTreeWidgetItem | None:
+        for idx in range(self.topLevelItemCount()):
+            top = self.topLevelItem(idx)
+            if (
+                top.data(0, _KIND_ROLE) != KIND_COLLECTION
+                or top.data(0, _COLL_ID_ROLE) != collection_id
+            ):
+                continue
+            for j in range(top.childCount()):
+                ch = top.child(j)
+                if (
+                    ch.data(0, _KIND_ROLE) == KIND_COLLECTION_FOLDER
+                    and ch.data(0, _CF_ID_ROLE) == cf_id
+                ):
+                    return ch
+        return None
+
+    def _expand_collection_folder_path(
+        self, collection_id: int, cf_id: int, rel_path: str
+    ) -> None:
+        cf_item = self._find_collection_folder_item(collection_id, cf_id)
+        if cf_item is None:
+            return
+        if not cf_item.data(0, _LOADED_ROLE):
+            self._on_expanded(cf_item)
+        cf_item.setExpanded(True)
+        if not rel_path:
+            return
+        base_rel = str(cf_item.data(0, _REL_PATH_ROLE) or "").strip("/")
+        target_rel = rel_path.strip("/")
+        if base_rel:
+            if target_rel == base_rel:
+                return
+            if not target_rel.startswith(base_rel + "/"):
+                return
+            suffix = target_rel[len(base_rel) + 1 :]
+        else:
+            suffix = target_rel
+        cur = cf_item
+        acc = [p for p in base_rel.split("/") if p]
+        for part in (p for p in suffix.split("/") if p):
+            acc.append(part)
+            want = "/".join(acc)
+            matched = None
+            for i in range(cur.childCount()):
+                ch = cur.child(i)
+                if str(ch.data(0, _REL_PATH_ROLE) or "") == want:
+                    matched = ch
+                    break
+            if matched is None:
+                return
+            if not matched.data(0, _LOADED_ROLE):
+                self._on_expanded(matched)
+            matched.setExpanded(True)
+            cur = matched
 
     def _expand_folder_path(self, root_id: int, rel_path: str) -> None:
         root_item = self.find_root_item(root_id)
@@ -735,10 +846,16 @@ class FolderTree(QTreeWidget):
         return item
 
     def _make_folder_item(
-        self, folder: FolderRecord, root_path: str, *, root_online: bool = True
+        self,
+        folder: FolderRecord,
+        root_path: str,
+        *,
+        root_online: bool = True,
+        folder_online: bool | None = None,
+        collection_id: int | None = None,
     ) -> QTreeWidgetItem:
         full = str(Path(root_path) / Path(folder.rel_path))
-        folder_online = root_online and safe_path_exists(full)
+        is_online = bool(root_online) if folder_online is None else bool(folder_online)
         item = QTreeWidgetItem([folder.name])
         item.setData(0, _KIND_ROLE, _KIND_FOLDER)
         item.setData(0, _ROOT_ID_ROLE, folder.root_id)
@@ -747,9 +864,11 @@ class FolderTree(QTreeWidget):
         item.setData(0, _FULL_PATH_ROLE, full)
         item.setData(0, _LOADED_ROLE, False)
         item.setData(0, _COUNT_ROLE, f"{folder.file_count:,}")
-        item.setData(0, _OFFLINE_ROLE, not folder_online)
+        item.setData(0, _OFFLINE_ROLE, not is_online)
+        if collection_id is not None:
+            item.setData(0, _COLL_ID_ROLE, int(collection_id))
         item.setToolTip(0, full)
-        if not folder_online:
+        if not is_online:
             item.setForeground(0, theme.OFFLINE)
         if self._store.has_child_folders(folder.id):
             self._add_dummy(item)
@@ -788,9 +907,28 @@ class FolderTree(QTreeWidget):
         root = self._store.get_root(root_id)
         root_path = root.path if root is not None else ""
         root_online = root.is_online if root is not None else False
+        raw_coll_id = item.data(0, _COLL_ID_ROLE)
+        parent_coll_id = (
+            int(raw_coll_id)
+            if raw_coll_id is not None and kind in (KIND_COLLECTION_FOLDER, _KIND_FOLDER)
+            else None
+        )
         children = self._store.list_folders(root_id, parent_id=folder_id)
+        offline_fids = (
+            self._store.offline_folder_ids(
+                root_id, [(c.id, c.rel_path, c.file_count) for c in children]
+            )
+            if root_online
+            else {c.id for c in children}
+        )
         for child in children:
-            child_item = self._make_folder_item(child, root_path, root_online=root_online)
+            child_item = self._make_folder_item(
+                child,
+                root_path,
+                root_online=root_online,
+                folder_online=root_online and (child.id not in offline_fids),
+                collection_id=parent_coll_id,
+            )
             item.addChild(child_item)
         item.setData(0, _LOADED_ROLE, True)
 
@@ -957,7 +1095,19 @@ class FolderTree(QTreeWidget):
         self._press_prev_item = None
         if item is self.currentItem() and (self._selection_is_ancestor_proxy or same_as_before):
             self._selection_is_ancestor_proxy = False
-            if kind in (_KIND_ALL, _KIND_ROOT, _KIND_FOLDER):
+            coll_id = item.data(0, _COLL_ID_ROLE)
+            if kind == _KIND_FOLDER and coll_id is not None:
+                self.viewSelected.emit(
+                    SidebarViewTarget(
+                        kind=KIND_COLLECTION_FOLDER,
+                        collection_id=int(coll_id),
+                        root_id=item.data(0, _ROOT_ID_ROLE),
+                        folder_id=item.data(0, _FOLDER_ID_ROLE),
+                        folder_rel_path=str(item.data(0, _REL_PATH_ROLE) or ""),
+                        display_path=str(item.data(0, _FULL_PATH_ROLE) or ""),
+                    )
+                )
+            elif kind in (_KIND_ALL, _KIND_ROOT, _KIND_FOLDER):
                 self.locationSelected.emit(self._location_for_item(item))
             elif kind in (
                 KIND_FAVORITES,
@@ -969,7 +1119,7 @@ class FolderTree(QTreeWidget):
                 self.viewSelected.emit(
                     SidebarViewTarget(
                         kind=str(kind),
-                        collection_id=item.data(0, _COLL_ID_ROLE),
+                        collection_id=coll_id,
                         root_id=item.data(0, _ROOT_ID_ROLE),
                         folder_id=item.data(0, _FOLDER_ID_ROLE),
                         folder_rel_path=str(item.data(0, _REL_PATH_ROLE) or ""),
@@ -1002,6 +1152,17 @@ class FolderTree(QTreeWidget):
         if kind == KIND_ADD_COLLECTION:
             self.clear_selection_silent()
             self.createCollectionRequested.emit()
+            return
+        if kind == _KIND_FOLDER and current.data(0, _COLL_ID_ROLE) is not None:
+            target = SidebarViewTarget(
+                kind=KIND_COLLECTION_FOLDER,
+                collection_id=int(current.data(0, _COLL_ID_ROLE)),
+                root_id=current.data(0, _ROOT_ID_ROLE),
+                folder_id=current.data(0, _FOLDER_ID_ROLE),
+                folder_rel_path=str(current.data(0, _REL_PATH_ROLE) or ""),
+                display_path=str(current.data(0, _FULL_PATH_ROLE) or ""),
+            )
+            self.viewSelected.emit(target)
             return
         if kind in (
             KIND_FAVORITES,
@@ -1699,6 +1860,8 @@ class FolderTree(QTreeWidget):
             if paths:
                 self.urlsDroppedOnCollection.emit(coll_id, paths)
                 event.acceptProposedAction()
+                return
+        event.ignore()
 
     def paintEvent(self, event: QPaintEvent) -> None:  # noqa: N802
         super().paintEvent(event)

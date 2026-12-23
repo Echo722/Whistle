@@ -5,7 +5,6 @@ from __future__ import annotations
 import array
 import ctypes
 import os
-import sqlite3
 import subprocess
 import threading
 from collections import OrderedDict, deque
@@ -52,6 +51,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from audiosearch.audioio.video import is_video_path
 from audiosearch.browser import theme
 from audiosearch.browser.file_drag import start_file_drag, start_files_drag
 from audiosearch.browser.formatting import (
@@ -67,7 +67,13 @@ from audiosearch.browser.waveform_delegate import (
     paint_selection_chrome,
 )
 from audiosearch.library.natural_sort import natural_path_sort_key, natural_sort_key
-from audiosearch.library.store import FileRecord, FolderRecord, LibraryStore, QueryFilter
+from audiosearch.library.store import (
+    FileRecord,
+    FolderRecord,
+    LibraryStore,
+    QueryFilter,
+    safe_path_exists,
+)
 
 PAGE_SIZE = 200
 MAX_CACHED_PAGES = 64
@@ -144,7 +150,7 @@ _HANDLED_ROLES = frozenset(
 
 
 class _PageLoaderSignals(QObject):
-    pageLoaded = Signal(int, int, list)  # (snapshot_gen, page_idx, list[FileRecord])
+    pageLoaded = Signal(int, int, object, bool)  # (gen, page_idx, list[FileRecord], ok)
 
 
 class _PageLoader:
@@ -225,6 +231,7 @@ class _PageLoader:
                     gen, page_idx, params = self._queue.popleft()
                     if gen < self._latest_gen:
                         continue
+                ok = True
                 try:
                     if "page_ids" in params:
                         records = self._store.query_page_by_ids(params["page_ids"])
@@ -232,11 +239,12 @@ class _PageLoader:
                         records = self._store.query_page(**params)
                 except Exception:
                     records = []
+                    ok = False
                 with self._cond:
                     stale = self._stop or gen < self._latest_gen
                 if not stale:
                     try:
-                        self._signals.pageLoaded.emit(gen, page_idx, records)
+                        self._signals.pageLoaded.emit(gen, page_idx, records, ok)
                     except RuntimeError:
                         return
         finally:
@@ -256,18 +264,10 @@ class _IdIndexBuilder:
         self._cond = threading.Condition()
         self._pending: tuple[int, tuple[Any, ...], dict[str, Any]] | None = None
         self._active_cancel: threading.Event | None = None
-        self._active_conn: sqlite3.Connection | None = None
+        self._active_tid: int | None = None
         self._latest_gen = 0
         self._stop = False
         self._thread: threading.Thread | None = None
-
-    @staticmethod
-    def _interrupt_conn(conn: sqlite3.Connection | None) -> None:
-        if conn is not None:
-            try:
-                conn.interrupt()
-            except sqlite3.Error:
-                pass
 
     def _ensure_thread_locked(self) -> None:
         if self._thread is None:
@@ -277,40 +277,40 @@ class _IdIndexBuilder:
             self._thread.start()
 
     def submit(self, gen: int, cache_key: tuple[Any, ...], params: dict[str, Any]) -> None:
-        conn_to_interrupt: sqlite3.Connection | None = None
+        tid_to_interrupt: int | None = None
         with self._cond:
             if self._stop or gen < self._latest_gen:
                 return
             self._latest_gen = max(self._latest_gen, gen)
             if self._active_cancel is not None:
                 self._active_cancel.set()
-            conn_to_interrupt = self._active_conn
+            tid_to_interrupt = self._active_tid
             self._pending = (gen, cache_key, params)
             self._ensure_thread_locked()
             self._cond.notify()
-        self._interrupt_conn(conn_to_interrupt)
+        self._store.interrupt_thread(tid_to_interrupt)
 
     def invalidate(self, gen: int) -> None:
-        conn_to_interrupt: sqlite3.Connection | None = None
+        tid_to_interrupt: int | None = None
         with self._cond:
             self._latest_gen = max(self._latest_gen, gen)
             self._pending = None
             if self._active_cancel is not None:
                 self._active_cancel.set()
-            conn_to_interrupt = self._active_conn
-        self._interrupt_conn(conn_to_interrupt)
+            tid_to_interrupt = self._active_tid
+        self._store.interrupt_thread(tid_to_interrupt)
 
     def begin_shutdown(self) -> threading.Thread | None:
-        conn_to_interrupt: sqlite3.Connection | None = None
+        tid_to_interrupt: int | None = None
         with self._cond:
             thread = self._thread
             self._stop = True
             self._pending = None
             if self._active_cancel is not None:
                 self._active_cancel.set()
-            conn_to_interrupt = self._active_conn
+            tid_to_interrupt = self._active_tid
             self._cond.notify_all()
-        self._interrupt_conn(conn_to_interrupt)
+        self._store.interrupt_thread(tid_to_interrupt)
         return thread
 
     def shutdown(self, timeout: float = 1.5) -> None:
@@ -319,6 +319,7 @@ class _IdIndexBuilder:
             thread.join(timeout=timeout)
 
     def _run(self) -> None:
+        my_tid = threading.get_ident()
         try:
             while True:
                 with self._cond:
@@ -332,7 +333,8 @@ class _IdIndexBuilder:
                         continue
                     cancel_ev = threading.Event()
                     self._active_cancel = cancel_ev
-                    self._active_conn = self._store._conn()
+                    self._store._conn()
+                    self._active_tid = my_tid
                 try:
                     ids = self._store.query_sorted_id_array(**params, cancel_event=cancel_ev)
                 except Exception:
@@ -340,7 +342,7 @@ class _IdIndexBuilder:
                 with self._cond:
                     if self._active_cancel is cancel_ev:
                         self._active_cancel = None
-                    self._active_conn = None
+                    self._active_tid = None
                     stale = self._stop or gen < self._latest_gen or cancel_ev.is_set()
                 if not stale and ids is not None:
                     try:
@@ -348,6 +350,8 @@ class _IdIndexBuilder:
                     except RuntimeError:
                         return
         finally:
+            with self._cond:
+                self._active_tid = None
             self._store.close_current_thread()
 
 
@@ -488,7 +492,6 @@ class FileTableModel(QAbstractTableModel):
                 self.index(self._total_count - 1, len(COLUMNS) - 1),
                 [Qt.ItemDataRole.FontRole],
             )
-            self.layoutChanged.emit()
 
     def ai_hit_for(self, file_id: int) -> Any | None:
         if not self._ai_mode:
@@ -727,10 +730,18 @@ class FileTableModel(QAbstractTableModel):
             if ev_gen == self._snapshot_gen:
                 self._in_flight_pages.discard(ev_page)
 
-    def _on_page_loaded(self, gen: int, page_idx: int, records: list[FileRecord]) -> None:
+    def _on_page_loaded(
+        self,
+        gen: int,
+        page_idx: int,
+        records: list[FileRecord],
+        ok: bool = True,
+    ) -> None:
         if gen != self._snapshot_gen:
             return
         self._in_flight_pages.discard(page_idx)
+        if not ok:
+            return
         self._pages[page_idx] = records
         self._pages.move_to_end(page_idx)
         while len(self._pages) > MAX_CACHED_PAGES:
@@ -995,7 +1006,9 @@ class FileTableModel(QAbstractTableModel):
         col = index.column()
         extra = Qt.ItemFlag.ItemIsDragEnabled
         if 0 <= col < len(COLUMNS) and COLUMNS[col][0] in _INLINE_EDITABLE_COL_MAP:
-            extra |= Qt.ItemFlag.ItemIsEditable
+            rec = self.peek_record_at(index.row())
+            if rec is not None and not is_video_path(rec.full_path):
+                extra |= Qt.ItemFlag.ItemIsEditable
         return base | extra
 
     def setData(  # noqa: N802
@@ -1009,13 +1022,20 @@ class FileTableModel(QAbstractTableModel):
         col = index.column()
         if not 0 <= col < len(COLUMNS):
             return False
-        canonical_key = _INLINE_EDITABLE_COL_MAP.get(COLUMNS[col][0])
+        col_key = COLUMNS[col][0]
+        canonical_key = _INLINE_EDITABLE_COL_MAP.get(col_key)
         if canonical_key is None:
             return False
         rec = self.record_at(index.row())
-        if rec is None:
+        if rec is None or is_video_path(rec.full_path):
             return False
-        self.inlineMetadataEdited.emit(rec.id, canonical_key, str(value or ""))
+        new_val = str(value or "").strip()
+        cur_val = (
+            rec.description.strip() if col_key == "description" else rec.package.strip()
+        )
+        if new_val == cur_val:
+            return False
+        self.inlineMetadataEdited.emit(rec.id, canonical_key, new_val)
         return True
 
     def supportedDragActions(self) -> Qt.DropAction:  # noqa: N802
@@ -1034,9 +1054,12 @@ class FileTableModel(QAbstractTableModel):
             seen_rows.add(idx.row())
             rec = self.record_at(idx.row())
             if rec is not None and rec.is_available:
-                resolved = rec.full_path.resolve()
-                if resolved.exists():
-                    urls.append(QUrl.fromLocalFile(str(resolved)))
+                try:
+                    resolved = rec.full_path.resolve()
+                    if resolved.exists():
+                        urls.append(QUrl.fromLocalFile(str(resolved)))
+                except OSError:
+                    continue
         if urls:
             mime.setUrls(urls)
         return mime
@@ -1094,6 +1117,106 @@ class FileTableModel(QAbstractTableModel):
         if in_page >= len(page):
             return None
         return page[in_page]
+
+    def _fetch_page_uncached(self, page_idx: int) -> list[FileRecord]:
+        offset = page_idx * PAGE_SIZE
+        if self._sorted_ids is not None:
+            return self._store.query_page_by_ids(
+                self._sorted_ids[offset : offset + PAGE_SIZE].tolist()
+            )
+        return self._store.query_page(
+            offset=offset,
+            limit=PAGE_SIZE,
+            query=self._query,
+            root_id=self._root_id,
+            folder_id=self._folder_id,
+            folder_rel_path=self._folder_rel_path,
+            include_subfolders=self._include_subfolders,
+            sort_column=self._sort_column,
+            sort_asc=self._sort_asc,
+            filters=self._filters,
+            total_count=self._file_total_count,
+        )
+
+    def file_ids_for_rows(self, rows: list[int]) -> list[int]:
+        """Resolve ordered ``file_id`` values for ``rows`` without thrashing the page cache."""
+        if not rows:
+            return []
+        if self._ai_mode or self._dup_mode:
+            n = len(self._ai_records)
+            return [self._ai_records[r].id for r in rows if 0 <= r < n]
+        folder_offset = len(self._folders)
+        if self._sorted_ids is not None:
+            n_ids = len(self._sorted_ids)
+            return [
+                int(self._sorted_ids[r - folder_offset])
+                for r in rows
+                if 0 <= r - folder_offset < n_ids
+            ]
+        out: list[int] = []
+        local_pages: dict[int, list[FileRecord]] = {}
+        for r in rows:
+            file_row = r - folder_offset
+            if not 0 <= file_row < self._file_total_count:
+                continue
+            page_idx = file_row // PAGE_SIZE
+            in_page = file_row % PAGE_SIZE
+            page = self._pages.get(page_idx)
+            if page is None:
+                page = local_pages.get(page_idx)
+                if page is None:
+                    page = self._fetch_page_uncached(page_idx)
+                    local_pages[page_idx] = page
+            if in_page < len(page):
+                out.append(page[in_page].id)
+        return out
+
+    def records_for_rows(self, rows: list[int]) -> list[FileRecord]:
+        """Batch-resolve ``FileRecord`` items for ``rows`` without evicting visible pages."""
+        if not rows:
+            return []
+        if self._ai_mode or self._dup_mode:
+            n = len(self._ai_records)
+            return [self._ai_records[r] for r in rows if 0 <= r < n]
+        folder_offset = len(self._folders)
+        if self._sorted_ids is not None:
+            n_ids = len(self._sorted_ids)
+            resolved: list[FileRecord | None] = []
+            missing_slots: list[tuple[int, int]] = []
+            for r in rows:
+                file_row = r - folder_offset
+                if not 0 <= file_row < n_ids:
+                    continue
+                rec = self.peek_record_at(r)
+                if rec is not None:
+                    resolved.append(rec)
+                else:
+                    fid = int(self._sorted_ids[file_row])
+                    missing_slots.append((len(resolved), fid))
+                    resolved.append(None)
+            if missing_slots:
+                fetched = self._store.get_files_by_ids([fid for _, fid in missing_slots])
+                for slot, fid in missing_slots:
+                    resolved[slot] = fetched.get(fid)
+            return [rec for rec in resolved if rec is not None]
+
+        out: list[FileRecord] = []
+        local_pages: dict[int, list[FileRecord]] = {}
+        for r in rows:
+            file_row = r - folder_offset
+            if not 0 <= file_row < self._file_total_count:
+                continue
+            page_idx = file_row // PAGE_SIZE
+            in_page = file_row % PAGE_SIZE
+            page = self._pages.get(page_idx)
+            if page is None:
+                page = local_pages.get(page_idx)
+                if page is None:
+                    page = self._fetch_page_uncached(page_idx)
+                    local_pages[page_idx] = page
+            if in_page < len(page):
+                out.append(page[in_page])
+        return out
 
     def data(self, index: QModelIndex, role: int = Qt.ItemDataRole.DisplayRole):
         if role not in _HANDLED_ROLES or not index.isValid():
@@ -1242,6 +1365,7 @@ class FileTableView(QTableView):
     spotRowRequested = Signal(int)
     spotFilesRequested = Signal(list)  # list[int]
     findSimilarRowRequested = Signal(int)
+    findSimilarFileRequested = Signal(int)  # file_id
     columnVisibilityChanged = Signal()
     toggleFavoriteRequested = Signal(int)  # file_id
     batchFavoriteRequested = Signal(list, bool)  # (list[int], favorite)
@@ -1286,6 +1410,9 @@ class FileTableView(QTableView):
         self._playing_ratio: float | None = None
         self._spectral_peaks: bool = False
         self.drag_path_resolver: Callable[[FileRecord], Path | None] | None = None
+        self.drag_paths_resolver: (
+            Callable[[list[FileRecord]], list[tuple[Path, int]]] | None
+        ) = None
         self.collections_provider: Callable[[], list[tuple[int, str]]] | None = None
         self.active_collection_id_provider: Callable[[], int | None] | None = None
 
@@ -1440,6 +1567,13 @@ class FileTableView(QTableView):
 
     def _on_model_reset(self) -> None:
         self._drag_page_timer.stop()
+        self._key_repeat_audition_timer.stop()
+        self._pending_repeat_row = -1
+        self._press_pos = None
+        self._press_row = -1
+        self._press_in_waveform = False
+        self._press_in_favorite = False
+        self._deferred_single_select = False
         self._scrollbar_dragging = False
         self._file_model.set_scroll_throttled(False)
         self._clear_hover()
@@ -1652,57 +1786,94 @@ class FileTableView(QTableView):
             self._clear_hover()
         super().leaveEvent(event)
 
+    def has_multi_selection(self) -> bool:
+        sel_model = self.selectionModel()
+        if sel_model is None:
+            return False
+        seen: set[int] = set()
+        for rng in sel_model.selection():
+            top, bot = rng.top(), rng.bottom()
+            if bot - top >= 1:
+                return True
+            seen.add(top)
+            if len(seen) > 1:
+                return True
+        return False
+
     def selected_rows(self) -> list[int]:
         sel_model = self.selectionModel()
         if sel_model is None:
             return []
-        return sorted({idx.row() for idx in sel_model.selectedRows()})
+        sel = sel_model.selection()
+        if not sel:
+            return []
+        if len(sel) == 1:
+            r0 = sel[0]
+            return list(range(r0.top(), r0.bottom() + 1))
+        rows: set[int] = set()
+        for rng in sel:
+            rows.update(range(rng.top(), rng.bottom() + 1))
+        return sorted(rows)
 
     def selected_records(self) -> list[FileRecord]:
-        out: list[FileRecord] = []
-        for r in self.selected_rows():
-            rec = self._file_model.record_at(r)
-            if rec is not None:
-                out.append(rec)
-        return out
+        return self._file_model.records_for_rows(self.selected_rows())
 
     def selected_file_ids(self) -> list[int]:
-        return [rec.id for rec in self.selected_records()]
+        return self._file_model.file_ids_for_rows(self.selected_rows())
 
-    def _start_drag_for_row(self, row: int) -> None:
-        sel_rows = self.selected_rows()
-        if len(sel_rows) > 1 and row in sel_rows:
-            targets: list[Path] = []
-            file_ids: list[int] = []
-            for r in sel_rows:
-                rec = self._file_model.record_at(r)
-                if rec is not None and rec.is_available:
-                    target = (
-                        self.drag_path_resolver(rec)
-                        if self.drag_path_resolver is not None
-                        else rec.full_path
-                    )
-                    if target is not None:
-                        targets.append(target)
-                        file_ids.append(rec.id)
-            if len(targets) > 1:
-                start_files_drag(self, targets, file_ids=file_ids)
-                return
-            if len(targets) == 1:
-                start_file_drag(self, targets[0])
-                return
-            return
-
-        self.selectRow(row)
-        rec = self._file_model.record_at(row)
-        if rec is not None and rec.is_available:
+    def _resolve_drag_items(
+        self, records: list[FileRecord]
+    ) -> tuple[list[Path], list[int]]:
+        online_recs = [rec for rec in records if rec.is_available]
+        if not online_recs:
+            return [], []
+        if self.drag_paths_resolver is not None:
+            pairs = self.drag_paths_resolver(online_recs)
+            targets = [p for p, _fid in pairs if p is not None]
+            file_ids = [int(fid) for p, fid in pairs if p is not None]
+            return targets, file_ids
+        targets = []
+        file_ids = []
+        for rec in online_recs:
             target = (
                 self.drag_path_resolver(rec)
                 if self.drag_path_resolver is not None
                 else rec.full_path
             )
             if target is not None:
-                start_file_drag(self, target)
+                targets.append(target)
+                file_ids.append(rec.id)
+        return targets, file_ids
+
+    def _start_drag_for_row(self, row: int) -> None:
+        sel_model = self.selectionModel()
+        in_multi = (
+            self.has_multi_selection()
+            and sel_model is not None
+            and sel_model.isRowSelected(row, QModelIndex())
+        )
+        if in_multi:
+            targets, file_ids = self._resolve_drag_items(self.selected_records())
+            if len(targets) > 1:
+                start_files_drag(self, targets, file_ids=file_ids)
+                return
+            if len(targets) == 1:
+                self._call_start_file_drag(targets[0], file_ids)
+                return
+            return
+
+        self.selectRow(row)
+        rec = self._file_model.record_at(row)
+        if rec is not None and rec.is_available:
+            targets, file_ids = self._resolve_drag_items([rec])
+            if targets:
+                self._call_start_file_drag(targets[0], file_ids)
+
+    def _call_start_file_drag(self, target: Path, file_ids: list[int]) -> None:
+        try:
+            start_file_drag(self, target, file_ids=file_ids)
+        except TypeError:
+            start_file_drag(self, target)
 
     def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802
         if event.button() == Qt.MouseButton.LeftButton:
@@ -1714,7 +1885,7 @@ class FileTableView(QTableView):
                     if sel_model is not None
                     else False
                 )
-                sel_count = len(self.selected_rows())
+                has_multi = self.has_multi_selection()
                 self._press_pos = event.position().toPoint()
                 self._press_row = idx.row()
                 self._press_in_favorite = False
@@ -1746,14 +1917,14 @@ class FileTableView(QTableView):
                 self._press_in_waveform = False
                 if (
                     was_selected
-                    and sel_count > 1
+                    and has_multi
                     and event.modifiers() == Qt.KeyboardModifier.NoModifier
                 ):
                     self._deferred_single_select = True
                     event.accept()
                     return
                 super().mousePressEvent(event)
-                if not was_selected and not is_folder:
+                if not was_selected:
                     self.auditionRowRequested.emit(idx.row())
                 return
         self._press_pos = None
@@ -1885,6 +2056,17 @@ class FileTableView(QTableView):
                 if folder_entry is not None:
                     self.folderActivated.emit(folder_entry[0])
                 else:
+                    sel_model = self.selectionModel()
+                    if (
+                        self.has_multi_selection()
+                        and sel_model is not None
+                        and sel_model.isRowSelected(idx.row(), QModelIndex())
+                    ):
+                        sel_ids = self.selected_file_ids()
+                        if len(sel_ids) > 1:
+                            self.spotFilesRequested.emit(sel_ids)
+                            event.accept()
+                            return
                     self.spotRowRequested.emit(idx.row())
                 event.accept()
                 return
@@ -1908,7 +2090,7 @@ class FileTableView(QTableView):
                 lambda _checked=False, f=folder: self.folderActivated.emit(f)
             )
             menu.addAction(open_act)
-            if full_path and Path(full_path).exists():
+            if full_path and safe_path_exists(full_path):
                 reveal_dir = QAction("在资源管理器中打开", menu)
                 reveal_dir.triggered.connect(
                     lambda _checked=False, p=Path(full_path): self._handle_reveal_path(p)
@@ -1958,11 +2140,20 @@ class FileTableView(QTableView):
         rec = self._file_model.record_at(idx.row())
         if rec is None:
             return
-        selected_recs = self.selected_records()
-        if all(r.id != rec.id for r in selected_recs):
+        sel_model = self.selectionModel()
+        row_selected = (
+            sel_model.isRowSelected(idx.row(), QModelIndex())
+            if sel_model is not None
+            else False
+        )
+        if not row_selected:
             self.selectRow(idx.row())
-            selected_recs = [rec]
-        selected_ids = [r.id for r in selected_recs]
+            selected_ids = [rec.id]
+        else:
+            selected_ids = self.selected_file_ids()
+            if rec.id not in selected_ids:
+                self.selectRow(idx.row())
+                selected_ids = [rec.id]
 
         menu = QMenu(self)
         full_path = rec.full_path
@@ -1975,13 +2166,13 @@ class FileTableView(QTableView):
         else:
             spot_act = QAction("插入到 REAPER 光标处 (Enter)", menu)
             spot_act.triggered.connect(
-                lambda _checked=False, r=idx.row(): self.spotRowRequested.emit(r)
+                lambda _checked=False, fid=rec.id: self.spotFilesRequested.emit([fid])
             )
         menu.addAction(spot_act)
 
         similar_act = QAction("以该音频找同类 (AI)", menu)
         similar_act.triggered.connect(
-            lambda _checked=False, r=idx.row(): self.findSimilarRowRequested.emit(r)
+            lambda _checked=False, fid=rec.id: self.findSimilarFileRequested.emit(fid)
         )
         menu.addAction(similar_act)
         menu.addSeparator()
@@ -2104,29 +2295,43 @@ class FileTableView(QTableView):
             )
             menu.addAction(clear_mark_act)
 
+        audio_meta_ids = (
+            ([] if is_video_path(rec.full_path) else [rec.id])
+            if len(selected_ids) == 1
+            else self._file_model._store.filter_non_video_file_ids(selected_ids)
+        )
         meta_menu = menu.addMenu(
             f"元数据 ({len(selected_ids)} 条)" if len(selected_ids) > 1 else "元数据"
         )
         edit_meta_act = QAction(
-            f"批量编辑元数据 / UCS ({len(selected_ids)} 条)…"
-            if len(selected_ids) > 1
+            f"批量编辑元数据 / UCS ({len(audio_meta_ids)} 条)…"
+            if len(audio_meta_ids) > 1
             else "编辑元数据 / UCS 分类…",
             meta_menu,
         )
+        edit_meta_act.setEnabled(bool(audio_meta_ids))
         edit_meta_act.triggered.connect(
-            lambda _checked=False, fids=list(selected_ids): self.editMetadataRequested.emit(fids)
+            lambda _checked=False, fids=list(audio_meta_ids): (
+                self.editMetadataRequested.emit(fids)
+            )
         )
         meta_menu.addAction(edit_meta_act)
 
         parse_ucs_act = QAction("从文件名解析 UCS 字段（仅存库）", meta_menu)
+        parse_ucs_act.setEnabled(bool(audio_meta_ids))
         parse_ucs_act.triggered.connect(
-            lambda _checked=False, fids=list(selected_ids): self.parseUcsFilenameRequested.emit(fids)
+            lambda _checked=False, fids=list(audio_meta_ids): (
+                self.parseUcsFilenameRequested.emit(fids)
+            )
         )
         meta_menu.addAction(parse_ucs_act)
 
         ai_enrich_act = QAction("AI 自动补全 UCS / 描述 / 翻译…", meta_menu)
+        ai_enrich_act.setEnabled(bool(audio_meta_ids))
         ai_enrich_act.triggered.connect(
-            lambda _checked=False, fids=list(selected_ids): self.aiEnrichMetadataRequested.emit(fids)
+            lambda _checked=False, fids=list(audio_meta_ids): (
+                self.aiEnrichMetadataRequested.emit(fids)
+            )
         )
         meta_menu.addAction(ai_enrich_act)
 
@@ -2152,9 +2357,10 @@ class FileTableView(QTableView):
         meta_menu.addSeparator()
 
         write_meta_act = QAction("显式写回源文件（预览与备份）…", meta_menu)
+        write_meta_act.setEnabled(bool(audio_meta_ids))
         write_meta_act.triggered.connect(
-            lambda _checked=False, fids=list(selected_ids): self.writeBackMetadataRequested.emit(
-                fids
+            lambda _checked=False, fids=list(audio_meta_ids): (
+                self.writeBackMetadataRequested.emit(fids)
             )
         )
         meta_menu.addAction(write_meta_act)
@@ -2269,6 +2475,22 @@ def _is_win32_low_integrity() -> bool:
                 pass
 
 
+def _to_win32_extended_path(path_str: str) -> str:
+    if path_str.startswith("\\\\?\\"):
+        return path_str
+    if path_str.startswith("\\\\"):
+        return f"\\\\?\\UNC\\{path_str[2:]}"
+    return f"\\\\?\\{path_str}"
+
+
+def _strip_win32_extended_prefix(path_str: str) -> str:
+    if path_str.startswith("\\\\?\\UNC\\"):
+        return f"\\\\{path_str[8:]}"
+    if path_str.startswith("\\\\?\\"):
+        return path_str[4:]
+    return path_str
+
+
 def _win_path_exists(path: Path) -> bool:
     try:
         if path.exists():
@@ -2279,7 +2501,7 @@ def _win_path_exists(path: Path) -> bool:
         raw = str(path)
         if len(raw) >= 248 and not raw.startswith("\\\\?\\"):
             try:
-                return os.path.exists(f"\\\\?\\{raw}")
+                return os.path.exists(_to_win32_extended_path(raw))
             except OSError:
                 return False
     return False
@@ -2292,7 +2514,7 @@ def _to_win32_short_path(path_str: str) -> str | None:
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
         kernel32.GetShortPathNameW.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_uint]
         kernel32.GetShortPathNameW.restype = ctypes.c_uint
-        src = f"\\\\?\\{path_str}" if not path_str.startswith("\\\\?\\") else path_str
+        src = _to_win32_extended_path(path_str)
         need = int(kernel32.GetShortPathNameW(src, None, 0))
         if need <= 0:
             return None
@@ -2300,9 +2522,7 @@ def _to_win32_short_path(path_str: str) -> str | None:
         written = int(kernel32.GetShortPathNameW(src, buf, len(buf)))
         if written <= 0:
             return None
-        short = buf.value
-        if short.startswith("\\\\?\\"):
-            short = short[4:]
+        short = _strip_win32_extended_prefix(buf.value)
         return short or None
     except Exception:
         return None

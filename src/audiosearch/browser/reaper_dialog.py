@@ -2,12 +2,11 @@
 
 from __future__ import annotations
 
-import os
 from collections.abc import Callable
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QTimer, Slot
-from PySide6.QtGui import QCloseEvent, QGuiApplication, QHideEvent
+from PySide6.QtCore import Qt, QTimer, QUrl, Slot
+from PySide6.QtGui import QCloseEvent, QDesktopServices, QGuiApplication, QHideEvent
 from PySide6.QtWidgets import (
     QCheckBox,
     QDialog,
@@ -33,6 +32,21 @@ from audiosearch.browser.reaper_setup import (
     uninstall_reaper_bridge,
 )
 from audiosearch.browser.reaper_spot import ReaperSpotClient
+
+
+class _ReaperDirLineEdit(QLineEdit):
+    """Line edit distinguishing interactive typing from programmatic ``setText``."""
+
+    def __init__(self, text: str = "", parent: QWidget | None = None) -> None:
+        super().__init__(text, parent)
+        self.user_key_editing = False
+
+    def keyPressEvent(self, event) -> None:  # noqa: N802
+        self.user_key_editing = True
+        try:
+            super().keyPressEvent(event)
+        finally:
+            self.user_key_editing = False
 
 
 class ReaperSetupDialog(QDialog):
@@ -92,8 +106,12 @@ class ReaperSetupDialog(QDialog):
         dir_row = QHBoxLayout()
         dir_row.setSpacing(8)
         initial_dir = Path(reaper_dir) if reaper_dir is not None else default_reaper_resource_dir()
-        self.reaper_dir_edit = QLineEdit(str(initial_dir))
-        self.reaper_dir_edit.textChanged.connect(lambda _t: self.refresh_state())
+        self._dir_debounce_timer = QTimer(self)
+        self._dir_debounce_timer.setSingleShot(True)
+        self._dir_debounce_timer.setInterval(180)
+        self._dir_debounce_timer.timeout.connect(self.refresh_state)
+        self.reaper_dir_edit = _ReaperDirLineEdit(str(initial_dir))
+        self.reaper_dir_edit.textChanged.connect(self._on_dir_text_changed)
         self.browse_btn = QPushButton("浏览…")
         self.browse_btn.setProperty("variant", "secondary")
         self.browse_btn.clicked.connect(self._on_browse_dir)
@@ -215,6 +233,15 @@ class ReaperSetupDialog(QDialog):
     def selected_reaper_dir(self) -> Path:
         """Return the currently selected REAPER resource directory."""
         return self._current_reaper_dir()
+
+    @Slot(str)
+    def _on_dir_text_changed(self, _text: str) -> None:
+        self._startup_pref_initialized = False
+        if self.reaper_dir_edit.user_key_editing:
+            self._dir_debounce_timer.start()
+        else:
+            self._dir_debounce_timer.stop()
+            self.refresh_state()
 
     @Slot()
     def refresh_state(self) -> None:
@@ -444,10 +471,21 @@ class ReaperSetupDialog(QDialog):
             )
             return
 
-        if os.name == "nt":
-            os.startfile(str(open_target))  # noqa: S606
-        self.feedback_label.setText(note)
-        self.feedback_label.setStyleSheet("background: transparent; color: #ECE9E2; font-size: 12px;")
+        opened = False
+        try:
+            opened = bool(QDesktopServices.openUrl(QUrl.fromLocalFile(str(open_target))))
+        except Exception:
+            opened = False
+        if opened:
+            self.feedback_label.setText(note)
+            self.feedback_label.setStyleSheet(
+                "background: transparent; color: #ECE9E2; font-size: 12px;"
+            )
+        else:
+            self.feedback_label.setText(f"无法打开脚本目录：{open_target}")
+            self.feedback_label.setStyleSheet(
+                "background: transparent; color: #E38566; font-size: 12px;"
+            )
 
     @Slot()
     def _on_uninstall(self) -> None:
@@ -473,10 +511,12 @@ class ReaperSetupDialog(QDialog):
 
     def hideEvent(self, event: QHideEvent) -> None:  # noqa: N802
         self._poll_timer.stop()
+        self._dir_debounce_timer.stop()
         super().hideEvent(event)
 
     def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
         self._poll_timer.stop()
+        self._dir_debounce_timer.stop()
         super().closeEvent(event)
 
 

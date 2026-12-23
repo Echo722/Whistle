@@ -20,10 +20,12 @@ $TargetVenv = if ($IsolatedEnv) {
 
 if (-not $SkipSync) {
     if (-not $IsolatedEnv) {
+        $VenvPrefix = ($TargetVenv.TrimEnd('\', '/')) + "\"
         $running = Get-CimInstance Win32_Process -Filter "Name='python.exe'" -ErrorAction SilentlyContinue |
             Where-Object {
                 $_.CommandLine -match "audiosearch\.browser" -and
-                $_.ExecutablePath -like "*AudioSearchTool\.venv*"
+                $_.ExecutablePath -and
+                $_.ExecutablePath.StartsWith($VenvPrefix, [System.StringComparison]::OrdinalIgnoreCase)
             }
         if ($running) {
             Write-Host "[ERROR] 检测到 Whistle 正在从 .venv 运行，为避免占用 DLL 锁导致同步失败，请先关闭客户端后再执行打包（或加 -IsolatedEnv / -SkipSync）。" -ForegroundColor Yellow
@@ -152,8 +154,8 @@ try {
         -PassThru `
         -RedirectStandardOutput $SmokeOut `
         -RedirectStandardError $SmokeErr
-    $outRaw = if (Test-Path $SmokeOut) { Get-Content $SmokeOut -Raw } else { $null }
-    $errRaw = if (Test-Path $SmokeErr) { Get-Content $SmokeErr -Raw } else { $null }
+    $outRaw = if (Test-Path $SmokeOut) { Get-Content $SmokeOut -Raw -Encoding UTF8 } else { $null }
+    $errRaw = if (Test-Path $SmokeErr) { Get-Content $SmokeErr -Raw -Encoding UTF8 } else { $null }
     $outText = if ($outRaw) { $outRaw.Trim() } else { "" }
     $errText = if ($errRaw) { $errRaw.Trim() } else { "" }
     if ($outText) { Write-Host $outText }
@@ -168,12 +170,18 @@ try {
         exit 1
     }
     $report = $reportLine | ConvertFrom-Json
-    if (-not ($report.store_ok -and $report.reaper_script -and $report.app_icon)) {
+    if (-not ($report.store_ok -and $report.reaper_script -and $report.app_icon -and $report.core.whistle_cli -eq $true)) {
         Write-Host "[ERROR] 核心资源检查未全通过：$reportLine" -ForegroundColor Red
         exit 1
     }
     if (-not $NoAI) {
-        if (-not $report.ai.torch -or $report.ai.transformers -ne $true -or $report.ai.open_clip -ne $true -or $report.ai.soxr -ne $true) {
+        if (
+            $report.ai.torch_ok -ne $true -or
+            $report.ai.torchvision -ne $true -or
+            $report.ai.transformers -ne $true -or
+            $report.ai.open_clip -ne $true -or
+            $report.ai.soxr -ne $true
+        ) {
             Write-Host "[ERROR] AI 运行时自检失败：$reportLine" -ForegroundColor Red
             exit 1
         }
@@ -202,10 +210,37 @@ if ($Zip) {
 
 $FinalBundleDir = Join-Path $OutAbs "Whistle"
 if ($IsolatedEnv) {
-    if (Test-Path $FinalBundleDir) {
-        Remove-Item -Recurse -Force $FinalBundleDir
+    $StageId = [System.Guid]::NewGuid().ToString("N")
+    $SameVolStage = Join-Path $OutAbs (".Whistle-stage-$StageId")
+    $OldBackup = Join-Path $OutAbs (".Whistle-old-$StageId")
+    try {
+        New-Item -ItemType Directory -Force -Path $SameVolStage | Out-Null
+        & robocopy $BundleDir $SameVolStage /E /R:2 /W:1 /NP /NFL /NDL | Out-Null
+        if ($LASTEXITCODE -ge 8) {
+            Write-Host "[ERROR] robocopy 暂存跨卷产物失败 (exit=$LASTEXITCODE)" -ForegroundColor Red
+            exit $LASTEXITCODE
+        }
+        $MovedOld = $false
+        if (Test-Path $FinalBundleDir) {
+            Move-Item -Path $FinalBundleDir -Destination $OldBackup
+            $MovedOld = $true
+        }
+        try {
+            Move-Item -Path $SameVolStage -Destination $FinalBundleDir
+        } catch {
+            if ($MovedOld -and (Test-Path $OldBackup) -and -not (Test-Path $FinalBundleDir)) {
+                Move-Item -Path $OldBackup -Destination $FinalBundleDir -ErrorAction SilentlyContinue
+            }
+            throw
+        }
+        if ($MovedOld -and (Test-Path $OldBackup)) {
+            Remove-Item -Recurse -Force $OldBackup -ErrorAction SilentlyContinue
+        }
+    } finally {
+        if (Test-Path $SameVolStage) {
+            Remove-Item -Recurse -Force $SameVolStage -ErrorAction SilentlyContinue
+        }
     }
-    Move-Item -Path $BundleDir -Destination $FinalBundleDir
     Remove-Item -Recurse -Force $BuildDistAbs -ErrorAction SilentlyContinue
     Remove-Item -Recurse -Force $WorkAbs -ErrorAction SilentlyContinue
 }

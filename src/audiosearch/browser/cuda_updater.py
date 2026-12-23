@@ -9,8 +9,10 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import threading
 import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
 from collections.abc import Callable
@@ -41,6 +43,7 @@ class CudaWheelSpec:
     approx_bytes: int
     package_dir: str
     dist_info_prefix: str
+    extra_package_dirs: tuple[str, ...] = ()
 
 
 DEFAULT_CUDA_WHEEL_SPECS: tuple[CudaWheelSpec, ...] = (
@@ -52,6 +55,7 @@ DEFAULT_CUDA_WHEEL_SPECS: tuple[CudaWheelSpec, ...] = (
         approx_bytes=2_867_000_000,
         package_dir="torch",
         dist_info_prefix="torch-",
+        extra_package_dirs=("functorch", "torchgen"),
     ),
     CudaWheelSpec(
         name="torchvision",
@@ -79,6 +83,8 @@ class CudaRuntimeInfo:
     probe_reason: str
     upgrade_recommended: bool
     upgrade_available: bool
+    pyz_locked: bool = False
+    in_place_block_reason: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -107,6 +113,68 @@ def _dir_writable(path: Path) -> bool:
         return True
     except OSError:
         return False
+
+
+def _base_torch_version(raw: str) -> str:
+    cleaned = str(raw or "").strip()
+    if not cleaned:
+        return ""
+    head = cleaned.split("+", 1)[0].strip()
+    m = re.match(r"^(\d+\.\d+\.\d+)", head)
+    return m.group(1) if m else head
+
+
+def _is_torch_loaded_from_pyz(torch_mod: Any | None) -> bool:
+    if torch_mod is None:
+        return False
+    loader = getattr(torch_mod, "__loader__", None)
+    if loader is None:
+        spec = getattr(torch_mod, "__spec__", None)
+        loader = getattr(spec, "loader", None) if spec is not None else None
+    if loader is None:
+        return False
+    cls = type(loader)
+    cls_name = str(getattr(cls, "__name__", ""))
+    mod_name = str(getattr(cls, "__module__", ""))
+    return "PyiFrozen" in cls_name or "pyimod02_importers" in mod_name
+
+
+def _check_pyz_compat(
+    torch_mod: Any | None,
+    torch_dist_version: str,
+    target_version: str = CUDA_UPGRADE_TARGET_VERSION,
+) -> tuple[bool, str]:
+    """Return ``(pyz_locked, block_reason)`` when frozen torch bytecode is locked in PYZ."""
+    if not _is_torch_loaded_from_pyz(torch_mod):
+        return False, ""
+    cur_raw = str(getattr(torch_mod, "__version__", "") or "") or torch_dist_version
+    cur_base = _base_torch_version(cur_raw)
+    target_base = _base_torch_version(target_version)
+    if not cur_base or cur_base != target_base:
+        reason = (
+            f"当前便携版内置 PyTorch ({cur_base or '未知版本'}) 从内嵌 PYZ 加载，"
+            f"与目标 CUDA 12.8 版本 ({target_base}) 主版本不一致，"
+            "无法原地替换，请前往发布页下载最新完整安装包。"
+        )
+        return True, reason
+    return True, ""
+
+
+def _validate_cuda_url(url: str, *, allow_file: bool = False) -> str:
+    cleaned = str(url or "").strip()
+    parsed = urllib.parse.urlsplit(cleaned)
+    scheme = parsed.scheme.lower()
+    if scheme == "https" and parsed.netloc:
+        return cleaned
+    if scheme == "file" and allow_file:
+        return cleaned
+    raise ValueError(f"CUDA 下载地址仅允许使用 HTTPS 协议，已拒绝：{cleaned}")
+
+
+class _HttpsOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        _validate_cuda_url(newurl, allow_file=False)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
 def _detect_torch_dist_version(internal_dir: Path | None, torch_mod: Any | None) -> str:
@@ -176,7 +244,16 @@ def inspect_cuda_runtime(
 
     supports_sm120 = ("sm_120" in arch_list) or ("cu128" in torch_dist_version.lower())
     writable = bool(internal_dir is not None and _dir_writable(root) and _dir_writable(internal_dir))
-    can_upgrade_in_place = bool(frozen and os.name == "nt" and internal_dir is not None and writable)
+    pyz_locked, block_reason = (
+        _check_pyz_compat(torch_mod, torch_dist_version) if frozen else (False, "")
+    )
+    can_upgrade_in_place = bool(
+        frozen
+        and os.name == "nt"
+        and internal_dir is not None
+        and writable
+        and not block_reason
+    )
     upgrade_available = bool(can_upgrade_in_place and not supports_sm120)
     upgrade_recommended = bool(upgrade_available and cuda_available and not cuda_usable)
 
@@ -193,6 +270,8 @@ def inspect_cuda_runtime(
         probe_reason=probe_reason,
         upgrade_recommended=upgrade_recommended,
         upgrade_available=upgrade_available,
+        pyz_locked=pyz_locked,
+        in_place_block_reason=block_reason,
     )
 
 
@@ -207,12 +286,20 @@ def _sha256_file(path: Path) -> str:
     return digest.hexdigest().lower()
 
 
-def _open_wheel_response(url: str, *, offset: int, timeout: float):
+def _open_wheel_response(
+    url: str,
+    *,
+    offset: int,
+    timeout: float,
+    allow_file: bool = False,
+):
+    safe_url = _validate_cuda_url(url, allow_file=allow_file)
     headers = {"User-Agent": "Whistle-CUDA-Updater/1.0"}
     if offset > 0:
         headers["Range"] = f"bytes={offset}-"
-    req = urllib.request.Request(url, headers=headers)
-    return urllib.request.urlopen(req, timeout=timeout)  # noqa: S310
+    req = urllib.request.Request(safe_url, headers=headers)
+    opener = urllib.request.build_opener(_HttpsOnlyRedirectHandler)
+    return opener.open(req, timeout=timeout)
 
 
 def _download_wheel_with_resume(
@@ -225,11 +312,16 @@ def _download_wheel_with_resume(
     cancel_event: threading.Event | None = None,
     progress_cb: Callable[[int, int, str], None] | None = None,
     timeout: float = 30.0,
+    allow_file: bool = False,
 ) -> Path:
     dest_path.parent.mkdir(parents=True, exist_ok=True)
     if dest_path.is_file():
         if progress_cb is not None:
-            progress_cb(bytes_before + dest_path.stat().st_size, total_bytes, f"正在校验缓存 {spec.name}…")
+            progress_cb(
+                bytes_before + dest_path.stat().st_size,
+                total_bytes,
+                f"正在校验缓存 {spec.name}…",
+            )
         if _sha256_file(dest_path) == spec.sha256.lower():
             return dest_path
         dest_path.unlink(missing_ok=True)
@@ -247,10 +339,25 @@ def _download_wheel_with_resume(
         attempt_offset = offset
         for _ in range(2):
             try:
-                resp = _open_wheel_response(url, offset=attempt_offset, timeout=timeout)
+                resp = _open_wheel_response(
+                    url,
+                    offset=attempt_offset,
+                    timeout=timeout,
+                    allow_file=allow_file,
+                )
                 break
             except urllib.error.HTTPError as exc:
                 if exc.code == 416 and attempt_offset > 0:
+                    if part_path.is_file():
+                        if progress_cb is not None:
+                            progress_cb(
+                                bytes_before + part_path.stat().st_size,
+                                total_bytes,
+                                f"正在校验已下载的 {spec.name}…",
+                            )
+                        if _sha256_file(part_path) == spec.sha256.lower():
+                            os.replace(part_path, dest_path)
+                            return dest_path
                     part_path.unlink(missing_ok=True)
                     attempt_offset = 0
                     offset = 0
@@ -327,7 +434,8 @@ def _extract_wheel_safe(wheel_path: Path, payload_dir: Path, spec: CudaWheelSpec
             if any(p == ".." for p in parts):
                 raise ValueError(f"运行库包包含越界路径：{info.filename}")
             top = parts[0]
-            is_pkg = top == spec.package_dir
+            allowed_pkg_dirs = {spec.package_dir, *spec.extra_package_dirs}
+            is_pkg = top in allowed_pkg_dirs
             is_dist = top.startswith(spec.dist_info_prefix) and top.endswith(".dist-info")
             if not (is_pkg or is_dist):
                 continue
@@ -354,6 +462,26 @@ def _cmd_quote(value: str | Path) -> str:
     return str(value).replace("%", "%%")
 
 
+def _collect_swap_targets(
+    specs: tuple[CudaWheelSpec, ...] = DEFAULT_CUDA_WHEEL_SPECS,
+) -> tuple[list[str], list[str]]:
+    pkg_dirs: list[str] = []
+    dist_prefixes: list[str] = []
+    for base_name in ("torch", "functorch", "torchgen", "torchvision"):
+        if base_name not in pkg_dirs:
+            pkg_dirs.append(base_name)
+    for spec in specs:
+        for d in (spec.package_dir, *spec.extra_package_dirs):
+            if d and d not in pkg_dirs:
+                pkg_dirs.append(d)
+        if spec.dist_info_prefix and spec.dist_info_prefix not in dist_prefixes:
+            dist_prefixes.append(spec.dist_info_prefix)
+    for base_pref in ("torch-", "torchvision-"):
+        if base_pref not in dist_prefixes:
+            dist_prefixes.append(base_pref)
+    return pkg_dirs, dist_prefixes
+
+
 def write_apply_cuda_script(
     app_root: Path,
     payload_dir: Path,
@@ -361,6 +489,7 @@ def write_apply_cuda_script(
     target_pid: int | None = None,
     relaunch_exe: Path | None = None,
     log_path: Path | None = None,
+    specs: tuple[CudaWheelSpec, ...] = DEFAULT_CUDA_WHEEL_SPECS,
 ) -> Path:
     """Write a CRLF Windows batch script that atomically swaps CUDA libs after Whistle exits."""
     root = Path(app_root).resolve()
@@ -369,6 +498,8 @@ def write_apply_cuda_script(
     script_path = stage_dir / "apply_cuda_upgrade.cmd"
     internal_dir = root / "_internal"
     backup_dir = internal_dir / CUDA_BACKUP_DIR_NAME
+    moved_log_path = stage_dir / "moved_in.txt"
+    ready_json_path = stage_dir / "ready.json"
     resolved_payload = Path(payload_dir).resolve()
     resolved_log = (
         Path(log_path).resolve()
@@ -378,15 +509,19 @@ def write_apply_cuda_script(
     resolved_log.parent.mkdir(parents=True, exist_ok=True)
     pid_val = int(target_pid or 0)
     exe_str = _cmd_quote(Path(relaunch_exe).resolve()) if relaunch_exe is not None else ""
+    pkg_dirs, dist_prefixes = _collect_swap_targets(specs)
+    optional_pkg_dirs = [d for d in pkg_dirs if d != "torch"]
 
     lines = [
         "@echo off",
-        "setlocal enabledelayedexpansion",
+        "setlocal",
         "chcp 65001 >nul",
         "title Whistle - 正在升级 CUDA 12.8 运行库",
         f'set "INTERNAL={_cmd_quote(internal_dir)}"',
         f'set "PAYLOAD={_cmd_quote(resolved_payload)}"',
         f'set "BACKUP={_cmd_quote(backup_dir)}"',
+        f'set "MOVED_LOG={_cmd_quote(moved_log_path)}"',
+        f'set "READY={_cmd_quote(ready_json_path)}"',
         f'set "LOGFILE={_cmd_quote(resolved_log)}"',
         f'set "EXE={exe_str}"',
         "",
@@ -398,10 +533,14 @@ def write_apply_cuda_script(
         lines.extend(
             [
                 "for /L %%i in (1,1,30) do (",
-                f'    tasklist /FI "PID eq {pid_val}" /FO CSV /NH 2>nul | findstr /C:",\\"{pid_val}\\"," >nul',
+                (
+                    f'    tasklist /FI "PID eq {pid_val}" /FO CSV /NH 2>nul '
+                    f'| findstr /C:",\\"{pid_val}\\"," >nul'
+                ),
                 "    if errorlevel 1 goto :do_swap",
                 "    ping -n 2 127.0.0.1 >nul",
                 ")",
+                "goto :fail_timeout",
             ]
         )
 
@@ -409,39 +548,75 @@ def write_apply_cuda_script(
         [
             ":do_swap",
             "echo 正在备份旧版运行库并切入 CUDA 12.8...",
+            'if exist "%MOVED_LOG%" del /f /q "%MOVED_LOG%" >nul 2>nul',
             'if exist "%BACKUP%" rmdir /s /q "%BACKUP%"',
             'mkdir "%BACKUP%"',
-            'if errorlevel 1 goto :fail_early',
-            'if exist "%INTERNAL%\\torch" move /y "%INTERNAL%\\torch" "%BACKUP%\\torch" >nul',
-            "if errorlevel 1 goto :rollback",
-            'if exist "%INTERNAL%\\torchvision" move /y "%INTERNAL%\\torchvision" "%BACKUP%\\torchvision" >nul',
-            "if errorlevel 1 goto :rollback",
-            'for /d %%D in ("%INTERNAL%\\torch-*.dist-info") do (',
-            '    move /y "%%~fD" "%BACKUP%\\%%~nxD" >nul',
-            "    if errorlevel 1 goto :rollback",
-            ")",
-            'for /d %%D in ("%INTERNAL%\\torchvision-*.dist-info") do (',
-            '    move /y "%%~fD" "%BACKUP%\\%%~nxD" >nul',
-            "    if errorlevel 1 goto :rollback",
-            ")",
+            "if errorlevel 1 goto :fail_early",
+        ]
+    )
+
+    for pkg_dir in pkg_dirs:
+        lines.extend(
+            [
+                (
+                    f'if exist "%INTERNAL%\\{pkg_dir}" '
+                    f'move /y "%INTERNAL%\\{pkg_dir}" "%BACKUP%\\{pkg_dir}" >nul'
+                ),
+                "if errorlevel 1 goto :rollback",
+            ]
+        )
+
+    for prefix in dist_prefixes:
+        lines.extend(
+            [
+                f'for /d %%D in ("%INTERNAL%\\{prefix}*.dist-info") do (',
+                '    move /y "%%~fD" "%BACKUP%\\%%~nxD" >nul',
+                "    if errorlevel 1 goto :rollback",
+                ")",
+            ]
+        )
+
+    lines.extend(
+        [
             "",
             'if not exist "%PAYLOAD%\\torch" goto :rollback',
-            'move /y "%PAYLOAD%\\torch" "%INTERNAL%\\torch" >nul',
+            'call :move_in "torch"',
             "if errorlevel 1 goto :rollback",
-            'if exist "%PAYLOAD%\\torchvision" (',
-            '    move /y "%PAYLOAD%\\torchvision" "%INTERNAL%\\torchvision" >nul',
-            "    if errorlevel 1 goto :rollback",
-            ")",
+        ]
+    )
+    for pkg_dir in optional_pkg_dirs:
+        lines.extend(
+            [
+                f'if exist "%PAYLOAD%\\{pkg_dir}" (',
+                f'    call :move_in "{pkg_dir}"',
+                "    if errorlevel 1 goto :rollback",
+                ")",
+            ]
+        )
+
+    lines.extend(
+        [
             'for /d %%D in ("%PAYLOAD%\\*.dist-info") do (',
-            '    move /y "%%~fD" "%INTERNAL%\\%%~nxD" >nul',
+            '    call :move_in "%%~nxD"',
             "    if errorlevel 1 goto :rollback",
             ")",
             "",
             'echo [%date% %time%] CUDA 12.8 swap succeeded>>"%LOGFILE%"',
             'rmdir /s /q "%BACKUP%" >nul 2>nul',
             'rmdir /s /q "%PAYLOAD%" >nul 2>nul',
+            'del /f /q "%MOVED_LOG%" >nul 2>nul',
+            'del /f /q "%READY%" >nul 2>nul',
             'if not "%EXE%"=="" start "" "%EXE%"',
             "exit /b 0",
+            "",
+            ":fail_timeout",
+            (
+                f'echo [%date% %time%] Timed out waiting for PID {pid_val}, '
+                'aborting CUDA swap>>"%LOGFILE%"'
+            ),
+            "echo 等待 Whistle 主程序退出超时（30 秒），已中止替换。",
+            'if not "%EXE%"=="" start "" "%EXE%"',
+            "exit /b 2",
             "",
             ":fail_early",
             'echo [%date% %time%] Failed to create backup dir>>"%LOGFILE%"',
@@ -450,18 +625,100 @@ def write_apply_cuda_script(
             "",
             ":rollback",
             'echo [%date% %time%] Swap failed, rolling back>>"%LOGFILE%"',
-            'for /d %%D in ("%BACKUP%\\*") do (',
-            '    if exist "%INTERNAL%\\%%~nxD" rmdir /s /q "%INTERNAL%\\%%~nxD" >nul 2>nul',
-            '    move /y "%%~fD" "%INTERNAL%\\%%~nxD" >nul',
+            'set "RB_ERR=0"',
+            'if exist "%MOVED_LOG%" (',
+            '    for /f "usebackq delims=" %%M in ("%MOVED_LOG%") do (',
+            '        call :remove_moved_in "%%M"',
+            "    )",
             ")",
-            'rmdir /s /q "%BACKUP%" >nul 2>nul',
+            'for /d %%D in ("%BACKUP%\\*") do (',
+            '    call :restore_backup "%%~nxD"',
+            ")",
+            'if "%RB_ERR%"=="0" (',
+            '    rmdir /s /q "%BACKUP%" >nul 2>nul',
+            '    del /f /q "%MOVED_LOG%" >nul 2>nul',
+            ") else (",
+            '    echo [%date% %time%] Rollback incomplete, backup dir preserved>>"%LOGFILE%"',
+            ")",
             'if not "%EXE%"=="" start "" "%EXE%"',
             "exit /b 1",
+            "",
+            ":move_in",
+            'set "ITEM=%~1"',
+            'if exist "%INTERNAL%\\%ITEM%" exit /b 1',
+            'move /y "%PAYLOAD%\\%ITEM%" "%INTERNAL%\\%ITEM%" >nul',
+            "if errorlevel 1 exit /b 1",
+            'echo %ITEM%>>"%MOVED_LOG%"',
+            "exit /b 0",
+            "",
+            ":remove_moved_in",
+            'set "RITEM=%~1"',
+            'if "%RITEM%"=="" exit /b 0',
+            'if not exist "%INTERNAL%\\%RITEM%" exit /b 0',
+            'if not exist "%PAYLOAD%\\%RITEM%" (',
+            '    move /y "%INTERNAL%\\%RITEM%" "%PAYLOAD%\\%RITEM%" >nul 2>nul',
+            ")",
+            'if exist "%INTERNAL%\\%RITEM%" rmdir /s /q "%INTERNAL%\\%RITEM%" >nul 2>nul',
+            'if exist "%INTERNAL%\\%RITEM%" set "RB_ERR=1"',
+            "exit /b 0",
+            "",
+            ":restore_backup",
+            'set "NAME=%~1"',
+            'if exist "%INTERNAL%\\%NAME%" rmdir /s /q "%INTERNAL%\\%NAME%" >nul 2>nul',
+            'if exist "%INTERNAL%\\%NAME%" (',
+            '    set "RB_ERR=1"',
+            "    exit /b 1",
+            ")",
+            'move /y "%BACKUP%\\%NAME%" "%INTERNAL%\\%NAME%" >nul',
+            'if errorlevel 1 set "RB_ERR=1"',
+            "exit /b 0",
         ]
     )
 
     script_path.write_bytes(("\r\n".join(lines) + "\r\n").encode("utf-8"))
     return script_path
+
+
+def find_staged_cuda_upgrade(
+    app_root: Path | None = None,
+    *,
+    expected_version: str = CUDA_UPGRADE_TARGET_VERSION,
+) -> CudaStageResult | None:
+    """Detect a previously downloaded & verified CUDA upgrade waiting for restart."""
+    root = resolve_app_root(app_root).resolve()
+    stage_dir = root / CUDA_STAGE_DIR_NAME
+    ready_path = stage_dir / "ready.json"
+    if not ready_path.is_file():
+        return None
+    try:
+        data = json.loads(ready_path.read_text(encoding="utf-8-sig"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    target_ver = str(data.get("target_version") or "").strip()
+    if not target_ver or (expected_version and target_ver != expected_version):
+        return None
+
+    stage_resolved = stage_dir.resolve()
+    raw_payload = str(data.get("payload_dir") or "").strip()
+    raw_script = str(data.get("script_path") or "").strip()
+    payload_dir = Path(raw_payload).resolve() if raw_payload else (stage_resolved / "payload")
+    script_path = (
+        Path(raw_script).resolve()
+        if raw_script
+        else (stage_resolved / "apply_cuda_upgrade.cmd")
+    )
+    if stage_resolved not in payload_dir.parents or stage_resolved not in script_path.parents:
+        return None
+    if not (payload_dir / "torch").is_dir() or not script_path.is_file():
+        return None
+    return CudaStageResult(
+        target_version=target_ver,
+        stage_dir=stage_resolved,
+        payload_dir=payload_dir,
+        apply_script_path=script_path,
+    )
 
 
 def download_and_stage_cuda_upgrade(
@@ -474,6 +731,8 @@ def download_and_stage_cuda_upgrade(
     progress_cb: Callable[[int, int, str], None] | None = None,
     target_pid: int | None = None,
     relaunch_exe: Path | None = None,
+    torch_mod: Any | None = None,
+    allow_local_file: bool | None = None,
 ) -> CudaStageResult:
     """Download, verify, extract, and stage cu128 PyTorch/TorchVision runtime."""
     root = resolve_app_root(app_root).resolve()
@@ -483,16 +742,47 @@ def download_and_stage_cuda_upgrade(
     if not (_dir_writable(root) and _dir_writable(internal_dir)):
         raise PermissionError("当前程序目录不可写，无法原地升级 CUDA 运行库")
 
-    free_bytes = shutil.disk_usage(root).free
-    if free_bytes < min_free_bytes:
-        need_gb = min_free_bytes / (1024**3)
-        free_gb = free_bytes / (1024**3)
-        raise OSError(f"磁盘可用空间不足（需要至少 {need_gb:.1f} GB，当前仅剩 {free_gb:.1f} GB）")
+    eff_torch = torch_mod if torch_mod is not None else sys.modules.get("torch")
+    if eff_torch is not None and (torch_mod is not None or is_frozen()):
+        dist_ver = _detect_torch_dist_version(internal_dir, eff_torch)
+        _pyz_locked, block_reason = _check_pyz_compat(eff_torch, dist_ver)
+        if block_reason:
+            raise RuntimeError(block_reason)
 
     resolved_base = resolve_cuda_wheel_base_url(base_url)
+    allow_file = (
+        bool(base_url is not None and os.environ.get("PYTEST_CURRENT_TEST"))
+        if allow_local_file is None
+        else bool(allow_local_file)
+    )
+    _validate_cuda_url(resolved_base, allow_file=allow_file)
+
     cache_dir = root / CUDA_CACHE_DIR_NAME
     stage_dir = root / CUDA_STAGE_DIR_NAME
     payload_dir = stage_dir / "payload"
+    ready_path = stage_dir / "ready.json"
+
+    cached_bytes = 0
+    if cache_dir.is_dir():
+        for spec in specs:
+            for fname in (spec.local_filename, spec.local_filename + ".part"):
+                cand = cache_dir / fname
+                try:
+                    if cand.is_file():
+                        cached_bytes += cand.stat().st_size
+                except OSError:
+                    pass
+
+    effective_min_free = max(0, int(min_free_bytes) - cached_bytes)
+    free_bytes = shutil.disk_usage(root).free
+    if free_bytes < effective_min_free:
+        need_gb = effective_min_free / (1024**3)
+        free_gb = free_bytes / (1024**3)
+        raise OSError(
+            f"磁盘可用空间不足（还需至少 {need_gb:.1f} GB，当前仅剩 {free_gb:.1f} GB）"
+        )
+
+    ready_path.unlink(missing_ok=True)
     if payload_dir.exists():
         shutil.rmtree(payload_dir)
     payload_dir.mkdir(parents=True, exist_ok=True)
@@ -501,28 +791,34 @@ def download_and_stage_cuda_upgrade(
     done_before = 0
     downloaded_wheels: list[tuple[CudaWheelSpec, Path]] = []
 
-    for spec in specs:
-        if cancel_event is not None and cancel_event.is_set():
-            raise RuntimeError("已取消下载")
-        wheel_path = cache_dir / spec.local_filename
-        _download_wheel_with_resume(
-            resolved_base,
-            spec,
-            wheel_path,
-            bytes_before=done_before,
-            total_bytes=total_bytes,
-            cancel_event=cancel_event,
-            progress_cb=progress_cb,
-        )
-        done_before += max(int(spec.approx_bytes), wheel_path.stat().st_size)
-        downloaded_wheels.append((spec, wheel_path))
+    try:
+        for spec in specs:
+            if cancel_event is not None and cancel_event.is_set():
+                raise RuntimeError("已取消下载")
+            wheel_path = cache_dir / spec.local_filename
+            _download_wheel_with_resume(
+                resolved_base,
+                spec,
+                wheel_path,
+                bytes_before=done_before,
+                total_bytes=total_bytes,
+                cancel_event=cancel_event,
+                progress_cb=progress_cb,
+                allow_file=allow_file,
+            )
+            done_before += max(int(spec.approx_bytes), wheel_path.stat().st_size)
+            downloaded_wheels.append((spec, wheel_path))
 
-    for spec, wheel_path in downloaded_wheels:
-        if cancel_event is not None and cancel_event.is_set():
-            raise RuntimeError("已取消下载")
-        if progress_cb is not None:
-            progress_cb(total_bytes, total_bytes, f"正在解压 {spec.name} 运行库…")
-        _extract_wheel_safe(wheel_path, payload_dir, spec)
+        for spec, wheel_path in downloaded_wheels:
+            if cancel_event is not None and cancel_event.is_set():
+                raise RuntimeError("已取消下载")
+            if progress_cb is not None:
+                progress_cb(total_bytes, total_bytes, f"正在解压 {spec.name} 运行库…")
+            _extract_wheel_safe(wheel_path, payload_dir, spec)
+    except Exception:
+        shutil.rmtree(payload_dir, ignore_errors=True)
+        ready_path.unlink(missing_ok=True)
+        raise
 
     for _, wheel_path in downloaded_wheels:
         wheel_path.unlink(missing_ok=True)
@@ -537,8 +833,9 @@ def download_and_stage_cuda_upgrade(
         payload_dir,
         target_pid=target_pid if target_pid is not None else os.getpid(),
         relaunch_exe=relaunch_exe,
+        specs=specs,
     )
-    (stage_dir / "ready.json").write_text(
+    ready_path.write_text(
         json.dumps(
             {
                 "target_version": CUDA_UPGRADE_TARGET_VERSION,
@@ -560,9 +857,15 @@ def download_and_stage_cuda_upgrade(
 
 def launch_apply_cuda_script(script_path: Path) -> None:
     """Launch the staged swap script in a detached console window before exiting Whistle."""
-    cmd = ["cmd.exe", "/c", str(Path(script_path).resolve())]
-    flags = getattr(subprocess, "CREATE_NEW_CONSOLE", 0) if os.name == "nt" else 0
-    subprocess.Popen(cmd, creationflags=flags)  # noqa: S603
+    resolved = str(Path(script_path).resolve())
+    if os.name == "nt":
+        # cmd.exe /c strips a single outer quote pair, breaking paths with '&' or spaces.
+        # Doubled outer quotes preserve the exact script path reliably.
+        cmdline = f'cmd.exe /c ""{resolved}""'
+        flags = getattr(subprocess, "CREATE_NEW_CONSOLE", 0)
+        subprocess.Popen(cmdline, creationflags=flags)  # noqa: S603
+        return
+    subprocess.Popen(["cmd.exe", "/c", resolved])  # noqa: S603
 
 
 __all__ = [
@@ -578,6 +881,7 @@ __all__ = [
     "CudaStageResult",
     "CudaWheelSpec",
     "download_and_stage_cuda_upgrade",
+    "find_staged_cuda_upgrade",
     "inspect_cuda_runtime",
     "launch_apply_cuda_script",
     "resolve_cuda_wheel_base_url",

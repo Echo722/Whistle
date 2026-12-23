@@ -29,7 +29,7 @@ from PySide6.QtWidgets import (
 
 from audiosearch.browser import theme
 
-_NUM_RE = re.compile(r"^\s*([+-]?\d+(?:\.\d+)?|\.\d+)\s*([a-zA-Z%°]*)\s*$")
+_NUM_RE = re.compile(r"^\s*([+-]?(?:\d+(?:\.\d+)?|\.\d+))\s*([a-zA-Z%°]*)\s*$")
 
 
 def parse_physical_number(
@@ -366,7 +366,13 @@ class DragValueControl(QWidget):
         return 0.0 if abs(rounded) < (10.0 ** (-self._decimals - 2)) else rounded
 
     def _set_value_internal(self, val: float, *, sync_acc: bool) -> None:
-        clamped_raw = max(self._minimum, min(float(val), self._maximum))
+        try:
+            fval = float(val)
+        except (TypeError, ValueError):
+            return
+        if not math.isfinite(fval):
+            return
+        clamped_raw = max(self._minimum, min(fval, self._maximum))
         if sync_acc:
             self._acc_value = clamped_raw
         rounded = self._round_value(clamped_raw)
@@ -521,7 +527,10 @@ class DragValueControl(QWidget):
         step = self._wheel_step
         if has_mod:
             step *= 0.1
-        self.setValue(self._value + steps * step)
+        self._acc_value = max(
+            self._minimum, min(self._acc_value + steps * step, self._maximum)
+        )
+        self._set_value_internal(self._acc_value, sync_acc=False)
         event.accept()
 
     def contextMenuEvent(self, event) -> None:  # noqa: ANN001, N802

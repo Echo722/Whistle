@@ -280,7 +280,6 @@ QLabel[role="inspectorKey"] {
 }
 QLabel[role="inspectorBreadcrumb"] {
     font-size: __BREADCRUMB_PX__px;
-    line-height: 1.45;
     background: transparent;
 }
 QLabel[role="inspectorPath"] {
@@ -993,7 +992,7 @@ def apply_theme(app: QApplication, ui_scale: str | None = None) -> UiScaleSpec:
     st = app.style()
     if st is None or st.objectName().lower() != "fusion":
         app.setStyle("Fusion")
-        app.setPalette(dark_palette())
+    app.setPalette(dark_palette())
     app.setStyleSheet(build_stylesheet(_ACTIVE_UI_SCALE))
     return UI_SCALE_PRESETS[_ACTIVE_UI_SCALE]
 

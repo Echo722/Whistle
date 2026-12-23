@@ -26,6 +26,15 @@ if (-not $CleanVer) {
     Write-Host "[ERROR] Version 不能为空。" -ForegroundColor Red
     exit 1
 }
+if (
+    $CleanVer.Contains("/") -or
+    $CleanVer.Contains("\") -or
+    $CleanVer.Contains("..") -or
+    ($CleanVer -notmatch '^[0-9]+(\.[0-9]+)*(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$')
+) {
+    Write-Host "[ERROR] 非法 Version 格式：$Version" -ForegroundColor Red
+    exit 1
+}
 
 $OutAbs = if ([System.IO.Path]::IsPathRooted($OutDir)) { $OutDir } else { Join-Path $Root $OutDir }
 New-Item -ItemType Directory -Force -Path $OutAbs | Out-Null
@@ -41,6 +50,17 @@ try {
     if ($LASTEXITCODE -ge 8) {
         Write-Host "[ERROR] 复制 src\audiosearch 失败 (robocopy exit=$LASTEXITCODE)" -ForegroundColor Red
         exit $LASTEXITCODE
+    }
+
+    $SrcCliPkg = Join-Path $Root "tools\whistle-cli\whistle_cli"
+    if (Test-Path (Join-Path $SrcCliPkg "__init__.py")) {
+        $DstCliPkg = Join-Path $StageDir "whistle_cli"
+        New-Item -ItemType Directory -Force -Path $DstCliPkg | Out-Null
+        & robocopy $SrcCliPkg $DstCliPkg /E /XD __pycache__ .pytest_cache /XF *.pyc *.pyo /R:2 /W:1 /NP /NFL /NDL | Out-Null
+        if ($LASTEXITCODE -ge 8) {
+            Write-Host "[ERROR] 复制 tools\whistle-cli\whistle_cli 失败 (robocopy exit=$LASTEXITCODE)" -ForegroundColor Red
+            exit $LASTEXITCODE
+        }
     }
 
     $SrcLua = Join-Path $Root "reaper\audiosearch_spot_bridge.lua"
@@ -67,6 +87,9 @@ try {
     }
 
     $ItemsToPack = @("audiosearch", "patch_manifest.json")
+    if (Test-Path (Join-Path $StageDir "whistle_cli")) {
+        $ItemsToPack += "whistle_cli"
+    }
     if (Test-Path (Join-Path $StageDir "reaper")) {
         $ItemsToPack += "reaper"
     }

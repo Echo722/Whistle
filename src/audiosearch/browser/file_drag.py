@@ -41,18 +41,30 @@ def start_files_drag(
 ) -> bool:
     """Start a native CF_HDROP drag for one or more local files (plus optional internal file IDs)."""
     targets: list[Path] = []
-    for raw in paths:
+    kept_ids: list[int] = []
+    aligned_ids = file_ids is not None and len(file_ids) == len(paths)
+    for idx, raw in enumerate(paths):
         if not raw:
             continue
-        p = Path(raw).resolve()
-        if p.exists():
-            targets.append(p)
+        try:
+            p = Path(raw).resolve()
+            if not p.exists():
+                continue
+        except OSError:
+            continue
+        targets.append(p)
+        if aligned_ids and file_ids is not None:
+            kept_ids.append(int(file_ids[idx]))
     if not targets:
         return False
     drag = QDrag(widget)
     mime = QMimeData()
     mime.setUrls([QUrl.fromLocalFile(str(p)) for p in targets])
-    if file_ids:
+    if aligned_ids:
+        if kept_ids:
+            payload = json.dumps(kept_ids).encode("utf-8")
+            mime.setData(FILE_IDS_MIME, payload)
+    elif file_ids:
         payload = json.dumps([int(fid) for fid in file_ids]).encode("utf-8")
         mime.setData(FILE_IDS_MIME, payload)
     drag.setMimeData(mime)

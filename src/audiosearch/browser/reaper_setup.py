@@ -32,9 +32,63 @@ _MARKER_BLOCK_RE = re.compile(
     re.DOTALL,
 )
 _LEGACY_STARTUP_LINE_RE = re.compile(
-    r"^[ \t]*(?!--)[^\r\n]*audiosearch_spot_bridge\.lua[^\r\n]*$",
+    r"^[ \t]*(?:pcall\s*\(\s*dofile\b|dofile\s*\()[^\r\n]*audiosearch_spot_bridge\.lua[^\r\n]*\r?$",
     re.MULTILINE,
 )
+_LEGACY_SUBDIR_REF_RE = re.compile(
+    r"AudioSearchTool[\\/]+audiosearch_spot_bridge\.lua",
+    re.IGNORECASE,
+)
+
+
+def _read_text_strict_encoding(path: Path) -> tuple[str, str]:
+    """Decode text file trying strict UTF-8 first, then Windows ``mbcs``/GBK."""
+    raw = path.read_bytes()
+    if raw.startswith(b"\xef\xbb\xbf"):
+        return raw.decode("utf-8-sig"), "utf-8-sig"
+    try:
+        return raw.decode("utf-8"), "utf-8"
+    except UnicodeDecodeError:
+        pass
+    if os.name == "nt":
+        try:
+            return raw.decode("mbcs"), "mbcs"
+        except UnicodeDecodeError:
+            pass
+    for enc in ("gb18030", "gbk"):
+        try:
+            return raw.decode(enc), enc
+        except UnicodeDecodeError:
+            pass
+    raise UnicodeDecodeError("utf-8", raw, 0, len(raw), f"无法识别文件编码：{path.name}")
+
+
+def _read_text_tolerant(path: Path) -> str:
+    """Read-only decode trying strict UTF-8 -> mbcs/gb18030 before lossy UTF-8 fallback."""
+    try:
+        text, _enc = _read_text_strict_encoding(path)
+        return text
+    except UnicodeDecodeError:
+        return path.read_text(encoding="utf-8-sig", errors="replace")
+
+
+def _cleanup_legacy_script(legacy_dest: Path) -> None:
+    if legacy_dest.is_file():
+        try:
+            legacy_dest.unlink(missing_ok=True)
+        except OSError:
+            pass
+    legacy_dir = legacy_dest.parent
+    if legacy_dir.is_dir():
+        try:
+            next(legacy_dir.iterdir())
+        except StopIteration:
+            try:
+                legacy_dir.rmdir()
+            except OSError:
+                pass
+        except OSError:
+            pass
 
 
 @dataclass(frozen=True, slots=True)
@@ -158,7 +212,7 @@ def inspect_reaper_install(
     startup_registered = False
     if startup_lua_path.is_file():
         try:
-            startup_text = startup_lua_path.read_text(encoding="utf-8", errors="replace")
+            startup_text = _read_text_tolerant(startup_lua_path)
             startup_registered = _has_startup_registration(startup_text)
         except OSError:
             startup_registered = False
@@ -186,34 +240,51 @@ def install_reaper_bridge(
         raise FileNotFoundError("未找到内置 REAPER 桥接脚本 audiosearch_spot_bridge.lua")
 
     resolved_dir = Path(reaper_dir)
-    current = inspect_reaper_install(resolved_dir, source_script=src)
-    if (
-        current.script_installed
-        and current.script_up_to_date
-        and current.startup_registered == bool(enable_startup)
-    ):
-        return current
-
     primary_dest = resolved_dir / "Scripts" / SCRIPT_FILENAME
+    legacy_dest = resolved_dir / "Scripts" / SCRIPT_SUBDIR / SCRIPT_FILENAME
     startup_lua_path = resolved_dir / "Scripts" / "__startup.lua"
     src_bytes = src.read_bytes()
 
-    need_write_script = True
+    primary_up_to_date = False
     if primary_dest.is_file():
         try:
-            need_write_script = primary_dest.read_bytes() != src_bytes
+            primary_up_to_date = primary_dest.read_bytes() == src_bytes
         except OSError:
-            need_write_script = True
-    if need_write_script:
-        _atomic_write_bytes(primary_dest, src_bytes)
+            primary_up_to_date = False
 
     existing = ""
+    startup_encoding = "utf-8"
     if startup_lua_path.is_file():
-        existing = startup_lua_path.read_text(encoding="utf-8", errors="replace")
+        try:
+            existing, startup_encoding = _read_text_strict_encoding(startup_lua_path)
+        except UnicodeDecodeError as exc:
+            raise ValueError(
+                "无法识别 __startup.lua 的文本编码，已中止修改以避免破坏现有启动脚本"
+            ) from exc
+
+    has_managed_block = STARTUP_MARKER_BEGIN in existing and STARTUP_MARKER_END in existing
+    has_legacy_subdir_ref = bool(_LEGACY_SUBDIR_REF_RE.search(existing))
+    startup_registered = _has_startup_registration(existing)
+    legacy_present = legacy_dest.exists()
+
+    if (
+        primary_up_to_date
+        and not legacy_present
+        and startup_registered == bool(enable_startup)
+        and (not enable_startup or has_managed_block or not has_legacy_subdir_ref)
+    ):
+        return inspect_reaper_install(resolved_dir, source_script=src)
+
+    if not primary_up_to_date:
+        _atomic_write_bytes(primary_dest, src_bytes)
+
+    if legacy_present:
+        _cleanup_legacy_script(legacy_dest)
+
     updated = _upsert_startup_block(existing, enable=enable_startup)
     if updated != existing:
         if updated:
-            _atomic_write_bytes(startup_lua_path, updated.encode("utf-8"))
+            _atomic_write_bytes(startup_lua_path, updated.encode(startup_encoding))
         elif startup_lua_path.is_file():
             startup_lua_path.unlink(missing_ok=True)
 
@@ -232,27 +303,22 @@ def uninstall_reaper_bridge(
     startup_lua_path = resolved_dir / "Scripts" / "__startup.lua"
 
     if startup_lua_path.is_file():
-        existing = startup_lua_path.read_text(encoding="utf-8", errors="replace")
+        try:
+            existing, startup_encoding = _read_text_strict_encoding(startup_lua_path)
+        except UnicodeDecodeError as exc:
+            raise ValueError(
+                "无法识别 __startup.lua 的文本编码，已中止修改以避免破坏现有启动脚本"
+            ) from exc
         cleaned = _upsert_startup_block(existing, enable=False)
         if cleaned != existing:
             if cleaned:
-                _atomic_write_bytes(startup_lua_path, cleaned.encode("utf-8"))
+                _atomic_write_bytes(startup_lua_path, cleaned.encode(startup_encoding))
             else:
                 startup_lua_path.unlink(missing_ok=True)
 
-    for dest in (primary_dest, legacy_dest):
-        if dest.is_file():
-            dest.unlink(missing_ok=True)
-
-    legacy_dir = legacy_dest.parent
-    if legacy_dir.is_dir():
-        try:
-            next(legacy_dir.iterdir())
-        except StopIteration:
-            try:
-                legacy_dir.rmdir()
-            except OSError:
-                pass
+    if primary_dest.is_file():
+        primary_dest.unlink(missing_ok=True)
+    _cleanup_legacy_script(legacy_dest)
 
     return inspect_reaper_install(resolved_dir, source_script=source_script)
 
@@ -295,7 +361,7 @@ def inspect_reaper_copy_imported_media(
             reason="missing_ini",
         )
     try:
-        text = ini_path.read_text(encoding="utf-8-sig", errors="replace")
+        text = _read_text_tolerant(ini_path)
     except OSError:
         return ReaperMediaCopyState(
             ini_path=ini_path,

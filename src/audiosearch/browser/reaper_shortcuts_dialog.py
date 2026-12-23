@@ -35,12 +35,12 @@ from audiosearch.library.store import LibraryStore
 _GROUP_NAME_ROLE = Qt.ItemDataRole.UserRole + 1
 _GROUP_MATCHABLE_ROLE = Qt.ItemDataRole.UserRole + 2
 
-_STATUS_TEXT = {
-    "matched_root": ("新增导入（根目录）", QColor("#7EC89B")),
-    "matched_folder": ("新增导入", QColor("#7EC89B")),
-    "unindexed_under_root": ("尚未扫描（跳过）", QColor("#8F8A80")),
-    "outside_root": ("不在已扫目录中（跳过）", QColor("#8F8A80")),
-    "missing": ("目录不存在（跳过）", QColor("#736E66")),
+_STATUS_TEXT: dict[str, tuple[str, str]] = {
+    "matched_root": ("新增导入（根目录）", "#7EC89B"),
+    "matched_folder": ("新增导入", "#7EC89B"),
+    "unindexed_under_root": ("尚未扫描（跳过）", "#8F8A80"),
+    "outside_root": ("不在已扫目录中（跳过）", "#8F8A80"),
+    "missing": ("目录不存在（跳过）", "#736E66"),
 }
 
 
@@ -114,10 +114,10 @@ class ReaperShortcutsImportDialog(QDialog):
         ctrl_row.setSpacing(8)
         self.select_all_btn = QPushButton("全选可用分组")
         self.select_all_btn.setProperty("variant", "secondary")
-        self.select_all_btn.clicked.connect(lambda _c=False: self._set_all_groups_checked(True))
+        self.select_all_btn.clicked.connect(self._on_select_all_groups)
         self.clear_all_btn = QPushButton("取消全选")
         self.clear_all_btn.setProperty("variant", "secondary")
-        self.clear_all_btn.clicked.connect(lambda _c=False: self._set_all_groups_checked(False))
+        self.clear_all_btn.clicked.connect(self._on_clear_all_groups)
         self.collapse_checkbox = QCheckBox("导入后默认折叠这些分组")
         self.collapse_checkbox.setChecked(True)
         ctrl_row.addWidget(self.select_all_btn)
@@ -186,7 +186,18 @@ class ReaperShortcutsImportDialog(QDialog):
         self._updating_tree = True
         try:
             self.tree.clear()
-            if not ini_path.is_file():
+            try:
+                has_ini = ini_path.is_file()
+            except OSError as exc:
+                self._plan = ReaperShortcutsPlan(ini_path, 0, [], [], [], read_error=str(exc))
+                self.summary_label.setText(f"无法访问 REAPER 配置文件：{ini_path}\n错误：{exc}")
+                self.summary_label.setStyleSheet(
+                    "background: transparent; color: #E38566; font-size: 12px;"
+                )
+                self._update_import_button()
+                return
+
+            if not has_ini:
                 self._plan = ReaperShortcutsPlan(ini_path, 0, [], [], [])
                 self.summary_label.setText(
                     f"未找到 REAPER 配置文件：{ini_path}\n"
@@ -200,6 +211,16 @@ class ReaperShortcutsImportDialog(QDialog):
 
             plan = build_reaper_import_plan(ini_path, self._store)
             self._plan = plan
+
+            if plan.read_error:
+                self.summary_label.setText(
+                    f"无法读取 REAPER 配置文件：{ini_path}\n错误：{plan.read_error}"
+                )
+                self.summary_label.setStyleSheet(
+                    "background: transparent; color: #E38566; font-size: 12px;"
+                )
+                self._update_import_button()
+                return
 
             if not plan.groups:
                 skipped_note = len(plan.skipped_special) + len(plan.skipped_databases)
@@ -278,9 +299,10 @@ class ReaperShortcutsImportDialog(QDialog):
                 st_text = "已存在（更新别名/排序）"
                 st_color = QColor("#A5A096")
             else:
-                st_text, st_color = _STATUS_TEXT.get(
-                    entry.match_status, ("未知状态（跳过）", QColor("#8F8A80"))
+                st_text, st_hex = _STATUS_TEXT.get(
+                    entry.match_status, ("未知状态（跳过）", "#8F8A80")
                 )
+                st_color = QColor(st_hex)
             child = QTreeWidgetItem([entry.label, st_text])
             child.setToolTip(0, entry.raw_path)
             child.setToolTip(1, entry.raw_path)
@@ -297,6 +319,14 @@ class ReaperShortcutsImportDialog(QDialog):
         if self._updating_tree or column != 0:
             return
         self._update_import_button()
+
+    @Slot()
+    def _on_select_all_groups(self) -> None:
+        self._set_all_groups_checked(True)
+
+    @Slot()
+    def _on_clear_all_groups(self) -> None:
+        self._set_all_groups_checked(False)
 
     def _set_all_groups_checked(self, checked: bool) -> None:
         state = Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked

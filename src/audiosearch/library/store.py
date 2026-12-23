@@ -9,6 +9,8 @@ import sqlite3
 import stat
 import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -263,6 +265,7 @@ class LibraryStore:
         self.db_path = Path(db_path)
         self._local = threading.local()
         self._lock = threading.Lock()
+        self._conn_lock = threading.Lock()
         self._conns: list[tuple[int, sqlite3.Connection]] = []
         self._index_version = 0
         try:
@@ -321,19 +324,77 @@ class LibraryStore:
             conn = open_connection(self.db_path)
             self._local.conn = conn
             tid = threading.get_ident()
-            with self._lock:
+            with self._conn_lock:
                 self._conns.append((tid, conn))
         return conn
 
-    def interrupt_all(self) -> None:
-        """Interrupt any in-flight SQLite operations across tracked connections."""
-        with self._lock:
-            conns = [conn for _, conn in self._conns]
-        for conn in conns:
-            try:
-                conn.interrupt()
-            except sqlite3.Error:
-                pass
+    @contextmanager
+    def transaction(self) -> Iterator[sqlite3.Connection]:
+        """Run one or more store mutations in a single atomic SQLite transaction."""
+        conn = self._conn()
+        depth = int(getattr(self._local, "tx_depth", 0))
+        sp_name = f"whistle_sp_{depth}" if depth > 0 else ""
+        if depth == 0:
+            if not conn.in_transaction:
+                conn.execute("BEGIN")
+        else:
+            conn.execute(f"SAVEPOINT {sp_name}")
+        self._local.tx_depth = depth + 1
+        try:
+            yield conn
+        except BaseException:
+            self._local.tx_depth = depth
+            if depth == 0:
+                if conn.in_transaction:
+                    conn.rollback()
+            else:
+                try:
+                    conn.execute(f"ROLLBACK TO SAVEPOINT {sp_name}")
+                    conn.execute(f"RELEASE SAVEPOINT {sp_name}")
+                except sqlite3.Error:
+                    pass
+            raise
+        else:
+            self._local.tx_depth = depth
+            if depth == 0:
+                if conn.in_transaction:
+                    conn.commit()
+            else:
+                conn.execute(f"RELEASE SAVEPOINT {sp_name}")
+
+    def interrupt_thread(self, thread_id: int | None) -> bool:
+        """Safely interrupt tracked SQLite connection(s) owned by ``thread_id``."""
+        if thread_id is None:
+            return False
+        target_tid = int(thread_id)
+        interrupted = False
+        with self._conn_lock:
+            for tid, conn in self._conns:
+                if tid == target_tid:
+                    try:
+                        conn.interrupt()
+                        interrupted = True
+                    except sqlite3.Error:
+                        pass
+        return interrupted
+
+    def interrupt_all(
+        self,
+        *,
+        skip_thread_ids: set[int] | None = None,
+        only_current_thread: bool = False,
+    ) -> None:
+        """Interrupt in-flight SQLite operations across tracked connections."""
+        cur_tid = threading.get_ident()
+        skip = skip_thread_ids or set()
+        with self._conn_lock:
+            for tid, conn in self._conns:
+                if (only_current_thread and tid != cur_tid) or (tid in skip):
+                    continue
+                try:
+                    conn.interrupt()
+                except sqlite3.Error:
+                    pass
 
     def close_current_thread(self) -> None:
         """Close and untrack the calling thread's SQLite connection, if open."""
@@ -341,15 +402,18 @@ class LibraryStore:
         if conn is None:
             return
         self._local.conn = None
+        self._local.tx_depth = 0
         cur_tid = threading.get_ident()
-        with self._lock:
-            self._conns = [
-                (tid, c) for tid, c in self._conns if not (tid == cur_tid and c is conn)
-            ]
-        try:
-            conn.close()
-        except sqlite3.Error:
-            pass
+        with self._conn_lock:
+            still_tracked = any(tid == cur_tid and c is conn for tid, c in self._conns)
+            if still_tracked:
+                self._conns = [
+                    (tid, c) for tid, c in self._conns if not (tid == cur_tid and c is conn)
+                ]
+                try:
+                    conn.close()
+                except sqlite3.Error:
+                    pass
 
     def run_analyze_if_needed(self, *, force: bool = False) -> bool:
         """Populate ``sqlite_stat1`` once if absent (or when forced) and run ``PRAGMA optimize``."""
@@ -381,24 +445,31 @@ class LibraryStore:
         skip_thread_ids: set[int] | None = None,
         only_current_thread: bool = False,
     ) -> None:
-        self.interrupt_all()
         cur_tid = threading.get_ident()
         skip = skip_thread_ids or set()
-        to_close: list[sqlite3.Connection] = []
-        kept: list[tuple[int, sqlite3.Connection]] = []
-        with self._lock:
+        with self._conn_lock:
+            to_close: list[tuple[int, sqlite3.Connection]] = []
+            kept: list[tuple[int, sqlite3.Connection]] = []
             for tid, conn in self._conns:
                 if (only_current_thread and tid != cur_tid) or (tid in skip):
                     kept.append((tid, conn))
                 else:
-                    to_close.append(conn)
+                    to_close.append((tid, conn))
             self._conns = kept
-        self._local = threading.local()
-        for conn in to_close:
-            try:
-                conn.close()
-            except sqlite3.Error:
-                pass
+            closed_current = any(tid == cur_tid for tid, _ in to_close)
+            for _tid, conn in to_close:
+                try:
+                    conn.interrupt()
+                except sqlite3.Error:
+                    pass
+            for _tid, conn in to_close:
+                try:
+                    conn.close()
+                except sqlite3.Error:
+                    pass
+        if closed_current:
+            self._local.conn = None
+            self._local.tx_depth = 0
 
     # -- roots -------------------------------------------------------------
     def add_root(self, path: str | Path, label: str | None = None) -> RootRecord:
@@ -2091,8 +2162,7 @@ class LibraryStore:
             else None
         )
         now = time.time()
-        conn = self._conn()
-        with conn:
+        with self.transaction() as conn:
             if legacy_snap is not None:
                 self._apply_embedded_snapshot_conn(conn, fid, legacy_snap, now)
                 raw_rows = [
@@ -2254,13 +2324,121 @@ class LibraryStore:
         )
         return [int(r["file_id"]) for r in rows]
 
-    def dirty_file_count(self) -> int:
-        row = (
-            self._conn()
-            .execute("SELECT COUNT(DISTINCT file_id) AS c FROM metadata_fields WHERE dirty = 1")
-            .fetchone()
-        )
-        return 0 if row is None else int(row["c"])
+    def dirty_file_count(self, file_ids: list[int] | None = None) -> int:
+        conn = self._conn()
+        if file_ids is None:
+            row = conn.execute(
+                "SELECT COUNT(DISTINCT file_id) AS c FROM metadata_fields WHERE dirty = 1"
+            ).fetchone()
+            return 0 if row is None else int(row["c"])
+        unique_ids = list(dict.fromkeys(int(fid) for fid in file_ids))
+        if not unique_ids:
+            return 0
+        total = 0
+        for i in range(0, len(unique_ids), 500):
+            chunk = unique_ids[i : i + 500]
+            placeholders = ",".join("?" for _ in chunk)
+            row = conn.execute(
+                f"SELECT COUNT(DISTINCT file_id) AS c FROM metadata_fields "
+                f"WHERE dirty = 1 AND file_id IN ({placeholders})",
+                chunk,
+            ).fetchone()
+            total += 0 if row is None else int(row["c"])
+        return total
+
+    def filter_non_video_file_ids(self, file_ids: list[int]) -> list[int]:
+        """Return ``file_ids`` preserving order, excluding unsupported video files."""
+        unique_ids = list(dict.fromkeys(int(fid) for fid in file_ids))
+        if not unique_ids:
+            return []
+        conn = self._conn()
+        allowed: set[int] = set()
+        for i in range(0, len(unique_ids), 500):
+            chunk = unique_ids[i : i + 500]
+            placeholders = ",".join("?" for _ in chunk)
+            rows = conn.execute(
+                f"SELECT id FROM files WHERE id IN ({placeholders}) "
+                "AND ext COLLATE NOCASE NOT IN ('mp4', 'mov', 'mkv', 'webm', 'avi', 'm4v')",
+                chunk,
+            ).fetchall()
+            allowed.update(int(r["id"]) for r in rows)
+        return [fid for fid in unique_ids if fid in allowed]
+
+    def resolve_file_ids_by_paths(self, paths: list[str | Path]) -> list[int]:
+        """Resolve local filesystem paths to indexed ``files.id`` values via root+rel_path index."""
+        if not paths:
+            return []
+        roots = self.list_roots()
+        if not roots:
+            return []
+        norm_roots: list[tuple[str, str, int]] = []
+        for root in roots:
+            try:
+                rp = str(Path(root.path).resolve())
+            except (OSError, ValueError):
+                rp = str(root.path)
+            rp_clean = rp.rstrip("\\/")
+            norm_key = rp_clean.casefold() if os.name == "nt" else rp_clean
+            norm_roots.append((norm_key, rp_clean, root.id))
+        norm_roots.sort(key=lambda item: len(item[0]), reverse=True)
+
+        conn = self._conn()
+        matched: list[int] = []
+        seen: set[int] = set()
+        for raw in paths:
+            try:
+                resolved = str(Path(raw).resolve())
+            except (OSError, ValueError):
+                continue
+            cmp_path = resolved.casefold() if os.name == "nt" else resolved
+            for root_cmp, root_orig, rid in norm_roots:
+                if not cmp_path.startswith(root_cmp):
+                    continue
+                if len(cmp_path) > len(root_cmp) and cmp_path[len(root_cmp)] not in ("\\", "/"):
+                    continue
+                tail = resolved[len(root_orig) :].lstrip("\\/").replace("\\", "/")
+                if not tail:
+                    continue
+                row = conn.execute(
+                    "SELECT id FROM files WHERE root_id = ? AND rel_path = ?",
+                    (rid, tail),
+                ).fetchone()
+                if row is None and os.name == "nt":
+                    row = conn.execute(
+                        "SELECT id FROM files WHERE root_id = ? AND rel_path = ? COLLATE NOCASE",
+                        (rid, tail),
+                    ).fetchone()
+                if row is not None:
+                    fid = int(row["id"])
+                    if fid not in seen:
+                        seen.add(fid)
+                        matched.append(fid)
+                break
+        return matched
+
+    def offline_folder_ids(
+        self, root_id: int, folders: list[tuple[int, str, int]]
+    ) -> set[int]:
+        """Return folder IDs whose indexed files are all marked offline in DB (zero disk I/O)."""
+        if not folders:
+            return set()
+        conn = self._conn()
+        offline: set[int] = set()
+        rid = int(root_id)
+        for fid, rel_path, file_count in folders:
+            if int(file_count) <= 0:
+                continue
+            clean_rel = str(rel_path or "").strip("/")
+            if not clean_rel:
+                continue
+            row = conn.execute(
+                "SELECT 1 FROM files WHERE root_id = ? AND rel_path >= ? AND rel_path < ? "
+                "AND is_available = 1 LIMIT 1",
+                (rid, f"{clean_rel}/", f"{clean_rel}0"),
+            ).fetchone()
+            if row is None:
+                offline.add(int(fid))
+        return offline
 
     @staticmethod
     def _read_disk_embedded_snapshot(
@@ -2892,8 +3070,7 @@ class LibraryStore:
             return 0
         now = time.time()
         fav_int = 1 if favorite else 0
-        conn = self._conn()
-        with conn:
+        with self.transaction() as conn:
             conn.executemany(
                 """
                 INSERT INTO user_meta(file_id, favorite, updated_at)
@@ -2919,8 +3096,7 @@ class LibraryStore:
 
     def set_note(self, file_id: int, note: str) -> None:
         now = time.time()
-        conn = self._conn()
-        with conn:
+        with self.transaction() as conn:
             conn.execute(
                 """
                 INSERT INTO user_meta(file_id, note, updated_at)
@@ -3059,8 +3235,20 @@ class LibraryStore:
         if not clean:
             raise ValueError("Collection name cannot be empty")
         conn = self._conn()
-        with conn:
-            conn.execute("UPDATE collections SET name = ? WHERE id = ?", (clean, int(collection_id)))
+        dup = conn.execute(
+            "SELECT id FROM collections WHERE name = ? AND id != ?",
+            (clean, int(collection_id)),
+        ).fetchone()
+        if dup is not None:
+            raise ValueError(f"Collection already exists: {clean}")
+        try:
+            with conn:
+                conn.execute(
+                    "UPDATE collections SET name = ? WHERE id = ?",
+                    (clean, int(collection_id)),
+                )
+        except sqlite3.IntegrityError as exc:
+            raise ValueError(f"Collection already exists: {clean}") from exc
 
     def reorder_collections(self, ordered_collection_ids: list[int]) -> None:
         current_ids = [c.id for c in self.list_collections()]
