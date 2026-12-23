@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import sqlite3
 import threading
@@ -25,10 +26,71 @@ MEDIA_EXTENSIONS = AUDIO_EXTENSIONS | VIDEO_EXTENSIONS
 BATCH_SIZE = 500
 MAX_SCAN_DEPTH = 64
 _PROGRESS_INTERVAL_SEC = 0.15
+_MAX_SKIP_REASONS = 100
+_logger = logging.getLogger(__name__)
 
 
 def _is_case_insensitive_fs() -> bool:
     return os.name == "nt"
+
+
+def _case_fold_1to1(text: str) -> str:
+    """Bijective 1:1 case key avoiding multi-char expansions like 'ß' -> 'ss'."""
+    if text.isascii():
+        return text.lower()
+    out: list[str] = []
+    for ch in text:
+        lo = ch.lower()
+        up = ch.upper()
+        if len(lo) == 1 and len(up) == 1 and up.lower() == lo and lo.upper() == up:
+            out.append(lo)
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def _index_ci_add(bucket_map: dict[str, list[str]], rel_path: str) -> None:
+    key = _case_fold_1to1(rel_path)
+    items = bucket_map.setdefault(key, [])
+    if rel_path not in items:
+        items.append(rel_path)
+
+
+def _index_ci_remove(bucket_map: dict[str, list[str]], rel_path: str) -> None:
+    key = _case_fold_1to1(rel_path)
+    items = bucket_map.get(key)
+    if not items:
+        return
+    try:
+        items.remove(rel_path)
+    except ValueError:
+        return
+    if not items:
+        bucket_map.pop(key, None)
+
+
+def _pick_unique_case_rename_candidate(
+    ci_map: dict[str, list[str]],
+    rel_path: str,
+    live_table: dict[str, object],
+    current_entry_rels: set[str],
+    claimed_rels: set[str],
+) -> str | None:
+    """Pick a unique 1:1 case-only rename source absent from current directory listing."""
+    candidates = ci_map.get(_case_fold_1to1(rel_path))
+    if not candidates:
+        return None
+    matched = [
+        cand
+        for cand in candidates
+        if cand != rel_path
+        and cand in live_table
+        and cand not in current_entry_rels
+        and cand not in claimed_rels
+    ]
+    if len(matched) == 1:
+        return matched[0]
+    return None
 
 
 def _safe_is_dir(path: Path) -> bool:
@@ -92,14 +154,14 @@ class _FailureProtectionIndex:
                 protect_all_files = True
                 protect_all_folders = True
             else:
-                prefix_items.add(norm.casefold() if case_insensitive else norm)
+                prefix_items.add(_case_fold_1to1(norm) if case_insensitive else norm)
 
         for raw in failed_rel_paths:
             norm = raw.strip("/")
             if not norm:
                 protect_all_folders = True
             else:
-                exact_items.add(norm.casefold() if case_insensitive else norm)
+                exact_items.add(_case_fold_1to1(norm) if case_insensitive else norm)
 
         all_items = prefix_items | exact_items
         ancestors: set[str] = set()
@@ -131,7 +193,7 @@ class _FailureProtectionIndex:
         norm = rel_path.strip("/")
         if not norm:
             return False
-        rp = norm.casefold() if self.case_insensitive else norm
+        rp = _case_fold_1to1(norm) if self.case_insensitive else norm
         if rp in self.exact_set or rp in self.prefix_set:
             return True
         if not self.prefix_set:
@@ -151,7 +213,7 @@ class _FailureProtectionIndex:
         norm = rel_path.strip("/")
         if not norm:
             return False
-        rp = norm.casefold() if self.case_insensitive else norm
+        rp = _case_fold_1to1(norm) if self.case_insensitive else norm
         if rp in self.all_protected or rp in self.ancestor_set:
             return True
         idx = rp.rfind("/")
@@ -196,6 +258,8 @@ class ScanReport:
     removed: int
     errors: int
     status: str
+    skipped_dirs: int = 0
+    skip_reasons: tuple[str, ...] = ()
 
 
 class LibraryScanner:
@@ -259,16 +323,21 @@ class LibraryScanner:
 
             case_insensitive = _is_case_insensitive_fs()
             existing = _load_existing_files(conn, root_id)
-            existing_by_cf: dict[str, str] = (
-                {rp.casefold(): rp for rp in existing} if case_insensitive else {}
-            )
+            existing_by_ci: dict[str, list[str]] = {}
+            if case_insensitive:
+                for rp in existing:
+                    _index_ci_add(existing_by_ci, rp)
             folders_by_rel = _load_existing_folders(conn, root_id)
-            folders_by_cf: dict[str, str] = (
-                {rp.casefold(): rp for rp in folders_by_rel} if case_insensitive else {}
-            )
+            folders_by_ci: dict[str, list[str]] = {}
+            if case_insensitive:
+                for rp in folders_by_rel:
+                    _index_ci_add(folders_by_ci, rp)
             seen_rel_paths: set[str] = set()
             failed_prefixes: set[str] = set()
+            protected_prefixes: set[str] = set()
             failed_rel_paths: set[str] = set()
+            skip_reasons: list[str] = []
+            skipped_dirs = 0
             pending_rows: list[_ScannedFile] = []
             pending_case_renames: list[tuple[int, int | None, str, str]] = []
 
@@ -339,6 +408,9 @@ class LibraryScanner:
                     continue
 
                 allowed_exts = MEDIA_EXTENSIONS if self._include_videos else AUDIO_EXTENSIONS
+                current_entry_rels = {
+                    f"{cur_rel}/{entry.name}" if cur_rel else entry.name for entry in entries
+                }
                 subdirs: list[
                     tuple[os.DirEntry[str], str | None, tuple[int, int] | None]
                 ] = []
@@ -352,6 +424,12 @@ class LibraryScanner:
                             continue
                         if entry.is_dir(follow_symlinks=False):
                             if depth + 1 > MAX_SCAN_DEPTH:
+                                protected_prefixes.add(entry_rel)
+                                skipped_dirs += 1
+                                reason = f"超过最大扫描深度({MAX_SCAN_DEPTH}): {entry_rel}"
+                                if len(skip_reasons) < _MAX_SKIP_REASONS:
+                                    skip_reasons.append(reason)
+                                _logger.warning("扫描跳过深层目录（保留既有索引）：%s", reason)
                                 continue
                             sub_real, sub_inode = _canonical_dir_identity(
                                 Path(entry.path), case_insensitive=case_insensitive
@@ -359,6 +437,12 @@ class LibraryScanner:
                             if (sub_real is not None and sub_real in anc_reals) or (
                                 sub_inode is not None and sub_inode in anc_inodes
                             ):
+                                protected_prefixes.add(entry_rel)
+                                skipped_dirs += 1
+                                reason = f"检测到目录环路: {entry_rel}"
+                                if len(skip_reasons) < _MAX_SKIP_REASONS:
+                                    skip_reasons.append(reason)
+                                _logger.warning("扫描跳过环路目录（保留既有索引）：%s", reason)
                                 continue
                             subdirs.append((entry, sub_real, sub_inode))
                         elif entry.is_file(follow_symlinks=False):
@@ -380,13 +464,22 @@ class LibraryScanner:
                 audio_entries.sort(key=lambda e: natural_sort_key(e.name))
                 missing_subs: list[tuple[os.DirEntry[str], str]] = []
                 case_renamed_subs: list[tuple[os.DirEntry[str], str, str, int]] = []
+                claimed_folder_rels: set[str] = set()
                 for sub, _sub_real, _sub_inode in subdirs:
                     sub_rel = f"{cur_rel}/{sub.name}" if cur_rel else sub.name
                     if sub_rel in folders_by_rel:
+                        claimed_folder_rels.add(sub_rel)
                         continue
                     if case_insensitive:
-                        old_sub_rel = folders_by_cf.get(sub_rel.casefold())
-                        if old_sub_rel is not None and old_sub_rel in folders_by_rel:
+                        old_sub_rel = _pick_unique_case_rename_candidate(
+                            folders_by_ci,
+                            sub_rel,
+                            folders_by_rel,
+                            current_entry_rels,
+                            claimed_folder_rels,
+                        )
+                        if old_sub_rel is not None:
+                            claimed_folder_rels.add(old_sub_rel)
                             case_renamed_subs.append(
                                 (sub, old_sub_rel, sub_rel, folders_by_rel[old_sub_rel])
                             )
@@ -422,24 +515,28 @@ class LibraryScanner:
                     ) in committed_renames:
                         if actual_fid == orig_fid:
                             folders_by_rel.pop(old_sub_rel, None)
+                            if case_insensitive:
+                                _index_ci_remove(folders_by_ci, old_sub_rel)
                         folders_by_rel[sub_rel] = actual_fid
                         if case_insensitive:
-                            folders_by_cf[sub_rel.casefold()] = sub_rel
+                            _index_ci_add(folders_by_ci, sub_rel)
                         for old_desc_rel, (new_desc_rel, desc_fid) in ren_folders.items():
                             folders_by_rel.pop(old_desc_rel, None)
                             folders_by_rel[new_desc_rel] = desc_fid
                             if case_insensitive:
-                                folders_by_cf[new_desc_rel.casefold()] = new_desc_rel
+                                _index_ci_remove(folders_by_ci, old_desc_rel)
+                                _index_ci_add(folders_by_ci, new_desc_rel)
                         for old_file_rel, new_file_rel in ren_files.items():
                             info = existing.pop(old_file_rel, None)
                             if info is not None:
                                 existing[new_file_rel] = info
                                 if case_insensitive:
-                                    existing_by_cf[new_file_rel.casefold()] = new_file_rel
+                                    _index_ci_remove(existing_by_ci, old_file_rel)
+                                    _index_ci_add(existing_by_ci, new_file_rel)
                     for sub_rel, new_fid in committed_inserts:
                         folders_by_rel[sub_rel] = new_fid
                         if case_insensitive:
-                            folders_by_cf[sub_rel.casefold()] = sub_rel
+                            _index_ci_add(folders_by_ci, sub_rel)
 
                 for sub, sub_real, sub_inode in subdirs:
                     sub_rel = f"{cur_rel}/{sub.name}" if cur_rel else sub.name
@@ -481,8 +578,14 @@ class LibraryScanner:
                     matched_existing_rel: str | None = rel_path if prev is not None else None
                     case_renamed = False
                     if prev is None and case_insensitive:
-                        old_rel = existing_by_cf.get(rel_path.casefold())
-                        if old_rel is not None and old_rel in existing:
+                        old_rel = _pick_unique_case_rename_candidate(
+                            existing_by_ci,
+                            rel_path,
+                            existing,
+                            current_entry_rels,
+                            seen_rel_paths,
+                        )
+                        if old_rel is not None:
                             prev = existing[old_rel]
                             matched_existing_rel = old_rel
                             case_renamed = True
@@ -590,10 +693,14 @@ class LibraryScanner:
                     removed=0,
                     errors=errors,
                     status="offline",
+                    skipped_dirs=skipped_dirs,
+                    skip_reasons=tuple(skip_reasons),
                 )
 
             protection = _FailureProtectionIndex.build(
-                failed_prefixes, failed_rel_paths, case_insensitive=case_insensitive
+                failed_prefixes | protected_prefixes,
+                failed_rel_paths,
+                case_insensitive=case_insensitive,
             )
             removed = 0
             if not self._cancel.is_set():
@@ -665,6 +772,8 @@ class LibraryScanner:
                 removed=removed,
                 errors=errors,
                 status=report_status,
+                skipped_dirs=skipped_dirs,
+                skip_reasons=tuple(skip_reasons),
             )
         finally:
             conn.close()

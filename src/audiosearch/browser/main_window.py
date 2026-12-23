@@ -3065,6 +3065,7 @@ class BrowserWindow(QMainWindow):
                     row_rec = self.table_model.record_at(row)
                     is_playing = (
                         self.audition.state == "playing"
+                        or getattr(self.audition, "is_loading", False)
                         or self._silent_video_state == "playing"
                     )
                     if (
@@ -4145,8 +4146,10 @@ class BrowserWindow(QMainWindow):
             "paused",
             "finished",
         ):
-            if self.audition.state == "playing" or getattr(
-                self.audition, "can_resume_buffered", True
+            if (
+                self.audition.state == "playing"
+                or getattr(self.audition, "is_loading", False)
+                or getattr(self.audition, "can_resume_buffered", True)
             ):
                 self.audition.toggle_pause_resume()
                 return

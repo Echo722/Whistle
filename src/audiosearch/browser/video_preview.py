@@ -34,7 +34,7 @@ from PySide6.QtWidgets import (
 
 from audiosearch.audioio.video import (
     VideoProbeInfo,
-    _stream_start_sec,
+    _container_origin_sec,
     frame_to_rgb24,
     probe_video,
 )
@@ -267,11 +267,10 @@ class VideoFrameWorker(QObject):
                 try:
                     req_sec = max(0.0, float(target_sec))
                     if tb is not None and tb_val > 0.0:
+                        seek_ts = int(round((start_sec + req_sec) / tb_val))
                         stream_start = getattr(vstream, "start_time", None)
                         if stream_start is not None:
-                            seek_ts = int(stream_start) + int(round(req_sec / tb_val))
-                        else:
-                            seek_ts = int(round((start_sec + req_sec) / tb_val))
+                            seek_ts = max(seek_ts, int(stream_start))
                         container.seek(
                             seek_ts,
                             stream=vstream,
@@ -419,7 +418,7 @@ class VideoFrameWorker(QObject):
                         last_pts = None
                         last_size = None
                         last_frame = None
-                        start_sec = _stream_start_sec(container, vstream, av_mod)
+                        start_sec = _container_origin_sec(container, av_mod)
                         fps_val = (
                             float(info.fps)
                             if math.isfinite(info.fps) and info.fps > 0

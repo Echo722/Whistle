@@ -9,7 +9,7 @@ import sqlite3
 import stat
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -2676,8 +2676,7 @@ class LibraryStore:
     def update_rename_batch_status(
         self, batch_id: str, status: str, *, file_count: int | None = None
     ) -> None:
-        conn = self._conn()
-        with conn:
+        with self.transaction() as conn:
             if file_count is not None:
                 conn.execute(
                     "UPDATE rename_batches SET status = ?, file_count = ? WHERE batch_id = ?",
@@ -2762,8 +2761,7 @@ class LibraryStore:
         if not renames:
             return
         now = time.time()
-        conn = self._conn()
-        with conn:
+        with self.transaction() as conn:
             for fid, _new_rel, _new_name in renames:
                 conn.execute(
                     "UPDATE files SET rel_path = ? WHERE id = ?",
@@ -2791,21 +2789,45 @@ class LibraryStore:
         canonical_values: dict[str, str],
         fallback_package: str = "",
         keep_dirty: bool = False,
+        clear_dirty_fields: Iterable[str] | None = None,
+        preserve_existing_dirty: bool = False,
+        conflicts_out: list[str] | None = None,
     ) -> None:
         """Refresh file stats, cached waveform mtime, and embedded rows after disk write/undo."""
         fid = int(file_id)
         now = time.time()
-        conn = self._conn()
-        with conn:
+        with self.transaction() as conn:
             conn.execute(
                 "DELETE FROM metadata_fields WHERE file_id = ? AND source = 'embedded'",
                 (fid,),
             )
-            conn.execute(
-                "DELETE FROM metadata_fields WHERE file_id = ? AND dirty = 1",
-                (fid,),
-            )
-            if not keep_dirty:
+            existing_dirty: dict[str, str] = {}
+            if preserve_existing_dirty:
+                existing_dirty = {
+                    str(r["field"]): str(r["value"])
+                    for r in conn.execute(
+                        "SELECT field, value FROM metadata_fields "
+                        "WHERE file_id = ? AND dirty = 1",
+                        (fid,),
+                    ).fetchall()
+                }
+            elif clear_dirty_fields is None:
+                conn.execute(
+                    "DELETE FROM metadata_fields WHERE file_id = ? AND dirty = 1",
+                    (fid,),
+                )
+            else:
+                fields_to_clear = [
+                    str(f) for f in clear_dirty_fields if str(f) in FIELD_SPEC_MAP
+                ]
+                if fields_to_clear:
+                    placeholders = ",".join("?" for _ in fields_to_clear)
+                    conn.execute(
+                        f"DELETE FROM metadata_fields "
+                        f"WHERE file_id = ? AND dirty = 1 AND field IN ({placeholders})",
+                        [fid, *fields_to_clear],
+                    )
+            if not keep_dirty or preserve_existing_dirty:
                 placeholders = ",".join("?" for _ in EDITABLE_FIELD_KEYS)
                 conn.execute(
                     f"DELETE FROM metadata_fields "
@@ -2833,6 +2855,10 @@ class LibraryStore:
             if keep_dirty and canonical_values:
                 for ck, cv in canonical_values.items():
                     if ck not in FIELD_SPEC_MAP:
+                        continue
+                    if preserve_existing_dirty and ck in existing_dirty:
+                        if existing_dirty[ck] != cv and conflicts_out is not None:
+                            conflicts_out.append(ck)
                         continue
                     conn.execute(
                         """

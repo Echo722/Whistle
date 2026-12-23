@@ -42,6 +42,7 @@ from audiosearch.library.metadata_writer import (
     WriteBackPreview,
     build_write_back_preview,
     execute_write_back,
+    is_write_batch_recoverable,
     undo_write_batch,
 )
 from audiosearch.library.store import LibraryStore
@@ -649,12 +650,15 @@ class WriteBackDialog(QDialog):
             id_item = QTableWidgetItem(b.batch_id)
             id_item.setData(Qt.ItemDataRole.UserRole, b)
             t_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(b.created_at))
+            status_text = (
+                "中断（可撤销）"
+                if b.status == "pending" and is_write_batch_recoverable(b)
+                else status_map.get(b.status, b.status)
+            )
             self.batches_table.setItem(b_idx, 0, id_item)
             self.batches_table.setItem(b_idx, 1, QTableWidgetItem(t_str))
             self.batches_table.setItem(b_idx, 2, QTableWidgetItem(f"{b.file_count:,}"))
-            self.batches_table.setItem(
-                b_idx, 3, QTableWidgetItem(status_map.get(b.status, b.status))
-            )
+            self.batches_table.setItem(b_idx, 3, QTableWidgetItem(status_text))
 
     def _apply_preview(self, preview: WriteBackPreview) -> None:
         self._preview = preview
@@ -822,8 +826,8 @@ class WriteBackDialog(QDialog):
             return
         item = self.batches_table.item(row, 0)
         batch = item.data(Qt.ItemDataRole.UserRole) if item is not None else None
-        if batch is None or batch.status not in ("committed", "partial_reverted"):
-            QMessageBox.information(self, "撤销批次", "所选批次已撤销或不可撤销。")
+        if batch is None or not is_write_batch_recoverable(batch):
+            QMessageBox.information(self, "撤销批次", "所选批次已撤销、正在写入或不可撤销。")
             return
         if self._before_disk_write is not None:
             self._before_disk_write([])
@@ -898,6 +902,11 @@ class WriteBackDialog(QDialog):
             return
         self._set_busy(False)
         msg = f"批次 {res.batch_id} 已撤销：恢复 {len(res.restored):,} 条"
+        conflict_count = sum(
+            1 for o in res.restored if "保留后续编辑字段" in str(getattr(o, "message", ""))
+        )
+        if conflict_count:
+            msg += f"（{conflict_count:,} 条保留了后续编辑冲突字段）"
         if res.failed:
             msg += f"，失败 {len(res.failed):,} 条"
         self.status_label.setText(msg)

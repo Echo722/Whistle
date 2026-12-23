@@ -1,0 +1,860 @@
+"""Permanent behavioral regression tests for Track B post-audit fixes (#9-#16 + UI)."""
+
+from __future__ import annotations
+
+import os
+import sqlite3
+import threading
+import time
+import wave
+from fractions import Fraction
+from pathlib import Path
+from types import SimpleNamespace
+
+import av
+import numpy as np
+import pytest
+import soundfile as sf
+from PySide6.QtCore import QEvent, Qt
+from PySide6.QtGui import QKeyEvent
+from PySide6.QtWidgets import QApplication
+
+from audiosearch.agent.search_service import WhistleAgentService
+from audiosearch.ai.query_rules import analyze_ai_query
+from audiosearch.ai.vector_store import LibraryVectorIndex
+from audiosearch.audioio.decode import open_audio_file
+from audiosearch.audioio.video import open_video_audio, probe_video
+from audiosearch.audition import stream as stream_mod
+from audiosearch.audition.render import render_range
+from audiosearch.audition.stream import StreamingPlayer
+from audiosearch.browser.audition_controller import AuditionController
+from audiosearch.browser.main_window import BrowserWindow, create_app
+from audiosearch.browser.video_preview import VideoFrameWorker
+from audiosearch.library.scanner import LibraryScanner
+from audiosearch.library.store import LibraryStore
+from audiosearch.retrieval.query.interpret import interpret
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+
+def _write_tone_wav(
+    path: Path, *, frames: int = 8000, sr: int = 8000, freq: float = 440.0
+) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    t = np.arange(frames, dtype=np.float64) / float(sr)
+    pcm = (0.35 * np.sin(2.0 * np.pi * freq * t) * 32767.0).astype("<i2")
+    with wave.open(str(path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(pcm.tobytes())
+    return path
+
+
+def _make_video(
+    path: Path,
+    *,
+    video_sec: float,
+    audio_sec: float,
+    audio_delay_sec: float = 0.0,
+    video_start_sec: float = 0.0,
+    codec: str = "mpeg4",
+    fmt: str | None = None,
+    fps: int = 15,
+) -> Path:
+    sr = 44100
+    open_kwargs = {"format": fmt} if fmt else {}
+    with av.open(str(path), mode="w", **open_kwargs) as dest:
+        video = dest.add_stream(codec, rate=fps)
+        video.width, video.height, video.pix_fmt = 64, 64, "yuv420p"
+        audio = dest.add_stream("aac", rate=sr)
+        audio.layout = "stereo"
+
+        n_vframes = max(1, int(round(fps * video_sec)))
+        v_offset = int(round(video_start_sec * fps))
+        for idx in range(n_vframes):
+            vf = av.VideoFrame.from_ndarray(
+                np.zeros((64, 64, 3), dtype="uint8"), format="rgb24"
+            )
+            vf.pts = v_offset + idx
+            vf.time_base = Fraction(1, fps)
+            for packet in video.encode(vf):
+                dest.mux(packet)
+        for packet in video.encode():
+            dest.mux(packet)
+
+        total_samples = int(round(audio_sec * sr))
+        a_offset = int(round((video_start_sec + audio_delay_sec) * sr))
+        for start in range(0, total_samples, 1024):
+            take = min(1024, total_samples - start)
+            t = np.arange(start, start + take, dtype=np.float64) / float(sr)
+            freq = np.where(t < (audio_sec * 0.5), 440.0, 1320.0)
+            mono = 0.4 * np.sin(2.0 * np.pi * freq * t)
+            af = av.AudioFrame.from_ndarray(
+                np.stack([mono, mono]).astype("float32"),
+                format="fltp",
+                layout="stereo",
+            )
+            af.sample_rate = sr
+            af.time_base = Fraction(1, sr)
+            af.pts = a_offset + start
+            for packet in audio.encode(af):
+                dest.mux(packet)
+        for packet in audio.encode():
+            dest.mux(packet)
+    return path
+
+
+def _dominant_freq(mono: np.ndarray, sr: int) -> float:
+    return float(np.argmax(np.abs(np.fft.rfft(mono))) * sr / len(mono))
+
+
+def _pump_qt(cond, timeout: float = 4.0) -> None:
+    app = QApplication.instance() or create_app([])
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        app.processEvents()
+        if cond():
+            return
+        time.sleep(0.01)
+    app.processEvents()
+    assert cond(), "Timed out waiting for Qt condition"
+
+
+class _FakeSink:
+    def __init__(self) -> None:
+        self.pull = None
+        self.starts = 0
+        self.stops = 0
+        self.closed = False
+        self.device_error: str | None = None
+        self.sample_rate_hz = 48000
+
+    def available(self) -> bool:
+        return True
+
+    def start(self, pull, _channel_count: int = 2) -> bool:
+        self.starts += 1
+        self.pull = pull
+        return True
+
+    def stop(self) -> None:
+        self.stops += 1
+        self.pull = None
+
+    def close(self) -> None:
+        self.closed = True
+        self.pull = None
+
+
+# ---------------------------------------------------------------------------
+# P2 #9: No-space multi-char "别*" negation cues + Phase 3 boundary guards
+# ---------------------------------------------------------------------------
+
+
+def test_p2_9_no_space_bie_negation_and_compound_protections() -> None:
+    q = analyze_ai_query("爆炸别带人声")
+    assert q.positive_text_query == "爆炸"
+    assert "explosion" in q.audio_prompt.casefold()
+    assert "voice" not in q.audio_prompt.casefold()
+    assert "vocal" not in q.audio_prompt.casefold()
+    assert {"voice", "vocal"} <= set(q.hard_exclusions)
+
+    for query, expected_excl in [
+        ("爆炸别要人声", {"voice", "vocal"}),
+        ("爆炸别有人声", {"voice", "vocal"}),
+        ("爆炸别放金属", {"metal"}),
+        ("爆炸别加人声", {"voice", "vocal"}),
+        ("爆炸别用金属", {"metal"}),
+        ("爆炸别太尖锐", {"sharp"}),
+        ("爆炸别带刺耳的人声", {"voice", "vocal"}),
+        ("别带人声的爆炸", {"voice", "vocal"}),
+        ("别太尖锐的爆炸", {"sharp"}),
+    ]:
+        plan = analyze_ai_query(query)
+        assert plan.positive_text_query == "爆炸", query
+        assert "explosion" in plan.audio_prompt.casefold(), query
+        assert expected_excl <= set(plan.hard_exclusions), (query, plan.hard_exclusions)
+
+    # Known terms ending with compound-prefix chars (e.g. 级/送) still allow "别带".
+    for query, expected_pos, expected_prompt_tok in [
+        ("升级别带人声", "升级", "level up"),
+        ("传送别带人声", "传送", "teleport"),
+    ]:
+        plan = analyze_ai_query(query)
+        assert plan.positive_text_query == expected_pos, query
+        assert expected_prompt_tok in plan.audio_prompt.casefold(), query
+        assert "voice" not in plan.audio_prompt.casefold(), query
+        assert "vocal" not in plan.audio_prompt.casefold(), query
+        assert {"voice", "vocal"} <= set(plan.hard_exclusions), query
+
+    # All Phase 3 benign-compound protections MUST remain intact.
+    for benign in (
+        "特别响的爆炸",
+        "特别带感",
+        "爆炸特别带感",
+        "特别有力",
+        "识别语音",
+        "区别",
+        "告别",
+        "类别",
+        "级别",
+        "木头 分别 爆炸",
+        "别人的声音",
+        "别致",
+    ):
+        assert analyze_ai_query(benign).hard_exclusions == (), benign
+
+    p_exp_feel = analyze_ai_query("爆炸特别带感")
+    assert "explosion" in p_exp_feel.audio_prompt.casefold()
+    assert "特别带感" in p_exp_feel.positive_text_query
+
+    p_loud = analyze_ai_query("特别响的爆炸")
+    assert "explosion" in p_loud.audio_prompt.casefold()
+    assert "特别响" in p_loud.positive_text_query
+
+    p_harsh = analyze_ai_query("爆炸 不要刺耳的金属声")
+    assert p_harsh.positive_text_query == "爆炸"
+    assert "metal" in p_harsh.hard_exclusions
+    assert "刺耳" not in p_harsh.hard_exclusions
+
+
+# ---------------------------------------------------------------------------
+# P2 #10: Compound weather/SFX prompts without regressing single-char guards
+# ---------------------------------------------------------------------------
+
+
+def test_p2_10_compound_weather_and_sfx_prompts_without_adhesion_regression() -> None:
+    q_tr = analyze_ai_query("雷雨")
+    prompt = q_tr.audio_prompt.casefold()
+    assert "thunder" in prompt and "rain" in prompt
+    assert q_tr.translation_coverage == 1.0
+
+    for query, required in [
+        ("风雨", ("wind", "rain")),
+        ("暴风雨", ("storm", "wind", "rain")),
+        ("雷电", ("thunder", "lightning")),
+        ("风雪", ("wind", "snow")),
+        ("冰雹", ("hail", "ice")),
+        ("木门", ("wooden", "door")),
+        ("铁门", ("metal", "door")),
+    ]:
+        p = analyze_ai_query(query).audio_prompt.casefold()
+        for tok in required:
+            assert tok in p, (query, p)
+
+    q_combo = analyze_ai_query("雷雨别带人声")
+    assert "thunder" in q_combo.audio_prompt.casefold()
+    assert "rain" in q_combo.audio_prompt.casefold()
+    assert {"voice", "vocal"} <= set(q_combo.hard_exclusions)
+
+    # Anti-adhesion single-char guards stay intact.
+    assert "wind" not in " ".join(interpret("麦克风").audio_descriptions)
+    assert "麦克风" in interpret("麦克风").omitted_spans
+    assert "gong" not in " ".join(interpret("闹钟").audio_descriptions)
+    assert "fire" not in " ".join(interpret("火箭").audio_descriptions)
+    assert "arrow" not in " ".join(interpret("火箭").audio_descriptions)
+    assert "带" not in interpret("磁带").dropped_fillers
+    assert "十八位" in interpret("十八位 爆炸").omitted_spans
+    assert interpret("甲冰风乙").omitted_spans == ("甲冰风乙",)
+
+
+# ---------------------------------------------------------------------------
+# P2 #11 & #12: Shared container origin, delayed audio & audio-tail probe
+# ---------------------------------------------------------------------------
+
+
+def test_p2_11_delayed_audio_container_origin_render_read_and_preview_sync(
+    tmp_path: Path,
+) -> None:
+    delayed = _make_video(
+        tmp_path / "delayed.mp4",
+        video_sec=3.0,
+        audio_sec=2.0,
+        audio_delay_sec=1.0,
+    )
+
+    # Container [1.25, 1.50) lies inside the first 1s of delayed audio -> 440 Hz.
+    out_early = render_range(
+        delayed, start_seconds=1.25, end_seconds=1.50, out_dir=tmp_path / "r1"
+    )
+    y1, sr1 = sf.read(out_early, always_2d=True)
+    assert abs(_dominant_freq(y1[:, 0], sr1) - 440.0) < 10.0
+
+    # Container [2.25, 2.50) lies inside the second 1s of delayed audio -> 1320 Hz.
+    out_late = render_range(
+        delayed, start_seconds=2.25, end_seconds=2.50, out_dir=tmp_path / "r2"
+    )
+    y2, sr2 = sf.read(out_late, always_2d=True)
+    assert abs(_dominant_freq(y2[:, 0], sr2) - 1320.0) < 10.0
+
+    # Container [0.0, 0.50) precedes delayed audio -> preserved leading silence.
+    out_sil = render_range(
+        delayed, start_seconds=0.0, end_seconds=0.50, out_dir=tmp_path / "r3"
+    )
+    y0, _sr0 = sf.read(out_sil, always_2d=True)
+    assert float(np.max(np.abs(y0))) < 1e-4
+
+    # Sequential full read from t=0 preserves leading silence and tone alignment.
+    with open_video_audio(delayed) as reader:
+        full = reader.read(-1, always_2d=True)
+        sr = reader.samplerate
+        assert float(np.max(np.abs(full[: int(0.8 * sr), 0]))) < 1e-4
+        assert abs(_dominant_freq(full[int(1.2 * sr) : int(1.6 * sr), 0], sr) - 440.0) < 15.0
+        assert abs(_dominant_freq(full[int(2.2 * sr) : int(2.6 * sr), 0], sr) - 1320.0) < 15.0
+
+        # Seeking inside the silent lead-in preserves silence before audio onset.
+        reader.seek(int(0.25 * sr))
+        span = reader.read(int(1.25 * sr), always_2d=True)
+        assert float(np.max(np.abs(span[: int(0.55 * sr), 0]))) < 1e-4
+        assert abs(_dominant_freq(span[int(0.9 * sr) : int(1.2 * sr), 0], sr) - 440.0) < 15.0
+
+    # Broadcast TS where both video and audio share a 10.0s offset still normalizes to 0s.
+    ts_path = _make_video(
+        tmp_path / "offset_10s.ts",
+        video_sec=2.0,
+        audio_sec=2.0,
+        video_start_sec=10.0,
+        codec="mpeg2video",
+        fmt="mpegts",
+        fps=25,
+    )
+    with open_video_audio(ts_path) as ts_reader:
+        assert ts_reader._start_sec >= 9.5
+        ts_reader.seek(int(1.25 * ts_reader.samplerate))
+        seg = ts_reader.read(8192, always_2d=True)
+        assert abs(_dominant_freq(seg[:, 0], ts_reader.samplerate) - 1320.0) < 80.0
+
+    # Video preview worker shares the same container origin on delayed-audio MP4.
+    worker = VideoFrameWorker()
+    pts_seen: list[float] = []
+    worker.frameReady.connect(lambda _g, pts, _img: pts_seen.append(pts))
+    try:
+        gen = worker.load_video(delayed)
+        _pump_qt(lambda: len(pts_seen) >= 1)
+        assert pts_seen[0] < 0.2
+        worker.request_time(gen, 1.25)
+        _pump_qt(lambda: len(pts_seen) >= 2)
+        assert 1.0 <= pts_seen[-1] <= 1.5
+    finally:
+        worker.shutdown()
+
+
+def test_p2_12_probe_video_counts_longer_audio_tail_and_delayed_end(
+    tmp_path: Path,
+) -> None:
+    audio_tail = _make_video(
+        tmp_path / "audio_tail.mp4",
+        video_sec=1.0,
+        audio_sec=2.0,
+        audio_delay_sec=0.0,
+    )
+    assert probe_video(audio_tail).duration_sec == pytest.approx(2.0, abs=0.06)
+
+    delayed_tail = _make_video(
+        tmp_path / "delayed_tail.mp4",
+        video_sec=1.0,
+        audio_sec=2.0,
+        audio_delay_sec=1.0,
+    )
+    assert probe_video(delayed_tail).duration_sec == pytest.approx(3.0, abs=0.06)
+
+    short_aud = _make_video(
+        tmp_path / "short_aud.mp4",
+        video_sec=2.0,
+        audio_sec=0.25,
+        audio_delay_sec=0.0,
+    )
+    assert probe_video(short_aud).duration_sec == pytest.approx(2.0, abs=0.06)
+    with open_video_audio(short_aud) as reader:
+        dur = reader.frames / float(reader.samplerate)
+        assert 0.15 <= dur <= 0.50
+
+
+# ---------------------------------------------------------------------------
+# P2 #13: Long filename baked render uses short temp file & suffix budget
+# ---------------------------------------------------------------------------
+
+
+def test_p2_13_render_range_long_filename_short_temp_and_suffix_budget(
+    tmp_path: Path,
+) -> None:
+    out_dir = tmp_path / "render"
+    src_205 = _write_tone_wav(tmp_path / ("a" * 205 + ".wav"))
+    out_205 = render_range(src_205, out_dir=out_dir, pitch_semitones=2.0)
+    assert out_205.is_file()
+    assert len(out_205.name) <= 240
+
+    # Even near-255 stems with pitch + preserve_pitch + fade stay bounded and distinct.
+    src_240_a = _write_tone_wav(tmp_path / ("b" * 238 + "_1.wav"))
+    src_240_b = _write_tone_wav(tmp_path / ("b" * 238 + "_2.wav"))
+    out_a = render_range(
+        src_240_a,
+        out_dir=out_dir,
+        fade_ms=10.0,
+        pitch_semitones=2.0,
+        rate=1.25,
+        preserve_pitch=True,
+    )
+    out_b = render_range(
+        src_240_b,
+        out_dir=out_dir,
+        fade_ms=10.0,
+        pitch_semitones=2.0,
+        rate=1.25,
+        preserve_pitch=True,
+    )
+    assert out_a.is_file() and out_b.is_file()
+    assert out_a != out_b
+    assert len(out_a.name) <= 240 and len(out_b.name) <= 240
+    assert out_a.name.endswith("_10ms_fade.wav")
+    assert "_pp" in out_a.stem
+
+
+# ---------------------------------------------------------------------------
+# P2 #14: Vector index cache refreshes when legacy writer omits mutation_rev
+# ---------------------------------------------------------------------------
+
+
+def _legacy_append_audio_and_text(
+    vec_dir: Path, *, fid: int, dim: int, vec: np.ndarray
+) -> None:
+    """Simulate a 092a95a writer: appends binary + SQLite rows without mutation_rev."""
+    normed = np.ascontiguousarray(vec.reshape(1, dim), dtype=np.float16).tobytes()
+    conn = sqlite3.connect(str(vec_dir / "index.sqlite3"))
+    try:
+        t_idx = int(
+            conn.execute("SELECT COALESCE(MAX(row_idx) + 1, 0) FROM text_rows").fetchone()[0]
+        )
+        a_idx = int(
+            conn.execute("SELECT COALESCE(MAX(row_idx) + 1, 0) FROM audio_rows").fetchone()[0]
+        )
+        with (vec_dir / "text.f16").open("ab") as fh:
+            fh.write(normed)
+        with (vec_dir / "audio.f16").open("ab") as fh:
+            fh.write(normed)
+        with conn:
+            conn.execute(
+                "INSERT INTO text_rows(row_idx, file_id, mtime_ns, input_hash, active) "
+                "VALUES (?, ?, 100, ?, 1)",
+                (t_idx, fid, f"h{fid}"),
+            )
+            conn.execute(
+                "INSERT INTO audio_rows(row_idx, file_id, mtime_ns, start_sec, end_sec, active) "
+                "VALUES (?, ?, 100, 0.0, 1.0, 1)",
+                (a_idx, fid),
+            )
+            conn.execute("DELETE FROM index_meta WHERE key = 'coverage_cache'")
+    finally:
+        conn.close()
+
+
+def test_p2_14_vector_store_cache_refreshes_for_legacy_writer_same_and_cross_thread(
+    tmp_path: Path,
+) -> None:
+    vec_dir = tmp_path / "vectors"
+    vec = np.zeros(512, dtype=np.float32)
+    vec[0] = 1.0
+
+    reader = LibraryVectorIndex(vec_dir, profile="small")
+    try:
+        _legacy_append_audio_and_text(vec_dir, fid=1, dim=512, vec=vec)
+        assert reader.coverage(3).audio_files == 1
+        assert reader.coverage(3).text_files == 1
+        assert [fid for fid, _ in reader.search_text(vec, min_score=0.1)] == [1]
+        assert [h.file_id for h in reader.search_audio(vec, min_score=0.1)] == [1]
+
+        # Legacy append #2 without bumping mutation_rev -> same-thread reader must refresh.
+        _legacy_append_audio_and_text(vec_dir, fid=2, dim=512, vec=vec)
+        cov2 = reader.coverage(3)
+        assert (cov2.text_files, cov2.audio_files) == (2, 2)
+        assert {fid for fid, _ in reader.search_text(vec, min_score=0.1)} == {1, 2}
+        assert {h.file_id for h in reader.search_audio(vec, min_score=0.1)} == {1, 2}
+
+        # Legacy append #3 -> brand-new thread (fresh conn with data_version=1) must ALSO refresh.
+        _legacy_append_audio_and_text(vec_dir, fid=3, dim=512, vec=vec)
+        seen: dict[str, object] = {}
+
+        def _other_thread() -> None:
+            try:
+                c = reader.coverage(3)
+                seen["cov"] = (c.text_files, c.audio_files)
+                seen["text"] = {fid for fid, _ in reader.search_text(vec, min_score=0.1)}
+                seen["audio"] = {h.file_id for h in reader.search_audio(vec, min_score=0.1)}
+            finally:
+                reader.close_current_thread()
+
+        th = threading.Thread(target=_other_thread)
+        th.start()
+        th.join(timeout=5.0)
+        assert seen == {"cov": (3, 3), "text": {1, 2, 3}, "audio": {1, 2, 3}}
+    finally:
+        reader.close()
+
+
+# ---------------------------------------------------------------------------
+# P2 #15: Non-blocking stop(), lock-free sink.start, and wait_for_paths
+# ---------------------------------------------------------------------------
+
+
+def test_p2_15_streaming_player_nonblocking_stop_sink_lock_and_wait_for_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    slow_wav = _write_tone_wav(tmp_path / "slow.wav")
+    other_wav = _write_tone_wav(tmp_path / "other.wav", freq=880.0)
+
+    # (a) stop() returns immediately while open_audio_file() is blocked; stale callbacks muted.
+    opened = threading.Event()
+    release = threading.Event()
+    callbacks: list[str] = []
+
+    def _slow_open(source: Path):
+        if Path(source).name == "slow.wav":
+            opened.set()
+            release.wait(5.0)
+        return open_audio_file(source)
+
+    monkeypatch.setattr(stream_mod, "open_audio_file", _slow_open)
+    sink = _FakeSink()
+    player = StreamingPlayer(sink, 8000)
+    try:
+        player.load_and_play(
+            slow_wav,
+            on_ready=lambda _g, _s: callbacks.append("ready"),
+            on_error=lambda _g, msg: callbacks.append(f"error:{msg}"),
+            on_finished=lambda _g: callbacks.append("finished"),
+        )
+        assert opened.wait(timeout=2.0)
+
+        t0 = time.perf_counter()
+        player.stop()
+        elapsed = time.perf_counter() - t0
+        assert elapsed < 0.25
+
+        # Explicit wait_for_paths STILL synchronously waits for the blocked worker to exit.
+        def _release_soon() -> None:
+            time.sleep(0.06)
+            release.set()
+
+        rel_th = threading.Thread(target=_release_soon, daemon=True)
+        rel_th.start()
+        assert player.wait_for_paths([slow_wav], timeout=3.0) is True
+        rel_th.join(timeout=1.0)
+        assert callbacks == []
+
+        renamed = tmp_path / "slow_renamed.wav"
+        os.rename(slow_wav, renamed)
+        assert renamed.is_file()
+    finally:
+        release.set()
+        player.close()
+
+    # (b) Slow sink.start() does NOT block stop()/pause()/load_and_play(), and Race 1A
+    # (stale start returning True after row switch) never kills gen2's active sink.
+    monkeypatch.setattr(stream_mod, "open_audio_file", open_audio_file)
+    short_b = _write_tone_wav(tmp_path / "short_b.wav", frames=1600, sr=8000, freq=880.0)
+    sink_entered = threading.Event()
+    sink_release = threading.Event()
+    block_first = {"armed": True}
+
+    class _SlowFirstStartSink:
+        def __init__(self) -> None:
+            self.pull = None
+            self.device_error = None
+            self.sample_rate_hz = 8000
+            self.active_stream = True
+
+        def start(self, pull, _channels: int = 2) -> bool:
+            if block_first["armed"]:
+                block_first["armed"] = False
+                sink_entered.set()
+                sink_release.wait(5.0)
+                self.pull = pull
+                return True
+            self.pull = pull
+            return True
+
+        def stop(self) -> None:
+            self.pull = None
+
+        def close(self) -> None:
+            self.pull = None
+
+    slow_sink = _SlowFirstStartSink()
+    player2 = StreamingPlayer(slow_sink, 8000)
+    ready_gens: list[int] = []
+    finished_gens: list[int] = []
+    ready_ev = threading.Event()
+    fin_ev = threading.Event()
+    try:
+        player2.load_and_play(other_wav)
+        assert sink_entered.wait(timeout=2.0)
+
+        # UI stop() and load_and_play() both return immediately while gen1 is in sink.start().
+        t0 = time.perf_counter()
+        player2.stop()
+        assert (time.perf_counter() - t0) < 0.25
+
+        t1 = time.perf_counter()
+        gen2 = player2.load_and_play(
+            short_b,
+            on_ready=lambda g, _s: (ready_gens.append(g), ready_ev.set()),
+            on_finished=lambda g: (finished_gens.append(g), fin_ev.set()),
+        )
+        assert (time.perf_counter() - t1) < 0.25
+
+        # Let gen2 decode and queue on _sink_start_lock, then release gen1's stale start().
+        time.sleep(0.05)
+        sink_release.set()
+
+        assert ready_ev.wait(timeout=2.0)
+        assert ready_gens == [gen2]
+        assert player2.state == "playing"
+        assert slow_sink.pull is not None
+        pulled = []
+        for _ in range(16):
+            pull_fn = slow_sink.pull
+            if pull_fn is None or fin_ev.is_set():
+                break
+            blk = pull_fn(512)
+            if blk.shape[0] > 0:
+                pulled.append(blk)
+            time.sleep(0.01)
+        assert fin_ev.wait(timeout=2.0)
+        assert finished_gens == [gen2]
+        merged = np.concatenate(pulled, axis=0)
+        assert float(np.max(np.abs(merged))) > 0.2
+
+        # (c) Race 1B: gen1 preempted right after first chunk enqueue BEFORE _sink_start_lock;
+        # gen2 enters playing on persistent sink, then gen1 resumes and MUST NOT overwrite pull2.
+        preempt_hit = threading.Event()
+        preempt_release = threading.Event()
+        orig_enqueue = player2._enqueue_chunk
+        first_gen1 = {"gen": -1, "armed": False}
+
+        def _hooked_enqueue(g, stop_ev, samples, start_sec, step):
+            ok = orig_enqueue(g, stop_ev, samples, start_sec, step)
+            if first_gen1["armed"] and g == first_gen1["gen"]:
+                first_gen1["armed"] = False
+                preempt_hit.set()
+                preempt_release.wait(timeout=5.0)
+            return ok
+
+        monkeypatch.setattr(player2, "_enqueue_chunk", _hooked_enqueue)
+        start_log: list[int] = []
+        persistent_sink = _SlowFirstStartSink()
+        orig_start = persistent_sink.start
+
+        def _tracked_start(pull, ch: int = 2) -> bool:
+            start_log.append(1)
+            return orig_start(pull, ch)
+
+        persistent_sink.start = _tracked_start  # type: ignore[method-assign]
+        player2._sink = persistent_sink
+
+        first_gen1["gen"] = player2.generation + 1
+        first_gen1["armed"] = True
+        g_stale = player2.load_and_play(other_wav)
+        assert g_stale == first_gen1["gen"]
+        assert preempt_hit.wait(timeout=2.0)
+
+        ready_b = threading.Event()
+        g_new = player2.load_and_play(
+            other_wav, on_ready=lambda _g, _s: ready_b.set()
+        )
+        assert g_new > g_stale
+        assert ready_b.wait(timeout=2.0)
+        starts_after_new = len(start_log)
+        assert player2.state == "playing"
+
+        # Release preempted stale gen1; it must exit without touching persistent_sink.pull.
+        preempt_release.set()
+        time.sleep(0.08)
+        assert len(start_log) == starts_after_new
+        assert player2.state == "playing"
+        assert persistent_sink.pull is not None
+        live_blk = persistent_sink.pull(512)
+        assert float(np.max(np.abs(live_blk))) > 0.2
+    finally:
+        sink_release.set()
+        preempt_release.set()
+        player2.close()
+
+
+# ---------------------------------------------------------------------------
+# P2 #16: prepare_audition keeps original input_index across exclusions
+# ---------------------------------------------------------------------------
+
+
+def test_p2_16_prepare_audition_preserves_original_input_indices_after_filtering(
+    tmp_path: Path,
+) -> None:
+    root_dir = tmp_path / "lib"
+    skip_wav = _write_tone_wav(root_dir / "skip.wav")
+    excl_id_wav = _write_tone_wav(root_dir / "excl_id.wav")
+    good_wav = _write_tone_wav(tmp_path / "available.wav")
+    bad_wav = tmp_path / "offline.wav"
+
+    store = LibraryStore(tmp_path / "lib.sqlite3")
+    root = store.add_root(root_dir)
+    LibraryScanner(store.db_path).scan_root(root.id)
+    by_name = {r.filename: r for r in store.query_page(offset=0, limit=10)}
+    skip_rec = by_name[skip_wav.name]
+    excl_rec = by_name[excl_id_wav.name]
+
+    service = WhistleAgentService(store.db_path, store=store)
+    try:
+        # Caller's original dicts must not be mutated.
+        item0 = {"file_id": skip_rec.id}
+        item1 = {"path": str(bad_wav)}
+        item2 = {"path": str(good_wav)}
+        res = service.prepare_audition(
+            {
+                "exclude_roots": [skip_rec.root_id],
+                "items": [item0, item1, item2],
+            }
+        )
+        strip = res["strips"][0]
+        assert len(strip["errors"]) == 1
+        assert strip["errors"][0]["path"] == str(bad_wav)
+        assert strip["errors"][0]["input_index"] == 1
+        assert strip["errors"][0]["index"] == 1
+        assert len(strip["slots"]) == 1
+        assert strip["slots"][0]["slot_number"] == 1
+        assert strip["slots"][0]["input_index"] == 2
+        assert "input_index" not in item0 and "input_index" not in item1
+        assert "input_index" not in item2
+
+        # exclude_ids + mixed integer/dict items also retain exact original indices.
+        res2 = service.prepare_audition(
+            {
+                "exclude_ids": [excl_rec.id],
+                "items": [excl_rec.id, {"path": str(good_wav)}, {"path": str(bad_wav)}],
+            }
+        )
+        strip2 = res2["strips"][0]
+        assert strip2["slots"][0]["slot_number"] == 1
+        assert strip2["slots"][0]["input_index"] == 1
+        assert strip2["errors"][0]["input_index"] == 2
+    finally:
+        service.close()
+        store.close()
+
+
+# ---------------------------------------------------------------------------
+# Bonus UI check: Pressing Play / Space during initial load pauses, not reloads
+# ---------------------------------------------------------------------------
+
+
+def test_bonus_ui_loading_phase_pause_via_play_button_and_space_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    create_app([])
+    sfx_dir = tmp_path / "sfx"
+    wav = _write_tone_wav(sfx_dir / "slow_load.wav", frames=48000, sr=48000)
+    db_path = tmp_path / "ui.sqlite3"
+    store = LibraryStore(db_path)
+    root = store.add_root(sfx_dir)
+    store.close()
+    LibraryScanner(db_path).scan_root(root.id)
+
+    open_entered = threading.Event()
+    open_release = threading.Event()
+    open_calls = {"n": 0}
+
+    def _blocking_open(source: Path):
+        if Path(source).name == wav.name:
+            open_calls["n"] += 1
+            open_entered.set()
+            open_release.wait(timeout=5.0)
+        return open_audio_file(source)
+
+    monkeypatch.setattr(stream_mod, "open_audio_file", _blocking_open)
+
+    ctrl = AuditionController(rate=48000)
+    fake_sink = _FakeSink()
+    ctrl._sink = fake_sink
+    ctrl._player._sink = fake_sink
+
+    spot_stub = SimpleNamespace(
+        status=lambda: SimpleNamespace(
+            connected=False,
+            track_name="",
+            project_name="",
+            cursor_sec=0.0,
+            copy_imported_media=None,
+            project_miscopts=None,
+        )
+    )
+    win = BrowserWindow(
+        db_path, audition=ctrl, spot_client=spot_stub, enable_agent_ipc=False
+    )
+    try:
+        _pump_qt(lambda: win.table_model.rowCount() == 1)
+        win.table_view.setCurrentIndex(win.table_model.index(0, 0))
+        rec0 = win.table_model.record_at(0)
+        assert rec0 is not None
+        win._prepare_file_selection(rec0)
+
+        # 1. Real Play button: click 1 loads, click 2 while loading pauses WITHOUT reload.
+        win.play_btn.click()
+        assert open_entered.wait(timeout=2.0)
+        gen1 = ctrl._player.generation
+        assert open_calls["n"] == 1
+        assert ctrl.is_loading is True
+
+        win.play_btn.click()
+        assert open_calls["n"] == 1
+        assert ctrl._player.generation == gen1
+        assert ctrl.is_loading is False
+        assert ctrl.is_paused_while_loading is True
+        assert ctrl.can_resume_buffered is True
+
+        open_release.set()
+        _pump_qt(lambda: not ctrl._player._loading and ctrl._player.has_buffered_audio)
+        assert ctrl.state == "paused"
+        assert fake_sink.starts == 0
+
+        # Click 3 resumes buffered audio on the exact same generation without reopening file.
+        win.play_btn.click()
+        assert ctrl.state == "playing"
+        assert fake_sink.starts == 1
+        assert open_calls["n"] == 1
+        assert ctrl._player.generation == gen1
+
+        # 2. Real Space key: Space 1 loads, Space 2 pauses, Space 3 unpauses while still loading.
+        ctrl.stop()
+        assert ctrl._player.wait_for_workers(timeout=2.0) is True
+        open_calls["n"] = 0
+        fake_sink.starts = 0
+        open_entered.clear()
+        open_release.clear()
+
+        space_ev = QKeyEvent(
+            QEvent.Type.KeyPress, Qt.Key.Key_Space, Qt.KeyboardModifier.NoModifier
+        )
+        win.table_view.setFocus()
+        assert win._handle_key_press(space_ev, win.table_view) is True
+        assert open_entered.wait(timeout=2.0)
+        gen2 = ctrl._player.generation
+        assert open_calls["n"] == 1
+        assert ctrl.is_loading is True
+
+        assert win._handle_key_press(space_ev, win.table_view) is True
+        assert open_calls["n"] == 1
+        assert ctrl._player.generation == gen2
+        assert ctrl.is_paused_while_loading is True
+
+        # Pressing Space a third time before load finishes unpauses the same load.
+        assert win._handle_key_press(space_ev, win.table_view) is True
+        assert open_calls["n"] == 1
+        assert ctrl._player.generation == gen2
+        assert ctrl.is_loading is True
+
+        open_release.set()
+        _pump_qt(lambda: ctrl.state == "playing" and fake_sink.starts == 1)
+        assert open_calls["n"] == 1
+        assert ctrl._player.generation == gen2
+    finally:
+        open_release.set()
+        win.close()

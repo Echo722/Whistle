@@ -51,7 +51,7 @@ def _import_av():
         raise UnsupportedFormatError("未安装 PyAV 视频解码组件，无法读取视频文件") from exc
 
 
-def _stream_duration_sec(container: Any, stream: Any, av: Any) -> float:
+def _own_stream_duration_sec(stream: Any) -> float:
     if (
         stream is not None
         and getattr(stream, "duration", None)
@@ -60,6 +60,10 @@ def _stream_duration_sec(container: Any, stream: Any, av: Any) -> float:
         dur = float(stream.duration * stream.time_base)
         if math.isfinite(dur) and dur > 0.0:
             return dur
+    return 0.0
+
+
+def _container_duration_sec(container: Any, av: Any) -> float:
     if getattr(container, "duration", None):
         dur = float(container.duration) / float(av.time_base)
         if math.isfinite(dur) and dur > 0.0:
@@ -67,7 +71,14 @@ def _stream_duration_sec(container: Any, stream: Any, av: Any) -> float:
     return 0.0
 
 
-def _stream_start_sec(container: Any, stream: Any, av: Any) -> float:
+def _stream_duration_sec(container: Any, stream: Any, av: Any) -> float:
+    own = _own_stream_duration_sec(stream)
+    if own > 0.0:
+        return own
+    return _container_duration_sec(container, av)
+
+
+def _own_stream_start_sec(stream: Any) -> float | None:
     if stream is not None:
         st = getattr(stream, "start_time", None)
         tb = getattr(stream, "time_base", None)
@@ -75,12 +86,60 @@ def _stream_start_sec(container: Any, stream: Any, av: Any) -> float:
             sec = float(st * tb)
             if math.isfinite(sec):
                 return sec
+    return None
+
+
+def _stream_start_sec(container: Any, stream: Any, av: Any) -> float:
+    own = _own_stream_start_sec(stream)
+    if own is not None:
+        return own
     cst = getattr(container, "start_time", None)
     if cst is not None:
         sec = float(cst) / float(av.time_base)
         if math.isfinite(sec):
             return sec
     return 0.0
+
+
+def _container_origin_sec(container: Any, av: Any) -> float:
+    """Shared timeline origin (seconds) across primary video and audio streams."""
+    starts: list[float] = []
+    missing_stream_start = False
+    streams = getattr(container, "streams", None)
+    if streams is not None:
+        for group_name in ("video", "audio"):
+            group = getattr(streams, group_name, None) or ()
+            if not group:
+                continue
+            own = _own_stream_start_sec(group[0])
+            if own is not None:
+                starts.append(own)
+            else:
+                missing_stream_start = True
+    if not starts or missing_stream_start:
+        cst = getattr(container, "start_time", None)
+        if cst is not None:
+            sec = float(cst) / float(av.time_base)
+            if math.isfinite(sec):
+                starts.append(sec)
+    return min(starts) if starts else 0.0
+
+
+def _probe_total_duration_sec(
+    container: Any, vstream: Any, astream: Any, av: Any
+) -> float:
+    origin = _container_origin_sec(container, av)
+    candidates: list[float] = []
+    c_dur = _container_duration_sec(container, av)
+    if c_dur > 0.0:
+        candidates.append(c_dur)
+    for stream in (vstream, astream):
+        own_dur = _own_stream_duration_sec(stream)
+        if own_dur > 0.0:
+            own_start = _own_stream_start_sec(stream)
+            offset = max(0.0, own_start - origin) if own_start is not None else 0.0
+            candidates.append(offset + own_dur)
+    return max(candidates) if candidates else 0.0
 
 
 def probe_video(path: str | Path) -> VideoProbeInfo:
@@ -95,7 +154,7 @@ def probe_video(path: str | Path) -> VideoProbeInfo:
     try:
         vstream = container.streams.video[0] if container.streams.video else None
         astream = container.streams.audio[0] if container.streams.audio else None
-        duration = _stream_duration_sec(container, vstream or astream, av)
+        duration = _probe_total_duration_sec(container, vstream, astream, av)
 
         width = int(getattr(vstream, "width", 0) or 0)
         height = int(getattr(vstream, "height", 0) or 0)
@@ -178,17 +237,23 @@ class PyAvAudioReader:
                 1, int(getattr(self._astream.codec_context, "channels", 0) or 2)
             )
             self._subtype = str(getattr(self._astream.codec_context, "name", "") or "AAC").upper()
-            dur_sec = _stream_duration_sec(self._container, self._astream, av)
+            self._start_sec = _container_origin_sec(self._container, av)
+            own_dur = _own_stream_duration_sec(self._astream)
+            if own_dur > 0.0:
+                audio_start = _stream_start_sec(self._container, self._astream, av)
+                dur_sec = max(0.0, audio_start - self._start_sec) + own_dur
+            else:
+                dur_sec = _container_duration_sec(self._container, av)
             self._frames = max(0, int(round(dur_sec * self._samplerate)))
-            self._start_sec = _stream_start_sec(self._container, self._astream, av)
 
             self._resampler = self._make_resampler()
             self._packet_iter = self._container.demux(self._astream)
             self._queue: deque[np.ndarray] = deque()
             self._queued_frames = 0
+            self._pending_silence_frames = 0
             self._pos = 0
             self._eof = False
-            self._trim_until_sec: float | None = None
+            self._trim_until_sec: float | None = 0.0
             self._last_rel_end_sec: float | None = None
         except Exception:
             self.close()
@@ -230,9 +295,10 @@ class PyAvAudioReader:
         self._pos = target
         self._queue.clear()
         self._queued_frames = 0
+        self._pending_silence_frames = 0
         self._eof = False
         target_sec = target / float(self._samplerate)
-        self._trim_until_sec = target_sec if target > 0 else None
+        self._trim_until_sec = target_sec
         self._last_rel_end_sec = None
         self._resampler = self._make_resampler()
         try:
@@ -240,11 +306,10 @@ class PyAvAudioReader:
             tb = getattr(self._astream, "time_base", None)
             tb_val = float(tb) if tb is not None else 0.0
             if tb is not None and tb_val > 0.0:
+                seek_ts = int(round(abs_target_sec / tb_val))
                 stream_start = getattr(self._astream, "start_time", None)
                 if stream_start is not None:
-                    seek_ts = int(stream_start) + int(round(target_sec / tb_val))
-                else:
-                    seek_ts = int(round(abs_target_sec / tb_val))
+                    seek_ts = max(seek_ts, int(stream_start))
                 self._container.seek(
                     seek_ts,
                     stream=self._astream,
@@ -316,6 +381,12 @@ class PyAvAudioReader:
                             ),
                         )
                         arr = arr[drop:]
+                    elif f_start > self._trim_until_sec:
+                        gap_frames = int(
+                            round((f_start - self._trim_until_sec) * self._samplerate)
+                        )
+                        if gap_frames > 0:
+                            self._pending_silence_frames += gap_frames
                     self._trim_until_sec = None
             elif self._trim_until_sec is not None and not is_flush:
                 self._trim_until_sec = None
@@ -335,7 +406,7 @@ class PyAvAudioReader:
         )
 
     def _fill_until(self, needed: int) -> None:
-        while self._queued_frames < needed and not self._eof:
+        while (self._pending_silence_frames + self._queued_frames) < needed and not self._eof:
             try:
                 packet = next(self._packet_iter)
             except StopIteration:
@@ -366,19 +437,25 @@ class PyAvAudioReader:
     ) -> np.ndarray:
         if frames < 0:
             self._fill_until(1 << 30)
-            want = self._queued_frames
+            want = self._pending_silence_frames + self._queued_frames
         else:
             want = max(0, int(frames))
             if want > 0:
                 self._fill_until(want)
 
-        if want <= 0 or self._queued_frames <= 0:
+        total_avail = self._pending_silence_frames + self._queued_frames
+        if want <= 0 or total_avail <= 0:
             out = np.zeros((0, self._channels), dtype=dtype)
             return out[:, 0] if (not always_2d and self._channels == 1) else out
 
-        take = min(want, self._queued_frames)
+        take = min(want, total_avail)
         chunks: list[np.ndarray] = []
         rem = take
+        if self._pending_silence_frames > 0:
+            sil_take = min(rem, self._pending_silence_frames)
+            chunks.append(np.zeros((sil_take, self._channels), dtype=np.float32))
+            self._pending_silence_frames -= sil_take
+            rem -= sil_take
         while rem > 0 and self._queue:
             head = self._queue[0]
             avail = int(head.shape[0])

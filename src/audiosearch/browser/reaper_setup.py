@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import re
 import sys
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -178,7 +179,14 @@ def _atomic_write_bytes(path: Path, data: bytes) -> None:
     tmp = path.parent / f"{path.name}.tmp.{os.getpid()}"
     try:
         tmp.write_bytes(data)
-        os.replace(tmp, path)
+        for attempt in range(6):
+            try:
+                os.replace(tmp, path)
+                return
+            except PermissionError:
+                if attempt >= 5:
+                    raise
+                time.sleep(0.02 * (attempt + 1))
     except Exception:
         try:
             tmp.unlink(missing_ok=True)

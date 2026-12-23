@@ -392,7 +392,9 @@ class StreamingPlayer:
         self._target_rate = target_rate_hz
         self._lock = threading.Lock()
         self._cond = threading.Condition(self._lock)
-        self._sink_lock = threading.Lock()
+        # Serializes sink.start() and stale-start cleanup across workers/resume;
+        # NEVER acquired by stop()/pause()/load_and_play()/close() so UI stays non-blocking.
+        self._sink_start_lock = threading.Lock()
         self._chunks: deque[_QueuedChunk] = deque()
         self._buffered_frames = 0
         self._max_buffer_frames = int(MAX_BUFFERED_SECONDS * target_rate_hz)
@@ -415,6 +417,9 @@ class StreamingPlayer:
         self._stop_event: threading.Event | None = None
         self._worker_thread: threading.Thread | None = None
         self._active_workers: dict[threading.Thread, Path] = {}
+        self._active_stop_events: dict[threading.Thread, threading.Event] = {}
+        self._sink_token = 0
+        self._sink_wanted = False
         self._closed = False
         self._callbacks: tuple[
             Callable[[int, float], None] | None,
@@ -513,10 +518,12 @@ class StreamingPlayer:
         with self._lock:
             return self._rate * (2.0 ** (self._pitch_semitones / 12.0))
 
-    def _start_sink_locked(self, channels: int) -> bool:
-        """Start sink while holding ``_sink_lock``; returns False on fatal device failure."""
+    def _start_sink(
+        self, pull: Callable[[int], np.ndarray], channels: int
+    ) -> bool:
+        """Start sink without holding playback locks; returns False on failure."""
         try:
-            res = self._sink.start(self._pull, channels)
+            res = self._sink.start(pull, channels)
         except Exception:
             return False
         if res is False:
@@ -525,7 +532,15 @@ class StreamingPlayer:
             return False
         return True
 
-    def _join_worker(self, timeout: float = 2.0) -> None:
+    def _make_pull(self, gen: int) -> Callable[[int], np.ndarray]:
+        """Bind a pull callback to generation ``gen`` so stale callbacks stay silent."""
+
+        def _pull_for_gen(frames: int) -> np.ndarray:
+            return self._pull(frames, expected_gen=gen)
+
+        return _pull_for_gen
+
+    def _join_worker(self, timeout: float = 2.0) -> bool:
         cur = threading.current_thread()
         with self._lock:
             threads = [th for th in self._active_workers if th is not cur]
@@ -536,13 +551,20 @@ class StreamingPlayer:
             ):
                 threads.append(self._worker_thread)
         deadline = time.monotonic() + max(0.0, float(timeout))
+        all_done = True
         for th in threads:
             if not th.is_alive():
                 continue
             rem = deadline - time.monotonic()
-            if rem <= 0.0:
-                break
-            th.join(timeout=rem)
+            if rem > 0.0:
+                th.join(timeout=rem)
+            if th.is_alive():
+                all_done = False
+        return all_done
+
+    def wait_for_workers(self, timeout: float = 2.0) -> bool:
+        """Synchronously wait for all active/stopping decoder workers to exit."""
+        return self._join_worker(timeout=timeout)
 
     def wait_for_paths(
         self, paths: Iterable[Path | str], timeout: float = 2.0
@@ -583,28 +605,28 @@ class StreamingPlayer:
         on_finished: Callable[[int], None] | None = None,
     ) -> int:
         """Cancel any active stream and start streaming ``path`` from ``start_seconds``."""
-        with self._sink_lock:
-            self._sink.stop()
-            with self._cond:
-                if self._stop_event is not None:
-                    self._stop_event.set()
-                self._generation += 1
-                gen = self._generation
-                self._chunks.clear()
-                self._buffered_frames = 0
-                self._decode_eof = False
-                self._loading = True
-                self._paused_by_user = False
-                self._path = path
-                self._end_seconds = end_seconds
-                self._position_seconds = max(0.0, start_seconds)
-                self._state = "paused"
-                self._callbacks = (on_ready, on_error, on_finished)
-                stop_event = threading.Event()
-                self._stop_event = stop_event
-                init_sel_rev = self._selection_rev
-                self._cond.notify_all()
-
+        with self._cond:
+            for ev in self._active_stop_events.values():
+                ev.set()
+            if self._stop_event is not None:
+                self._stop_event.set()
+            self._generation += 1
+            gen = self._generation
+            self._sink_token += 1
+            self._sink_wanted = False
+            self._chunks.clear()
+            self._buffered_frames = 0
+            self._decode_eof = False
+            self._loading = True
+            self._paused_by_user = False
+            self._path = path
+            self._end_seconds = end_seconds
+            self._position_seconds = max(0.0, start_seconds)
+            self._state = "paused"
+            self._callbacks = (on_ready, on_error, on_finished)
+            stop_event = threading.Event()
+            self._stop_event = stop_event
+            init_sel_rev = self._selection_rev
             thread = threading.Thread(
                 target=self._decode_worker,
                 args=(
@@ -620,28 +642,33 @@ class StreamingPlayer:
                 ),
                 daemon=True,
             )
-            with self._lock:
-                self._worker_thread = thread
-                self._active_workers[thread] = Path(path)
-            try:
-                thread.start()
-            except Exception:
-                with self._lock:
-                    self._active_workers.pop(thread, None)
-                    if self._worker_thread is thread:
-                        self._worker_thread = None
-                raise
+            self._worker_thread = thread
+            self._active_workers[thread] = Path(path)
+            self._active_stop_events[thread] = stop_event
+            self._cond.notify_all()
+
+        self._sink.stop()
+        try:
+            thread.start()
+        except Exception:
+            with self._cond:
+                self._active_workers.pop(thread, None)
+                self._active_stop_events.pop(thread, None)
+                if self._worker_thread is thread:
+                    self._worker_thread = None
+            raise
         return gen
 
     def pause(self) -> None:
-        with self._sink_lock:
-            with self._cond:
-                if self._state != "playing" and not self._loading:
-                    return
-                self._paused_by_user = True
-                self._state = "paused"
-                self._cond.notify_all()
-            self._sink.stop()
+        with self._cond:
+            if self._state != "playing" and not self._loading:
+                return
+            self._paused_by_user = True
+            self._state = "paused"
+            self._sink_token += 1
+            self._sink_wanted = False
+            self._cond.notify_all()
+        self._sink.stop()
 
     def resume(
         self,
@@ -655,86 +682,129 @@ class StreamingPlayer:
         cb_ready = on_ready
         cb_error = on_error
         cb_finished = on_finished
-        with self._sink_lock:
-            with self._cond:
-                state = self._state
-                path = self._path
-                sel = self._selection
-                gen = self._generation
-                channels = self._channels
-                if cb_ready is None:
-                    cb_ready = self._callbacks[0]
-                if cb_error is None:
-                    cb_error = self._callbacks[1]
-                if cb_finished is None:
-                    cb_finished = self._callbacks[2]
-                if state == "paused" and self._loading and self._paused_by_user:
-                    self._paused_by_user = False
-                    self._cond.notify_all()
-                    return True
-                has_audio = self._buffered_frames > 0 or (
-                    not self._decode_eof and not self._loading
-                )
-                if state == "paused" and has_audio:
-                    self._paused_by_user = False
-                    start_sink = True
-                    self._cond.notify_all()
-                else:
-                    start_sink = False
-                    if (
-                        state == "finished" or (state == "paused" and not has_audio)
-                    ) and path is not None:
+        need_start_sink = False
+        with self._cond:
+            state = self._state
+            path = self._path
+            sel = self._selection
+            if cb_ready is None:
+                cb_ready = self._callbacks[0]
+            if cb_error is None:
+                cb_error = self._callbacks[1]
+            if cb_finished is None:
+                cb_finished = self._callbacks[2]
+            if state == "paused" and self._loading and self._paused_by_user:
+                self._paused_by_user = False
+                self._cond.notify_all()
+                return True
+            has_audio = self._buffered_frames > 0 or (
+                not self._decode_eof and not self._loading
+            )
+            if state == "paused" and has_audio:
+                need_start_sink = True
+            elif (
+                state == "finished" or (state == "paused" and not has_audio)
+            ) and path is not None:
+                start = sel[0] if sel is not None else 0.0
+                end = sel[1] if sel is not None else None
+                replay_args = (path, start, end)
+
+        start_failed = False
+        if need_start_sink:
+            with self._sink_start_lock:
+                my_token = 0
+                pull_fn: Callable[[int], np.ndarray] | None = None
+                gen = 0
+                channels = 2
+                path = None
+                with self._cond:
+                    state = self._state
+                    path = self._path
+                    sel = self._selection
+                    gen = self._generation
+                    channels = self._channels
+                    if state == "paused" and self._loading and self._paused_by_user:
+                        self._paused_by_user = False
+                        self._cond.notify_all()
+                        return True
+                    has_audio = self._buffered_frames > 0 or (
+                        not self._decode_eof and not self._loading
+                    )
+                    if state == "paused" and has_audio and not self._closed:
+                        self._paused_by_user = False
+                        self._sink_token += 1
+                        my_token = self._sink_token
+                        self._sink_wanted = True
+                        pull_fn = self._make_pull(gen)
+                        self._cond.notify_all()
+                    elif (
+                        (state == "finished" or (state == "paused" and not has_audio))
+                        and path is not None
+                        and not self._closed
+                    ):
                         start = sel[0] if sel is not None else 0.0
                         end = sel[1] if sel is not None else None
                         replay_args = (path, start, end)
-            if start_sink:
-                if self._start_sink_locked(channels):
-                    actual_rate = int(
-                        getattr(self._sink, "sample_rate_hz", 0) or 0
-                    )
-                    need_stop_sink = False
-                    with self._cond:
-                        if gen == self._generation and not self._closed:
-                            if actual_rate > 0 and actual_rate != self._target_rate:
-                                self._target_rate = actual_rate
-                                self._max_buffer_frames = int(
-                                    MAX_BUFFERED_SECONDS * actual_rate
-                                )
-                                self._chunks.clear()
-                                self._buffered_frames = 0
-                                self._decode_eof = True
-                                self._loading = False
-                                self._state = "paused"
-                                cur_sel = self._selection
-                                resume_end = (
-                                    cur_sel[1]
-                                    if cur_sel is not None
-                                    else self._end_seconds
-                                )
-                                resume_pos = max(0.0, self._position_seconds)
-                                if path is not None:
-                                    replay_args = (path, resume_pos, resume_end)
-                                need_stop_sink = True
-                                self._cond.notify_all()
-                            elif not self._paused_by_user:
-                                self._state = "playing"
-                                self._cond.notify_all()
-                                return True
+
+                if pull_fn is not None:
+                    if self._start_sink(pull_fn, channels):
+                        actual_rate = int(
+                            getattr(self._sink, "sample_rate_hz", 0) or 0
+                        )
+                        need_stop_sink = False
+                        resumed_ok = False
+                        with self._cond:
+                            if (
+                                my_token == self._sink_token
+                                and gen == self._generation
+                                and not self._closed
+                                and not self._paused_by_user
+                            ):
+                                if actual_rate > 0 and actual_rate != self._target_rate:
+                                    self._target_rate = actual_rate
+                                    self._max_buffer_frames = int(
+                                        MAX_BUFFERED_SECONDS * actual_rate
+                                    )
+                                    self._chunks.clear()
+                                    self._buffered_frames = 0
+                                    self._decode_eof = True
+                                    self._loading = False
+                                    self._state = "paused"
+                                    self._sink_token += 1
+                                    self._sink_wanted = False
+                                    cur_sel = self._selection
+                                    resume_end = (
+                                        cur_sel[1]
+                                        if cur_sel is not None
+                                        else self._end_seconds
+                                    )
+                                    resume_pos = max(0.0, self._position_seconds)
+                                    if path is not None:
+                                        replay_args = (path, resume_pos, resume_end)
+                                    need_stop_sink = True
+                                    self._cond.notify_all()
+                                else:
+                                    self._state = "playing"
+                                    resumed_ok = True
+                                    self._cond.notify_all()
                             else:
+                                # Holding _sink_start_lock guarantees no newer start() ran.
                                 need_stop_sink = True
-                        else:
-                            need_stop_sink = True
-                    if need_stop_sink:
-                        self._sink.stop()
-                    start_failed = False
-                else:
-                    with self._cond:
-                        if gen == self._generation:
-                            self._state = "paused"
-                            self._cond.notify_all()
-                    start_failed = True
-            else:
-                start_failed = False
+                        if need_stop_sink:
+                            self._sink.stop()
+                        if resumed_ok:
+                            return True
+                    else:
+                        with self._cond:
+                            if (
+                                my_token == self._sink_token
+                                and gen == self._generation
+                                and not self._closed
+                            ):
+                                self._state = "paused"
+                                self._sink_wanted = False
+                                self._cond.notify_all()
+                                start_failed = True
 
         if start_failed:
             self.stop()
@@ -754,28 +824,32 @@ class StreamingPlayer:
         return False
 
     def stop(self) -> None:
-        with self._sink_lock:
-            self._sink.stop()
-            with self._cond:
-                if self._stop_event is not None:
-                    self._stop_event.set()
-                self._generation += 1
-                self._chunks.clear()
-                self._buffered_frames = 0
-                self._decode_eof = True
-                self._loading = False
-                self._paused_by_user = False
-                self._end_seconds = None
-                self._position_seconds = 0.0
-                self._state = "paused" if self._path is not None else "empty"
-                self._cond.notify_all()
-        self._join_worker(timeout=2.0)
+        """Immediately stop playback and invalidate active workers without blocking UI."""
+        with self._cond:
+            for ev in self._active_stop_events.values():
+                ev.set()
+            if self._stop_event is not None:
+                self._stop_event.set()
+            self._generation += 1
+            self._sink_token += 1
+            self._sink_wanted = False
+            self._chunks.clear()
+            self._buffered_frames = 0
+            self._decode_eof = True
+            self._loading = False
+            self._paused_by_user = False
+            self._end_seconds = None
+            self._position_seconds = 0.0
+            self._state = "paused" if self._path is not None else "empty"
+            self._cond.notify_all()
+        self._sink.stop()
 
     def close(self) -> None:
-        self._closed = True
+        with self._cond:
+            self._closed = True
         self.stop()
-        with self._sink_lock:
-            self._sink.close()
+        self._join_worker(timeout=2.0)
+        self._sink.close()
 
     def set_target_rate(self, target_rate_hz: int) -> None:
         """Update playback target sample rate when switching output audio devices."""
@@ -784,7 +858,9 @@ class StreamingPlayer:
             self._target_rate = max(8000, int(target_rate_hz))
             self._max_buffer_frames = int(MAX_BUFFERED_SECONDS * self._target_rate)
 
-    def _pull(self, frames: int) -> np.ndarray:
+    def _pull(
+        self, frames: int, *, expected_gen: int | None = None
+    ) -> np.ndarray:
         """Audio callback: reads only pre-decoded chunks from memory, never blocks."""
         need = max(frames, 0)
         if need == 0:
@@ -795,7 +871,9 @@ class StreamingPlayer:
         playing = False
         gain = 1.0
         with self._cond:
-            if self._state == "playing":
+            if self._state == "playing" and (
+                expected_gen is None or expected_gen == self._generation
+            ):
                 playing = True
                 gain = self._volume_gain
                 got = 0
@@ -870,7 +948,18 @@ class StreamingPlayer:
     ) -> None:
         sink_err_msg: str | None = None
         cur_thread = threading.current_thread()
+
+        def _detach_worker() -> None:
+            with self._lock:
+                self._active_workers.pop(cur_thread, None)
+                self._active_stop_events.pop(cur_thread, None)
+                if self._worker_thread is cur_thread:
+                    self._worker_thread = None
+
         try:
+            with self._lock:
+                if stop_event.is_set() or self._closed or gen != self._generation:
+                    return
             with contextlib.ExitStack() as stack:
                 handle = stack.enter_context(open_audio_file(path))
                 src_rate = int(handle.samplerate)
@@ -1029,43 +1118,31 @@ class StreamingPlayer:
                             break
                         emit_ready = False
                         rebuilt_rate = 0
-                        with self._sink_lock:
-                            with self._cond:
-                                if (
-                                    stop_event.is_set()
-                                    or self._closed
-                                    or gen != self._generation
-                                ):
-                                    return
-                                paused_before_ready = self._paused_by_user
-                                if paused_before_ready:
-                                    self._loading = False
-                                    self._cond.notify_all()
-                            if not paused_before_ready:
-                                if not self._start_sink_locked(channels):
-                                    with self._cond:
-                                        if gen == self._generation:
-                                            self._loading = False
-                                            self._state = "paused"
-                                            self._decode_eof = True
-                                            self._chunks.clear()
-                                            self._buffered_frames = 0
-                                            self._cond.notify_all()
-                                    sink_err_msg = (
-                                        getattr(self._sink, "device_error", None)
-                                        or "无法打开音频输出"
-                                    )
+                        with self._sink_start_lock:
+                            while True:
+                                my_token = 0
+                                pull_fn: Callable[[int], np.ndarray] | None = None
+                                with self._cond:
+                                    if (
+                                        stop_event.is_set()
+                                        or self._closed
+                                        or gen != self._generation
+                                    ):
+                                        return
+                                    paused_before_ready = self._paused_by_user
+                                    if paused_before_ready:
+                                        self._loading = False
+                                        self._cond.notify_all()
+                                    else:
+                                        self._sink_token += 1
+                                        my_token = self._sink_token
+                                        self._sink_wanted = True
+                                        pull_fn = self._make_pull(gen)
+                                if paused_before_ready or pull_fn is None:
                                     break
-                                actual_rate = int(
-                                    getattr(self._sink, "sample_rate_hz", target_rate)
-                                    or target_rate
-                                )
-                                if (
-                                    not rate_rebuilt
-                                    and actual_rate > 0
-                                    and actual_rate != target_rate
-                                ):
-                                    self._sink.stop()
+                                started = self._start_sink(pull_fn, channels)
+                                if not started:
+                                    retry_start = False
                                     with self._cond:
                                         if (
                                             stop_event.is_set()
@@ -1073,6 +1150,62 @@ class StreamingPlayer:
                                             or gen != self._generation
                                         ):
                                             return
+                                        if my_token == self._sink_token:
+                                            self._loading = False
+                                            self._state = "paused"
+                                            self._decode_eof = True
+                                            self._sink_wanted = False
+                                            self._chunks.clear()
+                                            self._buffered_frames = 0
+                                            self._cond.notify_all()
+                                            sink_err_msg = (
+                                                getattr(
+                                                    self._sink, "device_error", None
+                                                )
+                                                or "无法打开音频输出"
+                                            )
+                                        elif self._paused_by_user:
+                                            self._loading = False
+                                            self._cond.notify_all()
+                                        else:
+                                            retry_start = True
+                                    if retry_start:
+                                        continue
+                                    break
+
+                                actual_rate = int(
+                                    getattr(self._sink, "sample_rate_hz", target_rate)
+                                    or target_rate
+                                )
+                                need_stop_sink = False
+                                retry_start = False
+                                exited_gen = False
+                                with self._cond:
+                                    if (
+                                        stop_event.is_set()
+                                        or self._closed
+                                        or gen != self._generation
+                                    ):
+                                        need_stop_sink = True
+                                        exited_gen = True
+                                    elif (
+                                        my_token != self._sink_token
+                                        or self._paused_by_user
+                                    ):
+                                        need_stop_sink = True
+                                        if self._paused_by_user:
+                                            self._loading = False
+                                            self._cond.notify_all()
+                                        else:
+                                            retry_start = True
+                                    elif (
+                                        not rate_rebuilt
+                                        and actual_rate > 0
+                                        and actual_rate != target_rate
+                                    ):
+                                        self._sink_token += 1
+                                        self._sink_wanted = False
+                                        need_stop_sink = True
                                         self._target_rate = actual_rate
                                         self._max_buffer_frames = int(
                                             MAX_BUFFERED_SECONDS * actual_rate
@@ -1084,22 +1217,21 @@ class StreamingPlayer:
                                         self._loading = True
                                         self._state = "paused"
                                         self._cond.notify_all()
-                                    rebuilt_rate = actual_rate
-                                else:
-                                    with self._cond:
-                                        if (
-                                            stop_event.is_set()
-                                            or self._closed
-                                            or gen != self._generation
-                                        ):
-                                            return
+                                        rebuilt_rate = actual_rate
+                                    else:
                                         self._loading = False
-                                        if not self._paused_by_user:
-                                            self._state = "playing"
-                                            emit_ready = True
+                                        self._state = "playing"
+                                        emit_ready = True
                                         self._cond.notify_all()
-                                    if not emit_ready:
-                                        self._sink.stop()
+                                if need_stop_sink:
+                                    self._sink.stop()
+                                if exited_gen:
+                                    return
+                                if retry_start:
+                                    continue
+                                break
+                        if sink_err_msg is not None:
+                            break
                         if rebuilt_rate > 0:
                             if stop_event.is_set() or self._closed:
                                 return
@@ -1213,6 +1345,7 @@ class StreamingPlayer:
                             continue
                         break
 
+            _detach_worker()
             if sink_err_msg is not None:
                 if not stop_event.is_set() and not self._closed and on_error is not None:
                     on_error(gen, sink_err_msg)
@@ -1229,6 +1362,7 @@ class StreamingPlayer:
             if should_finish and on_finished is not None:
                 on_finished(gen)
         except Exception as exc:
+            _detach_worker()
             with self._cond:
                 if gen == self._generation:
                     self._loading = False
@@ -1239,7 +1373,4 @@ class StreamingPlayer:
             if not stop_event.is_set() and not self._closed and on_error is not None:
                 on_error(gen, str(exc))
         finally:
-            with self._lock:
-                self._active_workers.pop(cur_thread, None)
-                if self._worker_thread is cur_thread:
-                    self._worker_thread = None
+            _detach_worker()

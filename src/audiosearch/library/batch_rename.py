@@ -607,15 +607,36 @@ def execute_batch_rename(
 
     try:
         _write_manifest_atomic(manifest_path, manifest_data)
-        store.apply_file_renames_db([(x.file_id, x.new_rel_path, x.new_filename) for x in ready])
-        store.update_rename_batch_status(batch_id, "committed", file_count=len(ready))
+        with store.transaction():
+            store.apply_file_renames_db(
+                [(x.file_id, x.new_rel_path, x.new_filename) for x in ready]
+            )
+            store.update_rename_batch_status(batch_id, "committed", file_count=len(ready))
     except Exception as exc:
+        committed_in_db = False
+        try:
+            b_now = store.get_rename_batch(batch_id)
+            committed_in_db = b_now is not None and b_now.status == "committed"
+        except Exception:
+            committed_in_db = False
+        if committed_in_db:
+            return RenameBatchResult(
+                batch_id=batch_id,
+                status="committed",
+                manifest_path=str(manifest_path),
+                renamed=tuple(
+                    RenameOutcome(x.file_id, x.old_filename, x.new_filename, True, "改名成功")
+                    for x in ready
+                ),
+                failed=(),
+                skipped=skipped,
+            )
         rollback_note = ""
         try:
             _two_phase_rename([(new_p, old_p) for old_p, new_p in rename_pairs])
             manifest_path.unlink(missing_ok=True)
         except Exception as rb_exc:
-            rollback_note = f"（磁盘回滚失败：{rb_exc}）"
+            rollback_note = f"（磁盘回滚失败，已保留恢复清单：{rb_exc}）"
         try:
             store.update_rename_batch_status(batch_id, "failed", file_count=0)
         except Exception:
@@ -725,20 +746,28 @@ def undo_rename_batch(store: LibraryStore, batch_id: str) -> UndoRenameResult:
     rename_pairs = [(cur_p, old_p) for _r, cur_p, old_p, _or, _of, _nf in plan]
     _two_phase_rename(rename_pairs)
     try:
-        store.apply_file_renames_db(
-            [
-                (rec.id, old_rel_path, old_filename)
-                for rec, _c, _o, old_rel_path, old_filename, _nf in plan
-            ]
-        )
-        store.update_rename_batch_status(batch_id, "reverted")
+        with store.transaction():
+            store.apply_file_renames_db(
+                [
+                    (rec.id, old_rel_path, old_filename)
+                    for rec, _c, _o, old_rel_path, old_filename, _nf in plan
+                ]
+            )
+            store.update_rename_batch_status(batch_id, "reverted")
     except Exception as exc:
+        reverted_in_db = False
         try:
-            _two_phase_rename([(dst, src) for src, dst in rename_pairs])
-        except Exception as rb_exc:
-            raise RuntimeError(
-                f"撤销改名更新数据库失败且磁盘回滚失败（{rb_exc}）：{exc}"
-            ) from exc
+            b_now = store.get_rename_batch(batch_id)
+            reverted_in_db = b_now is not None and b_now.status == "reverted"
+        except Exception:
+            reverted_in_db = False
+        if not reverted_in_db:
+            try:
+                _two_phase_rename([(dst, src) for src, dst in rename_pairs])
+            except Exception as rb_exc:
+                raise RuntimeError(
+                    f"撤销改名更新数据库失败且磁盘回滚失败（{rb_exc}）：{exc}"
+                ) from exc
         raise
 
     return UndoRenameResult(

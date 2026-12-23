@@ -87,6 +87,42 @@ _TERM_MAP: dict[str, str] = {
     "雷": "thunder",
     "雷鸣": "thunder",
     "雷声": "thunder",
+    "打雷": "thunder",
+    "雷雨": "thunder rain",
+    "雷雨声": "thunder rain",
+    "雷阵雨": "thunderstorm rain",
+    "雷暴雨": "thunderstorm heavy rain",
+    "风雨": "wind rain",
+    "风雨声": "wind rain",
+    "暴风雨": "storm wind rain",
+    "风雪": "wind snow",
+    "暴风雪": "blizzard wind snow",
+    "冰雹": "hail ice",
+    "冰雪": "ice snow",
+    "下雨": "rain",
+    "刮风": "wind blowing",
+    "大雨": "heavy rain",
+    "小雨": "light rain",
+    "细雨": "light drizzle rain",
+    "阵雨": "rain shower",
+    "雨滴": "raindrop",
+    "雨滴声": "raindrop",
+    "大风": "strong wind",
+    "大雪": "heavy snow",
+    "风铃": "wind chime",
+    "冰裂": "ice crack",
+    "碎冰": "ice shatter",
+    "流水": "flowing water",
+    "篝火": "campfire crackling",
+    "刀剑": "blade sword",
+    "枪炮": "gunshot cannon",
+    "弓箭": "bow arrow",
+    "钟鼓": "bell drum",
+    "鼓声": "drum",
+    "炮声": "cannon",
+    "石门": "stone door",
+    "玻璃门": "glass door",
+    "关门声": "door closing",
     "脚步": "footsteps",
     "脚步声": "footsteps",
     "皮革": "leather",
@@ -385,7 +421,13 @@ _TERM_MAP: dict[str, str] = {
 }
 
 # Cues that start an exclusion object. None of these become a database hard filter.
-_BIE_PREFIX_NEGATION_CUES: frozenset[str] = frozenset({"别", "别放", "别加", "别带", "别用"})
+_BIE_MULTI_NEGATION_CUES: frozenset[str] = frozenset(
+    {"别放", "别加", "别带", "别用", "别要", "别有", "别太"}
+)
+_BIE_PREFIX_NEGATION_CUES: frozenset[str] = frozenset({"别", *_BIE_MULTI_NEGATION_CUES})
+_BIE_COMPOUND_PREFIX_CHARS: frozenset[str] = frozenset(
+    "特识区告类分个级派判辨鉴离道辞永诀差性国班组系职临挥送久阔暂甄有无之话惜赠饯拜作叙"
+)
 _BIE_NON_NEGATION_PREFIXES: tuple[str, ...] = (
     "别人",
     "别处",
@@ -414,7 +456,21 @@ _ENGLISH_NEGATION_STOPWORDS: frozenset[str] = frozenset({"a", "an", "the", "too"
 # After these cues, a following 的 closes the excluded noun and returns to positive
 # (「不含金属的木头敲击」「不要金属的木头敲击」).
 _RELATIVE_EXCLUSION_CUES: frozenset[str] = frozenset(
-    {"排除", "不含", "没有", "不要", "不需要", "不带"}
+    {
+        "排除",
+        "不含",
+        "没有",
+        "不要",
+        "不需要",
+        "不带",
+        "别带",
+        "别要",
+        "别有",
+        "别放",
+        "别加",
+        "别用",
+        "别太",
+    }
 )
 _POSITIVE_ONLY: frozenset[str] = frozenset({"只要", "只有"})
 
@@ -591,11 +647,17 @@ def _accepted_match(
     kind, key = match
     end = index + len(key)
 
-    # Left-boundary protection for 「别」 / 「别放」 / 「别加」 etc.
+    # Left-boundary protection for 「别」 while allowing explicit multi-char negation
+    # cues (「别带」「别要」「别有」「别放」「别加」「别用」「别太」) after known terms or
+    # non-compound unknown characters.
     if kind == "negation" and key in _BIE_PREFIX_NEGATION_CUES:
-        if index > 0:
-            return None
-        if key == "别" and any(term.startswith(w, index) for w in _BIE_NON_NEGATION_PREFIXES):
+        if key == "别":
+            if index > 0:
+                return None
+            if any(term.startswith(w, index) for w in _BIE_NON_NEGATION_PREFIXES):
+                return None
+            return match
+        if prev_unknown and index > 0 and term[index - 1] in _BIE_COMPOUND_PREFIX_CHARS:
             return None
         return match
 

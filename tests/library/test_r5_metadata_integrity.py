@@ -1530,6 +1530,3 @@ def test_mp3_apev2_tail_orders_and_pure_apev2_baseline_preservation(
         assert mp3_pure_ape.read_bytes() == orig_pure_ape
     finally:
         store.close()
-
-
-

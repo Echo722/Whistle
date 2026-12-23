@@ -310,22 +310,24 @@ class LibraryVectorIndex:
         self._local = threading.local()
         self._conns: list[tuple[int, sqlite3.Connection]] = []
         self._active_conn_ids: set[int] = set()
+        self._conn_uids: dict[int, int] = {}
+        self._next_conn_uid = 0
 
         self._text_cache_sig: tuple[int, int, int] | None = None
-        self._text_meta_rev: int | None = None
+        self._text_meta_rev: tuple[int, int, int] | None = None
         self._text_file_ids = np.zeros(0, dtype=np.int64)
         self._text_active = np.zeros(0, dtype=bool)
         self.text_meta_cache_path = self.directory / "text_meta.npz"
 
         self._audio_cache_sig: tuple[int, int, int] | None = None
-        self._audio_meta_rev: int | None = None
+        self._audio_meta_rev: tuple[int, int, int] | None = None
         self._audio_file_ids = np.zeros(0, dtype=np.int64)
         self._audio_active = np.zeros(0, dtype=bool)
         self._audio_starts = np.zeros(0, dtype=np.float32)
         self._audio_ends = np.zeros(0, dtype=np.float32)
         self.audio_meta_cache_path = self.directory / "audio_meta.npz"
 
-        self._coverage_cache: tuple[int, int, int, int] | None = None
+        self._coverage_cache: tuple[tuple[int, int, int], int, int, int] | None = None
 
         try:
             self._init_storage()
@@ -359,8 +361,10 @@ class LibraryVectorIndex:
         self._local.conn = conn
         tid = threading.get_ident()
         with self._conns_lock:
+            self._next_conn_uid += 1
             self._conns.append((tid, conn))
             self._active_conn_ids.add(id(conn))
+            self._conn_uids[id(conn)] = self._next_conn_uid
         return conn
 
     def _init_storage(self) -> None:
@@ -420,6 +424,7 @@ class LibraryVectorIndex:
                 (tid, c) for tid, c in self._conns if not (tid == cur_tid and c is conn)
             ]
             self._active_conn_ids.discard(id(conn))
+            self._conn_uids.pop(id(conn), None)
         try:
             conn.close()
         except sqlite3.Error:
@@ -437,6 +442,7 @@ class LibraryVectorIndex:
                 else:
                     to_close.append(conn)
                     self._active_conn_ids.discard(id(conn))
+                    self._conn_uids.pop(id(conn), None)
             self._conns = kept
         if cur_tid not in skip:
             self._local.conn = None
@@ -462,6 +468,20 @@ class LibraryVectorIndex:
             return int(row[0])
         except (TypeError, ValueError):
             return 0
+
+    def _read_cache_token(self, conn: sqlite3.Connection) -> tuple[int, int, int]:
+        """Combine ``mutation_rev``, connection identity, and ``PRAGMA data_version``.
+
+        ``mutation_rev`` guarantees WAL cross-thread coherency for current writers,
+        while ``(conn_uid, data_version)`` catches external legacy writers that do
+        not update ``index_meta.mutation_rev``.
+        """
+        rev = self._read_mutation_rev(conn)
+        dv_row = conn.execute("PRAGMA data_version").fetchone()
+        data_version = int(dv_row[0]) if dv_row is not None else 0
+        with self._conns_lock:
+            conn_uid = self._conn_uids.get(id(conn), 0)
+        return (rev, conn_uid, data_version)
 
     @staticmethod
     def _bump_mutation_rev(conn: sqlite3.Connection) -> None:
@@ -530,8 +550,9 @@ class LibraryVectorIndex:
         audio_files: int,
         audio_windows: int,
         row_sig: tuple[int, int],
-        mutation_rev: int,
+        expected_token: tuple[int, int, int],
     ) -> bool:
+        mutation_rev = expected_token[0]
         payload = json.dumps(
             {
                 "text_files": int(text_files),
@@ -545,8 +566,8 @@ class LibraryVectorIndex:
         )
         try:
             with _immediate_tx(conn):
-                cur_rev = self._read_mutation_rev(conn)
-                if cur_rev != int(mutation_rev):
+                cur_token = self._read_cache_token(conn)
+                if cur_token != expected_token:
                     return False
                 conn.execute(
                     "INSERT INTO index_meta(key, value) VALUES ('coverage_cache', ?) "
@@ -559,26 +580,26 @@ class LibraryVectorIndex:
 
     def coverage(self, total_files: int) -> IndexCoverage:
         conn = self._conn()
-        rev_before = self._read_mutation_rev(conn)
+        token_before = self._read_cache_token(conn)
         with self._cov_lock:
             cached = self._coverage_cache
-        if cached is not None and cached[0] == rev_before:
+        if cached is not None and cached[0] == token_before:
             _, text_files, audio_files, audio_windows = cached
         else:
-            persisted = self._read_persisted_coverage(conn, expected_rev=rev_before)
+            persisted = self._read_persisted_coverage(conn, expected_rev=token_before[0])
             if persisted is not None:
                 text_files, audio_files, audio_windows = persisted
-                rev_after = self._read_mutation_rev(conn)
-                if rev_after == rev_before:
+                token_after = self._read_cache_token(conn)
+                if token_after == token_before:
                     with self._cov_lock:
                         self._coverage_cache = (
-                            rev_after,
+                            token_after,
                             text_files,
                             audio_files,
                             audio_windows,
                         )
             else:
-                rev_start = self._read_mutation_rev(conn)
+                token_start = self._read_cache_token(conn)
                 row_sig_before = self._max_row_sig(conn)
                 text_files = int(
                     conn.execute(
@@ -591,20 +612,20 @@ class LibraryVectorIndex:
                 audio_files = int(audio_row[0])
                 audio_windows = int(audio_row[1])
                 row_sig_after = self._max_row_sig(conn)
-                rev_end = self._read_mutation_rev(conn)
-                if rev_start == rev_end and row_sig_before == row_sig_after:
+                token_end = self._read_cache_token(conn)
+                if token_start == token_end and row_sig_before == row_sig_after:
                     wrote = self._write_persisted_coverage(
                         conn,
                         text_files=text_files,
                         audio_files=audio_files,
                         audio_windows=audio_windows,
                         row_sig=row_sig_after,
-                        mutation_rev=rev_end,
+                        expected_token=token_end,
                     )
-                    if wrote and self._read_mutation_rev(conn) == rev_end:
+                    if wrote and self._read_cache_token(conn) == token_end:
                         with self._cov_lock:
                             self._coverage_cache = (
-                                rev_end,
+                                token_end,
                                 text_files,
                                 audio_files,
                                 audio_windows,
@@ -903,14 +924,14 @@ class LibraryVectorIndex:
 
     def _ensure_text_meta(self) -> tuple[np.ndarray, np.ndarray]:
         conn = self._conn()
-        rev = self._read_mutation_rev(conn)
-        if rev == self._text_meta_rev and self._text_cache_sig is not None:
+        token = self._read_cache_token(conn)
+        if token == self._text_meta_rev and self._text_cache_sig is not None:
             return self._text_file_ids, self._text_active
 
         sig = self._query_row_sig(conn, "text_rows")
         if sig == self._text_cache_sig:
-            rev_after = self._read_mutation_rev(conn)
-            self._text_meta_rev = rev if rev == rev_after else None
+            token_after = self._read_cache_token(conn)
+            self._text_meta_rev = token if token == token_after else None
             return self._text_file_ids, self._text_active
 
         loaded = self._load_meta_npz(self.text_meta_cache_path, sig, ("fids", "active"))
@@ -918,8 +939,8 @@ class LibraryVectorIndex:
             self._text_file_ids = loaded["fids"]
             self._text_active = loaded["active"]
             self._text_cache_sig = sig
-            rev_after = self._read_mutation_rev(conn)
-            self._text_meta_rev = rev if rev == rev_after else None
+            token_after = self._read_cache_token(conn)
+            self._text_meta_rev = token if token == token_after else None
             return self._text_file_ids, self._text_active
 
         n = sig[1] + 1 if sig[0] > 0 else 0
@@ -939,12 +960,12 @@ class LibraryVectorIndex:
                             active[idx] = bool(r[2])
             finally:
                 cur.close()
-        rev_after = self._read_mutation_rev(conn)
+        token_after = self._read_cache_token(conn)
         self._text_file_ids = fids
         self._text_active = active
         self._text_cache_sig = sig
-        self._text_meta_rev = rev if rev == rev_after else None
-        if n > 0 and rev == rev_after:
+        self._text_meta_rev = token if token == token_after else None
+        if n > 0 and token == token_after:
             self._save_meta_npz(
                 self.text_meta_cache_path,
                 sig=np.asarray(sig, dtype=np.int64),
@@ -955,14 +976,14 @@ class LibraryVectorIndex:
 
     def _ensure_audio_meta(self) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         conn = self._conn()
-        rev = self._read_mutation_rev(conn)
-        if rev == self._audio_meta_rev and self._audio_cache_sig is not None:
+        token = self._read_cache_token(conn)
+        if token == self._audio_meta_rev and self._audio_cache_sig is not None:
             return self._audio_file_ids, self._audio_active, self._audio_starts, self._audio_ends
 
         sig = self._query_row_sig(conn, "audio_rows")
         if sig == self._audio_cache_sig:
-            rev_after = self._read_mutation_rev(conn)
-            self._audio_meta_rev = rev if rev == rev_after else None
+            token_after = self._read_cache_token(conn)
+            self._audio_meta_rev = token if token == token_after else None
             return self._audio_file_ids, self._audio_active, self._audio_starts, self._audio_ends
 
         loaded = self._load_meta_npz(
@@ -974,8 +995,8 @@ class LibraryVectorIndex:
             self._audio_starts = loaded["starts"]
             self._audio_ends = loaded["ends"]
             self._audio_cache_sig = sig
-            rev_after = self._read_mutation_rev(conn)
-            self._audio_meta_rev = rev if rev == rev_after else None
+            token_after = self._read_cache_token(conn)
+            self._audio_meta_rev = token if token == token_after else None
             return self._audio_file_ids, self._audio_active, self._audio_starts, self._audio_ends
 
         n = sig[1] + 1 if sig[0] > 0 else 0
@@ -1001,14 +1022,14 @@ class LibraryVectorIndex:
                             active[idx] = bool(r[4])
             finally:
                 cur.close()
-        rev_after = self._read_mutation_rev(conn)
+        token_after = self._read_cache_token(conn)
         self._audio_file_ids = fids
         self._audio_active = active
         self._audio_starts = starts
         self._audio_ends = ends
         self._audio_cache_sig = sig
-        self._audio_meta_rev = rev if rev == rev_after else None
-        if n > 0 and rev == rev_after:
+        self._audio_meta_rev = token if token == token_after else None
+        if n > 0 and token == token_after:
             self._save_meta_npz(
                 self.audio_meta_cache_path,
                 sig=np.asarray(sig, dtype=np.int64),

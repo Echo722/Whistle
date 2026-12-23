@@ -16,9 +16,27 @@ from audiosearch.audioio.decode import open_audio_file
 from audiosearch.audition.stream import FractionalResampler
 
 RENDER_DIR_NAME = "renders"
+_MAX_TARGET_NAME_CHARS = 240
 _HIGH_BIT_SUBTYPES = frozenset(
     {"PCM_24", "PCM_32", "FLOAT", "DOUBLE", "INT24", "INT32", "FLOAT32", "FLOAT64"}
 )
+
+
+def _fit_target_filename(stem: str, suffix_tail: str) -> str:
+    """Trim ``stem`` so ``stem + suffix_tail`` stays safely under filesystem limits."""
+    max_stem = max(1, _MAX_TARGET_NAME_CHARS - len(suffix_tail))
+    fitted = stem[:max_stem].rstrip(" .") if len(stem) > max_stem else stem
+    if not fitted:
+        fitted = "clip"
+    name = f"{fitted}{suffix_tail}"
+    if os.name != "nt":
+        suffix_bytes = len(suffix_tail.encode("utf-8", errors="surrogateescape"))
+        budget = max(1, _MAX_TARGET_NAME_CHARS - suffix_bytes)
+        while len(fitted.encode("utf-8", errors="surrogateescape")) > budget and len(fitted) > 1:
+            fitted = fitted[:-1]
+        fitted = fitted.rstrip(" .") or "clip"
+        name = f"{fitted}{suffix_tail}"
+    return name
 
 
 def render_range(
@@ -132,8 +150,9 @@ def render_range(
         f"{resolved_src}|{mtime_ns}".encode("utf-8", errors="surrogateescape"),
         digest_size=4,
     ).hexdigest()
-    target = out_dir / f"{source.stem}_{src_hash}_{start_ms}-{end_ms}{tone_suffix}{fade_suffix}.wav"
-    tmp_path = out_dir / f".{target.stem}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp.wav"
+    suffix_tail = f"_{src_hash}_{start_ms}-{end_ms}{tone_suffix}{fade_suffix}.wav"
+    target = out_dir / _fit_target_filename(source.stem, suffix_tail)
+    tmp_path = out_dir / f".w_{os.getpid()}_{uuid.uuid4().hex[:8]}.tmp.wav"
     try:
         sf.write(str(tmp_path), block, sr, subtype=subtype, format="WAV")
         for attempt in range(5):
