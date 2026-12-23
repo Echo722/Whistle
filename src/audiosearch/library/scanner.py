@@ -61,7 +61,7 @@ class _ParentScopedCaseIndex:
     __slots__ = ("_by_parent", "_folded")
 
     def __init__(self) -> None:
-        self._by_parent: dict[str, list[str]] = {}
+        self._by_parent: dict[str, str | dict[str, None]] = {}
         self._folded: dict[str, dict[str, str | list[str]]] = {}
 
     @classmethod
@@ -79,9 +79,11 @@ class _ParentScopedCaseIndex:
                 parent, _, _ = rp.rpartition("/")
                 bucket = get(parent)
                 if bucket is None:
-                    by_parent[parent] = [rp]
-                else:
-                    bucket.append(rp)
+                    by_parent[parent] = rp
+                elif type(bucket) is dict:
+                    bucket[rp] = None
+                elif bucket != rp:
+                    by_parent[parent] = {bucket: None, rp: None}
         else:
             is_set = cancel_event.is_set
             count = 0
@@ -92,18 +94,22 @@ class _ParentScopedCaseIndex:
                 parent, _, _ = rp.rpartition("/")
                 bucket = get(parent)
                 if bucket is None:
-                    by_parent[parent] = [rp]
-                else:
-                    bucket.append(rp)
+                    by_parent[parent] = rp
+                elif type(bucket) is dict:
+                    bucket[rp] = None
+                elif bucket != rp:
+                    by_parent[parent] = {bucket: None, rp: None}
         return idx
 
     def add(self, rel_path: str) -> None:
         parent, _, _ = rel_path.rpartition("/")
         bucket = self._by_parent.get(parent)
         if bucket is None:
-            self._by_parent[parent] = [rel_path]
-        elif rel_path not in bucket:
-            bucket.append(rel_path)
+            self._by_parent[parent] = rel_path
+        elif type(bucket) is dict:
+            bucket[rel_path] = None
+        elif bucket != rel_path:
+            self._by_parent[parent] = {bucket: None, rel_path: None}
         self._folded.pop(parent, None)
 
     def move_many(self, pairs: Iterable[tuple[str, str]]) -> None:
@@ -119,23 +125,29 @@ class _ParentScopedCaseIndex:
             added_by_parent.setdefault(new_parent, []).append(new_rel)
         for old_parent, rem_set in removed_by_parent.items():
             bucket = self._by_parent.get(old_parent)
-            if bucket is not None:
-                kept = [rp for rp in bucket if rp not in rem_set]
-                if kept:
-                    self._by_parent[old_parent] = kept
-                else:
+            if bucket is None:
+                pass
+            elif isinstance(bucket, dict):
+                for old_rel in rem_set:
+                    bucket.pop(old_rel, None)
+                if not bucket:
                     self._by_parent.pop(old_parent, None)
+                elif len(bucket) == 1:
+                    self._by_parent[old_parent] = next(iter(bucket))
+            elif bucket in rem_set:
+                self._by_parent.pop(old_parent, None)
             self._folded.pop(old_parent, None)
         for new_parent, add_list in added_by_parent.items():
             bucket = self._by_parent.get(new_parent)
-            if bucket is None:
-                self._by_parent[new_parent] = list(dict.fromkeys(add_list))
-            else:
-                existing_set = set(bucket)
-                for rp in add_list:
-                    if rp not in existing_set:
-                        existing_set.add(rp)
-                        bucket.append(rp)
+            for rp in add_list:
+                if bucket is None:
+                    bucket = rp
+                    self._by_parent[new_parent] = rp
+                elif isinstance(bucket, dict):
+                    bucket[rp] = None
+                elif bucket != rp:
+                    bucket = {bucket: None, rp: None}
+                    self._by_parent[new_parent] = bucket
             self._folded.pop(new_parent, None)
 
     def evict_parent(self, parent_rel: str) -> None:
@@ -149,7 +161,13 @@ class _ParentScopedCaseIndex:
         if not bucket:
             return None
         prefix_len = len(parent_rel) + 1 if parent_rel else 0
-        fmap: dict[str, str | list[str]] = {}
+        if isinstance(bucket, str):
+            leaf = bucket[prefix_len:] if prefix_len else bucket
+            key = leaf.lower() if leaf.isascii() else _case_fold_1to1(leaf)
+            fmap: dict[str, str | list[str]] = {key: bucket}
+            self._folded[parent_rel] = fmap
+            return fmap
+        fmap = {}
         fget = fmap.get
         for rp in bucket:
             leaf = rp[prefix_len:] if prefix_len else rp

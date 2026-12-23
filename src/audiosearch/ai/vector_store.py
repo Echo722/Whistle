@@ -19,10 +19,12 @@ import numpy as np
 
 from audiosearch.inference.clap2_encoder import DEFAULT_CLAP2_MODEL, SMALL_CLAP2_MODEL
 from audiosearch.inference.qwen3_encoder import DEFAULT_QWEN3_MODEL, DEFAULT_QWEN3_MRL_DIM
+from audiosearch.library.schema import _sqlite_readonly_uri
 
 _CHUNK_ROWS = 65_536
 _LOCK_TIMEOUT_SEC = 60.0
 _CUDA_TORCH_CACHE: tuple[bool, Any | None] | None = None
+CURRENT_VIDEO_AUDIO_DECODE_VERSION = 2
 
 
 @dataclass
@@ -250,7 +252,8 @@ CREATE TABLE IF NOT EXISTS audio_rows (
     mtime_ns INTEGER NOT NULL,
     start_sec REAL NOT NULL,
     end_sec REAL NOT NULL,
-    active INTEGER NOT NULL DEFAULT 1
+    active INTEGER NOT NULL DEFAULT 1,
+    decode_version INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE INDEX IF NOT EXISTS idx_text_rows_file_active ON text_rows(file_id, active);
@@ -295,14 +298,24 @@ def _allowed_mask(allowed_file_ids: set[int] | None, file_ids: np.ndarray) -> np
 class LibraryVectorIndex:
     """Thread-safe incremental float16 binary + SQLite vector store."""
 
-    def __init__(self, directory: str | Path, *, profile: str = "large") -> None:
+    def __init__(
+        self,
+        directory: str | Path,
+        *,
+        profile: str = "large",
+        read_only: bool = False,
+    ) -> None:
         self.profile = resolve_profile(profile)
         self.directory = Path(directory)
-        self.directory.mkdir(parents=True, exist_ok=True)
+        self._read_only = bool(read_only)
+        if not self._read_only and not self.directory.exists():
+            self.directory.mkdir(parents=True, exist_ok=True)
         self.db_path = self.directory / "index.sqlite3"
         self.lock_path = self.directory / "index.lock"
         self.text_vec_path = self.directory / "text.f16"
         self.audio_vec_path = self.directory / "audio.f16"
+        if not self._read_only and self._is_db_readonly():
+            self._read_only = True
 
         self._lock = threading.RLock()
         self._cov_lock = threading.Lock()
@@ -335,8 +348,60 @@ class LibraryVectorIndex:
             self.close()
             raise
 
+    @property
+    def read_only(self) -> bool:
+        return self._read_only
+
+    def _is_db_readonly(self) -> bool:
+        if self._read_only:
+            return True
+        if not self.db_path.is_file():
+            return False
+        try:
+            with self.db_path.open("r+b"):
+                pass
+            return False
+        except PermissionError:
+            return True
+        except OSError:
+            return False
+
+    @staticmethod
+    def _is_readonly_error(exc: BaseException) -> bool:
+        if isinstance(exc, PermissionError):
+            return True
+        return isinstance(exc, sqlite3.OperationalError) and "readonly" in str(exc).lower()
+
+    def _require_writable(self) -> None:
+        if self._read_only:
+            raise PermissionError(f"Vector index {self.directory} is opened read-only")
+
     def _write_file_lock(self, timeout_sec: float = _LOCK_TIMEOUT_SEC):
         return _interprocess_file_lock(self.lock_path, timeout_sec=timeout_sec)
+
+    def _open_readonly_conn(self) -> sqlite3.Connection:
+        uri = _sqlite_readonly_uri(self.db_path)
+        for conn_uri in (uri, f"{uri}&immutable=1"):
+            conn = sqlite3.connect(conn_uri, uri=True, check_same_thread=False)
+            try:
+                conn.row_factory = sqlite3.Row
+                conn.execute("PRAGMA busy_timeout = 5000")
+                conn.execute("PRAGMA cache_size = -65536")
+                conn.execute("PRAGMA temp_store = MEMORY")
+                try:
+                    conn.execute("PRAGMA mmap_size = 268435456")
+                except sqlite3.Error:
+                    pass
+                conn.execute("PRAGMA user_version").fetchone()
+                return conn
+            except sqlite3.OperationalError:
+                conn.close()
+                if conn_uri.endswith("&immutable=1"):
+                    raise
+            except BaseException:
+                conn.close()
+                raise
+        raise sqlite3.OperationalError(f"Unable to open {self.db_path} read-only")
 
     def _conn(self) -> sqlite3.Connection:
         conn: sqlite3.Connection | None = getattr(self._local, "conn", None)
@@ -346,18 +411,25 @@ class LibraryVectorIndex:
                     return conn
             self._local.conn = None
             conn = None
-        conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA busy_timeout = 5000")
-        conn.execute("PRAGMA cache_size = -65536")
-        conn.execute("PRAGMA temp_store = MEMORY")
-        conn.execute("PRAGMA journal_mode = WAL")
-        conn.execute("PRAGMA synchronous = NORMAL")
-        try:
-            conn.execute("PRAGMA mmap_size = 268435456")
-            conn.execute("PRAGMA journal_size_limit = 67108864")
-        except sqlite3.Error:
-            pass
+        if self._read_only:
+            conn = self._open_readonly_conn()
+        else:
+            conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+            try:
+                conn.row_factory = sqlite3.Row
+                conn.execute("PRAGMA busy_timeout = 5000")
+                conn.execute("PRAGMA cache_size = -65536")
+                conn.execute("PRAGMA temp_store = MEMORY")
+                conn.execute("PRAGMA journal_mode = WAL")
+                conn.execute("PRAGMA synchronous = NORMAL")
+                try:
+                    conn.execute("PRAGMA mmap_size = 268435456")
+                    conn.execute("PRAGMA journal_size_limit = 67108864")
+                except sqlite3.Error:
+                    pass
+            except BaseException:
+                conn.close()
+                raise
         self._local.conn = conn
         tid = threading.get_ident()
         with self._conns_lock:
@@ -367,40 +439,69 @@ class LibraryVectorIndex:
             self._conn_uids[id(conn)] = self._next_conn_uid
         return conn
 
-    def _init_storage(self) -> None:
-        with self._write_file_lock():
-            conn = self._conn()
-            conn.executescript(_INDEX_SCHEMA_SQL)
-            existing = {
-                str(r["key"]): str(r["value"])
-                for r in conn.execute("SELECT key, value FROM index_meta").fetchall()
-            }
-            expected = {
-                "profile": self.profile.name,
-                "text_dim": str(self.profile.text_dim),
-                "audio_dim": str(self.profile.audio_dim),
-                "text_model_id": self.profile.text_model_id,
-                "audio_model_id": self.profile.audio_model_id,
-            }
-            for key in ("profile", "text_dim", "audio_dim", "text_model_id", "audio_model_id"):
-                if key in existing and existing[key] != expected[key]:
-                    raise ValueError(
-                        f"Incompatible vector index in {self.directory}: "
-                        f"index_meta[{key!r}]={existing[key]!r}, expected {expected[key]!r}"
-                    )
-            with _immediate_tx(conn):
-                for key, val in expected.items():
-                    conn.execute(
-                        "INSERT OR IGNORE INTO index_meta(key, value) VALUES (?, ?)",
-                        (key, val),
-                    )
-                conn.execute(
-                    "INSERT OR IGNORE INTO index_meta(key, value) VALUES ('mutation_rev', '0')"
+    def _validate_existing_meta(self, conn: sqlite3.Connection) -> dict[str, str]:
+        existing = {
+            str(r["key"]): str(r["value"])
+            for r in conn.execute("SELECT key, value FROM index_meta").fetchall()
+        }
+        expected = {
+            "profile": self.profile.name,
+            "text_dim": str(self.profile.text_dim),
+            "audio_dim": str(self.profile.audio_dim),
+            "text_model_id": self.profile.text_model_id,
+            "audio_model_id": self.profile.audio_model_id,
+        }
+        for key in ("profile", "text_dim", "audio_dim", "text_model_id", "audio_model_id"):
+            if key in existing and existing[key] != expected[key]:
+                raise ValueError(
+                    f"Incompatible vector index in {self.directory}: "
+                    f"index_meta[{key!r}]={existing[key]!r}, expected {expected[key]!r}"
                 )
-            if not self.text_vec_path.exists():
-                self.text_vec_path.touch()
-            if not self.audio_vec_path.exists():
-                self.audio_vec_path.touch()
+        return expected
+
+    def _init_storage(self) -> None:
+        if self._read_only:
+            self._validate_existing_meta(self._conn())
+            return
+        try:
+            with self._write_file_lock():
+                conn = self._conn()
+                conn.executescript(_INDEX_SCHEMA_SQL)
+                audio_cols = {
+                    str(r["name"])
+                    for r in conn.execute("PRAGMA table_info(audio_rows)").fetchall()
+                }
+                expected = self._validate_existing_meta(conn)
+                with _immediate_tx(conn):
+                    if "decode_version" not in audio_cols:
+                        conn.execute(
+                            "ALTER TABLE audio_rows "
+                            "ADD COLUMN decode_version INTEGER NOT NULL DEFAULT 0"
+                        )
+                    for key, val in expected.items():
+                        conn.execute(
+                            "INSERT OR IGNORE INTO index_meta(key, value) VALUES (?, ?)",
+                            (key, val),
+                        )
+                    conn.execute(
+                        "INSERT OR IGNORE INTO index_meta(key, value) VALUES ('mutation_rev', '0')"
+                    )
+                    conn.execute(
+                        "INSERT INTO index_meta(key, value) "
+                        "VALUES ('video_audio_decode_version', ?) "
+                        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                        (str(CURRENT_VIDEO_AUDIO_DECODE_VERSION),),
+                    )
+                if not self.text_vec_path.exists():
+                    self.text_vec_path.touch()
+                if not self.audio_vec_path.exists():
+                    self.audio_vec_path.touch()
+        except (PermissionError, sqlite3.OperationalError) as exc:
+            if not (self.db_path.is_file() and self._is_readonly_error(exc)):
+                raise
+            self._read_only = True
+            self.close()
+            self._validate_existing_meta(self._conn())
 
     def interrupt_all(self) -> None:
         """Interrupt any in-flight SQLite operations across tracked connections."""
@@ -614,13 +715,17 @@ class LibraryVectorIndex:
                 row_sig_after = self._max_row_sig(conn)
                 token_end = self._read_cache_token(conn)
                 if token_start == token_end and row_sig_before == row_sig_after:
-                    wrote = self._write_persisted_coverage(
-                        conn,
-                        text_files=text_files,
-                        audio_files=audio_files,
-                        audio_windows=audio_windows,
-                        row_sig=row_sig_after,
-                        expected_token=token_end,
+                    wrote = (
+                        True
+                        if self._read_only
+                        else self._write_persisted_coverage(
+                            conn,
+                            text_files=text_files,
+                            audio_files=audio_files,
+                            audio_windows=audio_windows,
+                            row_sig=row_sig_after,
+                            expected_token=token_end,
+                        )
                     )
                     if wrote and self._read_cache_token(conn) == token_end:
                         with self._cov_lock:
@@ -657,8 +762,41 @@ class LibraryVectorIndex:
         )
         return {int(r["file_id"]): int(r["mtime_ns"]) for r in rows}
 
+    @staticmethod
+    def _has_audio_decode_version(conn: sqlite3.Connection) -> bool:
+        return any(
+            str(r["name"]) == "decode_version"
+            for r in conn.execute("PRAGMA table_info(audio_rows)").fetchall()
+        )
+
+    def indexed_audio_coverage_map(self) -> dict[int, tuple[int, float, int]]:
+        """Return ``{file_id: (mtime_ns, max_end_sec, min_decode_version)}`` for active rows."""
+        conn = self._conn()
+        if self._has_audio_decode_version(conn):
+            sql = (
+                "SELECT file_id, MAX(mtime_ns) AS mtime_ns, "
+                "MAX(end_sec) AS max_end_sec, MIN(decode_version) AS decode_version "
+                "FROM audio_rows WHERE active = 1 GROUP BY file_id"
+            )
+        else:
+            sql = (
+                "SELECT file_id, MAX(mtime_ns) AS mtime_ns, "
+                "MAX(end_sec) AS max_end_sec, 0 AS decode_version "
+                "FROM audio_rows WHERE active = 1 GROUP BY file_id"
+            )
+        rows = conn.execute(sql).fetchall()
+        return {
+            int(r["file_id"]): (
+                int(r["mtime_ns"]),
+                float(r["max_end_sec"]),
+                int(r["decode_version"]),
+            )
+            for r in rows
+        }
+
     def deactivate_file_ids(self, file_ids: Iterable[int]) -> tuple[int, int]:
         """Mark active text & audio rows for ``file_ids`` inactive without rewriting binaries."""
+        self._require_writable()
         ids = sorted({int(fid) for fid in file_ids})
         if not ids:
             return 0, 0
@@ -692,6 +830,7 @@ class LibraryVectorIndex:
 
     def prune_missing_file_ids(self, valid_file_ids: Iterable[int]) -> tuple[int, int]:
         """Deactivate rows whose ``file_id`` is absent from ``valid_file_ids``."""
+        self._require_writable()
         valid_set = (
             valid_file_ids
             if isinstance(valid_file_ids, set)
@@ -761,6 +900,7 @@ class LibraryVectorIndex:
         vectors: np.ndarray,
     ) -> int:
         """Append normalized float16 text vectors for ``(file_id, mtime_ns, input_hash)``."""
+        self._require_writable()
         if not items:
             return 0
         arr = _l2_normalize_f32(vectors)
@@ -816,8 +956,11 @@ class LibraryVectorIndex:
         file_metas: list[tuple[int, int]],
         row_spans: list[tuple[int, int, float, float]],
         vectors: np.ndarray,
+        *,
+        decode_versions: dict[int, int] | None = None,
     ) -> int:
         """Append float16 audio window vectors for ``(file_id, mtime_ns, start, end)``."""
+        self._require_writable()
         if not row_spans:
             return 0
         arr = _l2_normalize_f32(vectors)
@@ -861,11 +1004,20 @@ class LibraryVectorIndex:
                         f"UPDATE audio_rows SET active = 0 WHERE active = 1 AND file_id IN ({placeholders})",
                         chunk,
                     )
+                dv_map = decode_versions or {}
                 conn.executemany(
-                    "INSERT INTO audio_rows(row_idx, file_id, mtime_ns, start_sec, end_sec, active) "
-                    "VALUES (?, ?, ?, ?, ?, 1)",
+                    "INSERT INTO audio_rows("
+                    "row_idx, file_id, mtime_ns, start_sec, end_sec, active, decode_version"
+                    ") VALUES (?, ?, ?, ?, ?, 1, ?)",
                     [
-                        (start_idx + offset, int(fid), int(mtime), float(s0), float(s1))
+                        (
+                            start_idx + offset,
+                            int(fid),
+                            int(mtime),
+                            float(s0),
+                            float(s1),
+                            int(dv_map.get(int(fid), 0)),
+                        )
                         for offset, (fid, mtime, s0, s1) in enumerate(row_spans)
                     ],
                 )
@@ -965,7 +1117,7 @@ class LibraryVectorIndex:
         self._text_active = active
         self._text_cache_sig = sig
         self._text_meta_rev = token if token == token_after else None
-        if n > 0 and token == token_after:
+        if not self._read_only and n > 0 and token == token_after:
             self._save_meta_npz(
                 self.text_meta_cache_path,
                 sig=np.asarray(sig, dtype=np.int64),
@@ -1029,7 +1181,7 @@ class LibraryVectorIndex:
         self._audio_ends = ends
         self._audio_cache_sig = sig
         self._audio_meta_rev = token if token == token_after else None
-        if n > 0 and token == token_after:
+        if not self._read_only and n > 0 and token == token_after:
             self._save_meta_npz(
                 self.audio_meta_cache_path,
                 sig=np.asarray(sig, dtype=np.int64),
@@ -1363,6 +1515,7 @@ class LibraryVectorIndex:
 
 
 __all__ = [
+    "CURRENT_VIDEO_AUDIO_DECODE_VERSION",
     "MODEL_PROFILES",
     "AiModelProfile",
     "AudioWindowMatch",

@@ -9,7 +9,7 @@ import sqlite3
 import stat
 import threading
 import time
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -2815,6 +2815,7 @@ class LibraryStore:
         fallback_package: str = "",
         keep_dirty: bool = False,
         clear_dirty_fields: Iterable[str] | None = None,
+        clear_dirty_values: Mapping[str, str] | None = None,
         preserve_existing_dirty: bool = False,
         conflicts_out: list[str] | None = None,
     ) -> None:
@@ -2824,8 +2825,17 @@ class LibraryStore:
         with self.transaction() as conn:
             del_conds: list[str] = ["source = 'embedded'"]
             del_params: list[Any] = [fid]
+            checked_values: dict[str, str] = {}
             if not preserve_existing_dirty:
-                if clear_dirty_fields is None:
+                if clear_dirty_values is not None:
+                    for ck, written_val in clear_dirty_values.items():
+                        ck_str = str(ck)
+                        if ck_str in FIELD_SPEC_MAP:
+                            val_str = str(written_val)
+                            checked_values[ck_str] = val_str
+                            del_conds.append("(dirty = 1 AND field = ? AND value = ?)")
+                            del_params.extend((ck_str, val_str))
+                elif clear_dirty_fields is None:
                     del_conds.append("dirty = 1")
                 else:
                     fields_to_clear = [
@@ -2845,6 +2855,26 @@ class LibraryStore:
                 f"DELETE FROM metadata_fields WHERE file_id = ? AND ({' OR '.join(del_conds)})",
                 del_params,
             )
+
+            row = conn.execute(
+                "SELECT f.*, r.path AS root_path, r.label AS root_label, "
+                "r.is_online AS root_online "
+                "FROM files f JOIN roots r ON r.id = f.root_id WHERE f.id = ?",
+                (fid,),
+            ).fetchone()
+            if row is None:
+                return
+
+            if checked_values and conflicts_out is not None:
+                ph_chk = ",".join("?" for _ in checked_values)
+                for r in conn.execute(
+                    f"SELECT field, value FROM metadata_fields "
+                    f"WHERE file_id = ? AND dirty = 1 AND field IN ({ph_chk})",
+                    [fid, *checked_values.keys()],
+                ).fetchall():
+                    f_name = str(r["field"])
+                    if str(r["value"]) != checked_values[f_name]:
+                        conflicts_out.append(f_name)
 
             existing_dirty: dict[str, str] = {}
             if preserve_existing_dirty:
@@ -2918,53 +2948,40 @@ class LibraryStore:
                         flat_d,
                     )
 
-            row = conn.execute(
-                "SELECT f.*, r.path AS root_path, r.label AS root_label, "
-                "r.is_online AS root_online "
-                "FROM files f JOIN roots r ON r.id = f.root_id WHERE f.id = ?",
+            raw_rows = conn.execute(
+                "SELECT field, value, source, dirty FROM metadata_fields WHERE file_id = ?",
                 (fid,),
-            ).fetchone()
-            if row is not None:
-                raw_rows = conn.execute(
-                    "SELECT field, value, source, dirty FROM metadata_fields WHERE file_id = ?",
-                    (fid,),
-                ).fetchall()
-                raw_list = [
-                    (str(r["field"]), str(r["value"]), str(r["source"]), int(r["dirty"]))
-                    for r in raw_rows
-                ]
-                rec = _row_to_file(row)
-                canonical = extract_canonical_from_raw(
-                    rec, raw_list, allow_record_fallback=False
-                )
-                rel_parts = str(row["rel_path"]).split("/")
-                pkg_fb = rel_parts[0] if len(rel_parts) > 1 else str(row["root_label"])
-                desc, pkg, emb_text = compute_file_summary_columns(
-                    canonical, raw_list, fallback_package=pkg_fb
-                )
-                if fallback_package and not str(pkg or "").strip():
-                    pkg = fallback_package
-                conn.execute(
-                    "UPDATE files SET size_bytes = ?, mtime_ns = ?, bext_json = ?, ixml_json = ?, "
-                    "indexed_at = ?, description = ?, package = ?, embedded_text = ? WHERE id = ?",
-                    (
-                        int(size_bytes),
-                        int(mtime_ns),
-                        bext_json,
-                        ixml_json,
-                        now,
-                        desc,
-                        pkg,
-                        emb_text,
-                        fid,
-                    ),
-                )
-            else:
-                conn.execute(
-                    "UPDATE files SET size_bytes = ?, mtime_ns = ?, bext_json = ?, ixml_json = ?, "
-                    "indexed_at = ? WHERE id = ?",
-                    (int(size_bytes), int(mtime_ns), bext_json, ixml_json, now, fid),
-                )
+            ).fetchall()
+            raw_list = [
+                (str(r["field"]), str(r["value"]), str(r["source"]), int(r["dirty"]))
+                for r in raw_rows
+            ]
+            rec = _row_to_file(row)
+            canonical = extract_canonical_from_raw(
+                rec, raw_list, allow_record_fallback=False
+            )
+            rel_parts = str(row["rel_path"]).split("/")
+            pkg_fb = rel_parts[0] if len(rel_parts) > 1 else str(row["root_label"])
+            desc, pkg, emb_text = compute_file_summary_columns(
+                canonical, raw_list, fallback_package=pkg_fb
+            )
+            if fallback_package and not str(pkg or "").strip():
+                pkg = fallback_package
+            conn.execute(
+                "UPDATE files SET size_bytes = ?, mtime_ns = ?, bext_json = ?, ixml_json = ?, "
+                "indexed_at = ?, description = ?, package = ?, embedded_text = ? WHERE id = ?",
+                (
+                    int(size_bytes),
+                    int(mtime_ns),
+                    bext_json,
+                    ixml_json,
+                    now,
+                    desc,
+                    pkg,
+                    emb_text,
+                    fid,
+                ),
+            )
             conn.execute(
                 "UPDATE waveform_cache SET mtime_ns = ? WHERE file_id = ?",
                 (int(mtime_ns), fid),
