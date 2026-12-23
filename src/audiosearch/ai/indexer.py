@@ -10,13 +10,19 @@ from collections import deque
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 
-from audiosearch.ai.vector_store import LibraryVectorIndex, resolve_profile, vector_dir_for_db
+from audiosearch.ai.vector_store import (
+    CURRENT_VIDEO_AUDIO_DECODE_VERSION,
+    LibraryVectorIndex,
+    resolve_profile,
+    vector_dir_for_db,
+)
+from audiosearch.audioio.video import is_video_ext
 from audiosearch.inference.clap2_encoder import (
     DEFAULT_CLAP2_MODEL,
     SMALL_CLAP2_MODEL,
@@ -30,12 +36,141 @@ from audiosearch.inference.qwen3_encoder import (
     Qwen3TextEncoder,
     Qwen3TextEncoderConfig,
 )
+from audiosearch.library.schema import VIDEO_PROBE_VERSION
 from audiosearch.library.store import FileRecord, LibraryStore
 
 WINDOW_SECONDS = 10.0
 HOP_SECONDS = 5.0
 MAX_WINDOWS_PER_FILE = 24
 MIN_CLAP2_AUDIO_SEC = 0.25
+VIDEO_AUDIO_END_TOLERANCE_SEC = 0.005
+_PROVISIONAL_VIDEO_AUDIO_DECODE_VERSION = max(1, CURRENT_VIDEO_AUDIO_DECODE_VERSION - 1)
+
+
+def _target_video_decode_version(probe_version: int) -> int:
+    """Return decode_version to stamp for a video given its source ``probe_version``.
+
+    Videos whose source row has not yet been re-probed (``probe_version < VIDEO_PROBE_VERSION``)
+    must not be stamped with ``CURRENT_VIDEO_AUDIO_DECODE_VERSION`` so a subsequent rescan
+    that updates ``probe_version`` and ``duration_sec`` always triggers audio re-encoding.
+    """
+    if int(probe_version) >= VIDEO_PROBE_VERSION:
+        return CURRENT_VIDEO_AUDIO_DECODE_VERSION
+    return _PROVISIONAL_VIDEO_AUDIO_DECODE_VERSION
+
+
+def _load_video_probe_versions(
+    store: LibraryStore, records: list[FileRecord]
+) -> dict[int, int]:
+    """Load ``files.probe_version`` for video records (missing column treated as 0)."""
+    video_ids = [rec.id for rec in records if is_video_ext(rec.ext)]
+    if not video_ids:
+        return {}
+    conn_fn = getattr(store, "_conn", None)
+    if not callable(conn_fn):
+        return {fid: 0 for fid in video_ids}
+    conn = conn_fn()
+    cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(files)").fetchall()}
+    if "probe_version" not in cols:
+        return {fid: 0 for fid in video_ids}
+    versions: dict[int, int] = {}
+    for i in range(0, len(video_ids), 500):
+        chunk = video_ids[i : i + 500]
+        placeholders = ",".join("?" for _ in chunk)
+        rows = conn.execute(
+            f"SELECT id, probe_version FROM files WHERE id IN ({placeholders})",
+            chunk,
+        ).fetchall()
+        for r in rows:
+            versions[int(r[0])] = int(r[1] or 0)
+    return versions
+
+
+def _refresh_video_audio_snapshots(
+    store: LibraryStore, records: list[FileRecord]
+) -> tuple[list[FileRecord], dict[int, int]]:
+    """Read video audio metadata and ``probe_version`` atomically from one SQLite snapshot."""
+    video_ids = [rec.id for rec in records if is_video_ext(rec.ext)]
+    if not video_ids:
+        return records, {}
+    conn_fn = getattr(store, "_conn", None)
+    if not callable(conn_fn):
+        return records, {fid: 0 for fid in video_ids}
+    conn = conn_fn()
+    cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(files)").fetchall()}
+    audio_cols = {"mtime_ns", "duration_sec", "sample_rate", "channels"}
+    if not (audio_cols <= cols):
+        return records, _load_video_probe_versions(store, records)
+    probe_expr = "probe_version" if "probe_version" in cols else "0 AS probe_version"
+    snapshots: dict[int, tuple[int, float, int, int, int]] = {}
+    for i in range(0, len(video_ids), 500):
+        chunk = video_ids[i : i + 500]
+        placeholders = ",".join("?" for _ in chunk)
+        rows = conn.execute(
+            f"SELECT id, mtime_ns, duration_sec, sample_rate, channels, {probe_expr} "
+            f"FROM files WHERE id IN ({placeholders})",
+            chunk,
+        ).fetchall()
+        for r in rows:
+            snapshots[int(r[0])] = (
+                int(r[1] or 0),
+                float(r[2] or 0.0),
+                int(r[3] or 0),
+                int(r[4] or 0),
+                int(r[5] or 0),
+            )
+    refreshed: list[FileRecord] = []
+    versions: dict[int, int] = {}
+    for rec in records:
+        if not is_video_ext(rec.ext):
+            refreshed.append(rec)
+            continue
+        snap = snapshots.get(rec.id)
+        if snap is None:
+            versions[rec.id] = 0
+            refreshed.append(rec)
+            continue
+        mtime_ns, dur_sec, sr, ch, pv = snap
+        versions[rec.id] = pv
+        if (rec.mtime_ns, rec.duration_sec, rec.sample_rate, rec.channels) != (
+            mtime_ns,
+            dur_sec,
+            sr,
+            ch,
+        ):
+            refreshed.append(
+                replace(
+                    rec,
+                    mtime_ns=mtime_ns,
+                    duration_sec=dur_sec,
+                    sample_rate=sr,
+                    channels=ch,
+                )
+            )
+        else:
+            refreshed.append(rec)
+    return refreshed, versions
+
+
+def _needs_video_audio_reindex(
+    rec: FileRecord,
+    prev_max_end_sec: float,
+    prev_decode_version: int,
+    *,
+    probe_version: int = VIDEO_PROBE_VERSION,
+) -> bool:
+    """Return True when an already-indexed video's audio windows must be re-encoded."""
+    if not is_video_ext(rec.ext):
+        return False
+    target_decode_version = _target_video_decode_version(probe_version)
+    if prev_decode_version < target_decode_version:
+        return True
+    if rec.duration_sec > 0.0:
+        planned = plan_audio_windows(rec.duration_sec)
+        expected_end = planned[-1][1] if planned else float(rec.duration_sec)
+        if abs(expected_end - float(prev_max_end_sec)) > VIDEO_AUDIO_END_TOLERANCE_SEC + 1e-9:
+            return True
+    return False
 
 
 def _model_repo_dir(cache_root: Path, model_id: str) -> Path:
@@ -617,14 +752,26 @@ class VectorIndexer:
 
             # -- Phase 2: Audio Embeddings (CLAP2-Large/Small BF16) ---------
             if status != "cancelled" and not text_only and total_files > 0:
-                existing_audio = index.indexed_audio_map()
+                existing_audio = index.indexed_audio_coverage_map()
+                audio_records, video_probe_versions = _refresh_video_audio_snapshots(
+                    store, all_records
+                )
                 audio_todo: list[FileRecord] = []
-                for rec in all_records:
+                for rec in audio_records:
                     if rec.sample_rate <= 0 or rec.channels <= 0 or rec.duration_sec <= 0:
                         skipped_audio += 1
                         continue
-                    prev_mtime = existing_audio.get(rec.id)
-                    if prev_mtime is not None and prev_mtime == rec.mtime_ns:
+                    prev = existing_audio.get(rec.id)
+                    if (
+                        prev is not None
+                        and prev[0] == rec.mtime_ns
+                        and not _needs_video_audio_reindex(
+                            rec,
+                            prev[1],
+                            prev[2],
+                            probe_version=video_probe_versions.get(rec.id, 0),
+                        )
+                    ):
                         reused_audio += 1
                     else:
                         audio_todo.append(rec)
@@ -738,6 +885,7 @@ class VectorIndexer:
                                 pending_files: list[tuple[int, int]] = []
                                 pending_spans: list[tuple[int, int, float, float]] = []
                                 pending_items: list[Any] = []
+                                pending_decode_versions: dict[int, int] = {}
                                 last_flush = [time.perf_counter()]
 
                                 def flush_audio() -> bool:
@@ -764,7 +912,10 @@ class VectorIndexer:
                                         last_flush[0] = time.perf_counter()
                                         assert index is not None
                                         index.append_audio_batch(
-                                            pending_files, pending_spans, vecs
+                                            pending_files,
+                                            pending_spans,
+                                            vecs,
+                                            decode_versions=pending_decode_versions,
                                         )
                                     encoded_audio += len(pending_files)
                                     audio_done += len(pending_files)
@@ -772,6 +923,7 @@ class VectorIndexer:
                                     pending_files.clear()
                                     pending_spans.clear()
                                     pending_items.clear()
+                                    pending_decode_versions.clear()
                                     emit(
                                         "audio",
                                         "indexing",
@@ -818,6 +970,12 @@ class VectorIndexer:
                                         failed += 1
                                         continue
                                     pending_files.append((rec.id, rec.mtime_ns))
+                                    if is_video_ext(rec.ext):
+                                        pending_decode_versions[rec.id] = (
+                                            _target_video_decode_version(
+                                                video_probe_versions.get(rec.id, 0)
+                                            )
+                                        )
                                     for (s0, s1), item in zip(wins, items, strict=True):
                                         pending_spans.append((rec.id, rec.mtime_ns, s0, s1))
                                         pending_items.append(item)

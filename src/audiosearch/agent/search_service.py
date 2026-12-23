@@ -2238,26 +2238,29 @@ class WhistleAgentService:
                             if rp:
                                 ex_root_prefixes.append(rp + os.sep)
 
-                for it in raw_layer_items:
+                for orig_idx, it in enumerate(raw_layer_items):
                     if not isinstance(it, dict):
                         try:
                             fid_int = _parse_int_id(it)
                         except (TypeError, ValueError):
-                            cand_items.append({"file_id": it})
+                            cand_items.append({"file_id": it, "input_index": orig_idx})
                             continue
                         if fid_int in ex_fids:
                             continue
                         rec_chk = ex_root_rec_map.get(fid_int)
                         if rec_chk is not None and rec_chk.root_id in ex_roots:
                             continue
-                        cand_items.append({"file_id": fid_int})
+                        cand_items.append({"file_id": fid_int, "input_index": orig_idx})
                         continue
+                    item_with_idx = dict(it)
+                    if item_with_idx.get("input_index") is None:
+                        item_with_idx["input_index"] = orig_idx
                     fid_opt: int | None = None
-                    if it.get("file_id") is not None:
+                    if item_with_idx.get("file_id") is not None:
                         try:
-                            fid_opt = _parse_int_id(it["file_id"])
+                            fid_opt = _parse_int_id(item_with_idx["file_id"])
                         except (TypeError, ValueError):
-                            cand_items.append(it)
+                            cand_items.append(item_with_idx)
                             continue
                     if fid_opt is not None:
                         if fid_opt in ex_fids:
@@ -2266,10 +2269,11 @@ class WhistleAgentService:
                         if rec_chk is not None and rec_chk.root_id in ex_roots:
                             continue
                     elif _path_in_excluded_roots(
-                        it.get("path") or it.get("file_path"), ex_root_prefixes
+                        item_with_idx.get("path") or item_with_idx.get("file_path"),
+                        ex_root_prefixes,
                     ):
                         continue
-                    cand_items.append(it)
+                    cand_items.append(item_with_idx)
             elif str(merged.get("query") or "").strip():
                 l_deadline = min(
                     batch_deadline,

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import sqlite3
 import threading
@@ -17,7 +18,7 @@ from audiosearch.audioio.wav import read_wav_info
 from audiosearch.catalog.embedded import EmbeddedMetadata, read_embedded_metadata
 from audiosearch.library.metadata_fields import EDITABLE_FIELD_KEYS, FIELD_SPEC_MAP
 from audiosearch.library.natural_sort import natural_path_sort_key_with_leaf, natural_sort_key
-from audiosearch.library.schema import ensure_schema, open_connection
+from audiosearch.library.schema import VIDEO_PROBE_VERSION, ensure_schema, open_connection
 from audiosearch.library.store import safe_path_exists
 
 AUDIO_EXTENSIONS = frozenset({".wav", ".aif", ".aiff", ".flac", ".ogg", ".mp3", ".opus"})
@@ -25,10 +26,209 @@ MEDIA_EXTENSIONS = AUDIO_EXTENSIONS | VIDEO_EXTENSIONS
 BATCH_SIZE = 500
 MAX_SCAN_DEPTH = 64
 _PROGRESS_INTERVAL_SEC = 0.15
+_MAX_SKIP_REASONS = 100
+_logger = logging.getLogger(__name__)
 
 
 def _is_case_insensitive_fs() -> bool:
     return os.name == "nt"
+
+
+def _case_fold_1to1(text: str) -> str:
+    """Bijective 1:1 case key avoiding multi-char expansions like 'ß' -> 'ss'."""
+    if text.isascii():
+        return text.lower()
+    out: list[str] = []
+    for ch in text:
+        lo = ch.lower()
+        up = ch.upper()
+        if len(lo) == 1 and len(up) == 1 and up.lower() == lo and lo.upper() == up:
+            out.append(lo)
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+class _ParentScopedCaseIndex:
+    """Lazy per-parent 1:1 case-fold index for Windows case-only rename detection.
+
+    Strictly isolates rename candidates to the exact same ``parent_rel`` so
+    independent Unicode parent directories (e.g. ``U+1C90/x.wav`` vs
+    ``U+10D0/x.wav``) can never cross-match, while avoiding upfront Unicode
+    folding across large libraries.
+    """
+
+    __slots__ = ("_by_parent", "_folded")
+
+    def __init__(self) -> None:
+        self._by_parent: dict[str, str | dict[str, None]] = {}
+        self._folded: dict[str, dict[str, str | list[str]]] = {}
+
+    @classmethod
+    def build(
+        cls,
+        rel_paths: Iterable[str],
+        *,
+        cancel_event: threading.Event | None = None,
+    ) -> _ParentScopedCaseIndex:
+        idx = cls()
+        by_parent = idx._by_parent
+        get = by_parent.get
+        if cancel_event is None:
+            for rp in rel_paths:
+                parent, _, _ = rp.rpartition("/")
+                bucket = get(parent)
+                if bucket is None:
+                    by_parent[parent] = rp
+                elif type(bucket) is dict:
+                    bucket[rp] = None
+                elif bucket != rp:
+                    by_parent[parent] = {bucket: None, rp: None}
+        else:
+            is_set = cancel_event.is_set
+            count = 0
+            for rp in rel_paths:
+                if (count & 4095) == 0 and is_set():
+                    break
+                count += 1
+                parent, _, _ = rp.rpartition("/")
+                bucket = get(parent)
+                if bucket is None:
+                    by_parent[parent] = rp
+                elif type(bucket) is dict:
+                    bucket[rp] = None
+                elif bucket != rp:
+                    by_parent[parent] = {bucket: None, rp: None}
+        return idx
+
+    def add(self, rel_path: str) -> None:
+        parent, _, _ = rel_path.rpartition("/")
+        bucket = self._by_parent.get(parent)
+        if bucket is None:
+            self._by_parent[parent] = rel_path
+        elif type(bucket) is dict:
+            bucket[rel_path] = None
+        elif bucket != rel_path:
+            self._by_parent[parent] = {bucket: None, rel_path: None}
+        self._folded.pop(parent, None)
+
+    def move_many(self, pairs: Iterable[tuple[str, str]]) -> None:
+        """Batch-update renamed ``(old_rel, new_rel)`` paths in O(N) time."""
+        removed_by_parent: dict[str, set[str]] = {}
+        added_by_parent: dict[str, list[str]] = {}
+        for old_rel, new_rel in pairs:
+            if old_rel == new_rel:
+                continue
+            old_parent, _, _ = old_rel.rpartition("/")
+            new_parent, _, _ = new_rel.rpartition("/")
+            removed_by_parent.setdefault(old_parent, set()).add(old_rel)
+            added_by_parent.setdefault(new_parent, []).append(new_rel)
+        for old_parent, rem_set in removed_by_parent.items():
+            bucket = self._by_parent.get(old_parent)
+            if bucket is None:
+                pass
+            elif isinstance(bucket, dict):
+                for old_rel in rem_set:
+                    bucket.pop(old_rel, None)
+                if not bucket:
+                    self._by_parent.pop(old_parent, None)
+                elif len(bucket) == 1:
+                    self._by_parent[old_parent] = next(iter(bucket))
+            elif bucket in rem_set:
+                self._by_parent.pop(old_parent, None)
+            self._folded.pop(old_parent, None)
+        for new_parent, add_list in added_by_parent.items():
+            bucket = self._by_parent.get(new_parent)
+            for rp in add_list:
+                if bucket is None:
+                    bucket = rp
+                    self._by_parent[new_parent] = rp
+                elif isinstance(bucket, dict):
+                    bucket[rp] = None
+                elif bucket != rp:
+                    bucket = {bucket: None, rp: None}
+                    self._by_parent[new_parent] = bucket
+            self._folded.pop(new_parent, None)
+
+    def evict_parent(self, parent_rel: str) -> None:
+        self._folded.pop(parent_rel, None)
+
+    def _get_folded_for_parent(self, parent_rel: str) -> dict[str, str | list[str]] | None:
+        folded = self._folded.get(parent_rel)
+        if folded is not None:
+            return folded
+        bucket = self._by_parent.get(parent_rel)
+        if not bucket:
+            return None
+        prefix_len = len(parent_rel) + 1 if parent_rel else 0
+        if isinstance(bucket, str):
+            leaf = bucket[prefix_len:] if prefix_len else bucket
+            key = leaf.lower() if leaf.isascii() else _case_fold_1to1(leaf)
+            fmap: dict[str, str | list[str]] = {key: bucket}
+            self._folded[parent_rel] = fmap
+            return fmap
+        fmap = {}
+        fget = fmap.get
+        for rp in bucket:
+            leaf = rp[prefix_len:] if prefix_len else rp
+            key = leaf.lower() if leaf.isascii() else _case_fold_1to1(leaf)
+            cur = fget(key)
+            if cur is None:
+                fmap[key] = rp
+            elif isinstance(cur, list):
+                cur.append(rp)
+            else:
+                fmap[key] = [cur, rp]
+        self._folded[parent_rel] = fmap
+        return fmap
+
+    def pick_unique_candidate(
+        self,
+        parent_rel: str,
+        leaf_name: str,
+        rel_path: str,
+        live_table: dict[str, object],
+        current_entry_rels: set[str],
+        claimed_rels: set[str],
+        *,
+        expected_folder_id: int | None = None,
+        check_file_folder_id: bool = False,
+        parent_id_map: dict[str, int | None] | None = None,
+    ) -> str | None:
+        """Pick a unique 1:1 case-only rename source within the exact same parent directory."""
+        fmap = self._get_folded_for_parent(parent_rel)
+        if not fmap:
+            return None
+        key = leaf_name.lower() if leaf_name.isascii() else _case_fold_1to1(leaf_name)
+        hit = fmap.get(key)
+        if hit is None:
+            return None
+        if isinstance(hit, str):
+            if hit == rel_path or hit in current_entry_rels or hit in claimed_rels:
+                return None
+            info = live_table.get(hit)
+            if info is None:
+                return None
+            if check_file_folder_id and info[4] != expected_folder_id:  # type: ignore[index]
+                return None
+            if parent_id_map is not None and parent_id_map.get(hit) != expected_folder_id:
+                return None
+            return hit
+        matched: list[str] = []
+        for cand in hit:
+            if cand == rel_path or cand in current_entry_rels or cand in claimed_rels:
+                continue
+            info = live_table.get(cand)
+            if info is None:
+                continue
+            if check_file_folder_id and info[4] != expected_folder_id:  # type: ignore[index]
+                continue
+            if parent_id_map is not None and parent_id_map.get(cand) != expected_folder_id:
+                continue
+            matched.append(cand)
+        if len(matched) == 1:
+            return matched[0]
+        return None
 
 
 def _safe_is_dir(path: Path) -> bool:
@@ -92,14 +292,14 @@ class _FailureProtectionIndex:
                 protect_all_files = True
                 protect_all_folders = True
             else:
-                prefix_items.add(norm.casefold() if case_insensitive else norm)
+                prefix_items.add(_case_fold_1to1(norm) if case_insensitive else norm)
 
         for raw in failed_rel_paths:
             norm = raw.strip("/")
             if not norm:
                 protect_all_folders = True
             else:
-                exact_items.add(norm.casefold() if case_insensitive else norm)
+                exact_items.add(_case_fold_1to1(norm) if case_insensitive else norm)
 
         all_items = prefix_items | exact_items
         ancestors: set[str] = set()
@@ -131,7 +331,7 @@ class _FailureProtectionIndex:
         norm = rel_path.strip("/")
         if not norm:
             return False
-        rp = norm.casefold() if self.case_insensitive else norm
+        rp = _case_fold_1to1(norm) if self.case_insensitive else norm
         if rp in self.exact_set or rp in self.prefix_set:
             return True
         if not self.prefix_set:
@@ -151,7 +351,7 @@ class _FailureProtectionIndex:
         norm = rel_path.strip("/")
         if not norm:
             return False
-        rp = norm.casefold() if self.case_insensitive else norm
+        rp = _case_fold_1to1(norm) if self.case_insensitive else norm
         if rp in self.all_protected or rp in self.ancestor_set:
             return True
         idx = rp.rfind("/")
@@ -196,6 +396,8 @@ class ScanReport:
     removed: int
     errors: int
     status: str
+    skipped_dirs: int = 0
+    skip_reasons: tuple[str, ...] = ()
 
 
 class LibraryScanner:
@@ -259,16 +461,23 @@ class LibraryScanner:
 
             case_insensitive = _is_case_insensitive_fs()
             existing = _load_existing_files(conn, root_id)
-            existing_by_cf: dict[str, str] = (
-                {rp.casefold(): rp for rp in existing} if case_insensitive else {}
+            existing_ci = (
+                _ParentScopedCaseIndex.build(existing, cancel_event=self._cancel)
+                if case_insensitive
+                else None
             )
-            folders_by_rel = _load_existing_folders(conn, root_id)
-            folders_by_cf: dict[str, str] = (
-                {rp.casefold(): rp for rp in folders_by_rel} if case_insensitive else {}
+            folders_by_rel, folder_parent_by_rel = _load_existing_folders(conn, root_id)
+            folders_ci = (
+                _ParentScopedCaseIndex.build(folders_by_rel, cancel_event=self._cancel)
+                if case_insensitive and not self._cancel.is_set()
+                else None
             )
             seen_rel_paths: set[str] = set()
             failed_prefixes: set[str] = set()
+            protected_prefixes: set[str] = set()
             failed_rel_paths: set[str] = set()
+            skip_reasons: list[str] = []
+            skipped_dirs = 0
             pending_rows: list[_ScannedFile] = []
             pending_case_renames: list[tuple[int, int | None, str, str]] = []
 
@@ -339,6 +548,9 @@ class LibraryScanner:
                     continue
 
                 allowed_exts = MEDIA_EXTENSIONS if self._include_videos else AUDIO_EXTENSIONS
+                current_entry_rels = {
+                    f"{cur_rel}/{entry.name}" if cur_rel else entry.name for entry in entries
+                }
                 subdirs: list[
                     tuple[os.DirEntry[str], str | None, tuple[int, int] | None]
                 ] = []
@@ -352,6 +564,12 @@ class LibraryScanner:
                             continue
                         if entry.is_dir(follow_symlinks=False):
                             if depth + 1 > MAX_SCAN_DEPTH:
+                                protected_prefixes.add(entry_rel)
+                                skipped_dirs += 1
+                                reason = f"超过最大扫描深度({MAX_SCAN_DEPTH}): {entry_rel}"
+                                if len(skip_reasons) < _MAX_SKIP_REASONS:
+                                    skip_reasons.append(reason)
+                                _logger.warning("扫描跳过深层目录（保留既有索引）：%s", reason)
                                 continue
                             sub_real, sub_inode = _canonical_dir_identity(
                                 Path(entry.path), case_insensitive=case_insensitive
@@ -359,6 +577,12 @@ class LibraryScanner:
                             if (sub_real is not None and sub_real in anc_reals) or (
                                 sub_inode is not None and sub_inode in anc_inodes
                             ):
+                                protected_prefixes.add(entry_rel)
+                                skipped_dirs += 1
+                                reason = f"检测到目录环路: {entry_rel}"
+                                if len(skip_reasons) < _MAX_SKIP_REASONS:
+                                    skip_reasons.append(reason)
+                                _logger.warning("扫描跳过环路目录（保留既有索引）：%s", reason)
                                 continue
                             subdirs.append((entry, sub_real, sub_inode))
                         elif entry.is_file(follow_symlinks=False):
@@ -380,13 +604,25 @@ class LibraryScanner:
                 audio_entries.sort(key=lambda e: natural_sort_key(e.name))
                 missing_subs: list[tuple[os.DirEntry[str], str]] = []
                 case_renamed_subs: list[tuple[os.DirEntry[str], str, str, int]] = []
+                claimed_folder_rels: set[str] = set()
                 for sub, _sub_real, _sub_inode in subdirs:
                     sub_rel = f"{cur_rel}/{sub.name}" if cur_rel else sub.name
                     if sub_rel in folders_by_rel:
+                        claimed_folder_rels.add(sub_rel)
                         continue
-                    if case_insensitive:
-                        old_sub_rel = folders_by_cf.get(sub_rel.casefold())
-                        if old_sub_rel is not None and old_sub_rel in folders_by_rel:
+                    if folders_ci is not None:
+                        old_sub_rel = folders_ci.pick_unique_candidate(
+                            cur_rel,
+                            sub.name,
+                            sub_rel,
+                            folders_by_rel,
+                            current_entry_rels,
+                            claimed_folder_rels,
+                            expected_folder_id=cur_folder_id,
+                            parent_id_map=folder_parent_by_rel,
+                        )
+                        if old_sub_rel is not None:
+                            claimed_folder_rels.add(old_sub_rel)
                             case_renamed_subs.append(
                                 (sub, old_sub_rel, sub_rel, folders_by_rel[old_sub_rel])
                             )
@@ -412,6 +648,8 @@ class LibraryScanner:
                             )
                             committed_inserts.append((sub_rel, new_fid))
 
+                    folder_moves: list[tuple[str, str]] = []
+                    file_moves: list[tuple[str, str]] = []
                     for (
                         old_sub_rel,
                         sub_rel,
@@ -422,24 +660,32 @@ class LibraryScanner:
                     ) in committed_renames:
                         if actual_fid == orig_fid:
                             folders_by_rel.pop(old_sub_rel, None)
+                            folder_parent_by_rel.pop(old_sub_rel, None)
+                            folder_moves.append((old_sub_rel, sub_rel))
+                        elif folders_ci is not None:
+                            folders_ci.add(sub_rel)
                         folders_by_rel[sub_rel] = actual_fid
-                        if case_insensitive:
-                            folders_by_cf[sub_rel.casefold()] = sub_rel
+                        folder_parent_by_rel[sub_rel] = cur_folder_id
                         for old_desc_rel, (new_desc_rel, desc_fid) in ren_folders.items():
                             folders_by_rel.pop(old_desc_rel, None)
+                            desc_pid = folder_parent_by_rel.pop(old_desc_rel, None)
                             folders_by_rel[new_desc_rel] = desc_fid
-                            if case_insensitive:
-                                folders_by_cf[new_desc_rel.casefold()] = new_desc_rel
+                            folder_parent_by_rel[new_desc_rel] = desc_pid
+                            folder_moves.append((old_desc_rel, new_desc_rel))
                         for old_file_rel, new_file_rel in ren_files.items():
                             info = existing.pop(old_file_rel, None)
                             if info is not None:
                                 existing[new_file_rel] = info
-                                if case_insensitive:
-                                    existing_by_cf[new_file_rel.casefold()] = new_file_rel
+                                file_moves.append((old_file_rel, new_file_rel))
+                    if folders_ci is not None and folder_moves:
+                        folders_ci.move_many(folder_moves)
+                    if existing_ci is not None and file_moves:
+                        existing_ci.move_many(file_moves)
                     for sub_rel, new_fid in committed_inserts:
                         folders_by_rel[sub_rel] = new_fid
-                        if case_insensitive:
-                            folders_by_cf[sub_rel.casefold()] = sub_rel
+                        folder_parent_by_rel[sub_rel] = cur_folder_id
+                        if folders_ci is not None:
+                            folders_ci.add(sub_rel)
 
                 for sub, sub_real, sub_inode in subdirs:
                     sub_rel = f"{cur_rel}/{sub.name}" if cur_rel else sub.name
@@ -480,9 +726,18 @@ class LibraryScanner:
                     prev = existing.get(rel_path)
                     matched_existing_rel: str | None = rel_path if prev is not None else None
                     case_renamed = False
-                    if prev is None and case_insensitive:
-                        old_rel = existing_by_cf.get(rel_path.casefold())
-                        if old_rel is not None and old_rel in existing:
+                    if prev is None and existing_ci is not None:
+                        old_rel = existing_ci.pick_unique_candidate(
+                            cur_rel,
+                            entry.name,
+                            rel_path,
+                            existing,
+                            current_entry_rels,
+                            seen_rel_paths,
+                            expected_folder_id=cur_folder_id,
+                            check_file_folder_id=True,
+                        )
+                        if old_rel is not None:
                             prev = existing[old_rel]
                             matched_existing_rel = old_rel
                             case_renamed = True
@@ -501,12 +756,18 @@ class LibraryScanner:
                             break
                         continue
 
+                    needs_video_reprobe = (
+                        prev is not None
+                        and Path(entry.name).suffix.lower() in VIDEO_EXTENSIONS
+                        and prev[5] < VIDEO_PROBE_VERSION
+                    )
                     if (
                         prev is not None
                         and prev[1] == st.st_size
                         and prev[2] == st.st_mtime_ns
                         and prev[3] == 1
                         and prev[4] == cur_folder_id
+                        and not needs_video_reprobe
                     ):
                         if case_renamed:
                             pending_case_renames.append(
@@ -525,6 +786,7 @@ class LibraryScanner:
                             size_bytes=st.st_size,
                             mtime_ns=st.st_mtime_ns,
                             existing_id=None if prev is None else prev[0],
+                            invalidate_waveform_cache=needs_video_reprobe,
                         )
                         if record is None:
                             errors += 1
@@ -551,6 +813,10 @@ class LibraryScanner:
                     elif scanned == 1 or (on_progress is not None and scanned % 500 == 0):
                         emit_progress(str(cur_dir), force=(scanned == 1))
 
+                if folders_ci is not None:
+                    folders_ci.evict_parent(cur_rel)
+                if existing_ci is not None:
+                    existing_ci.evict_parent(cur_rel)
                 if on_progress and audio_entries and not root_went_offline:
                     emit_progress(str(cur_dir))
 
@@ -590,10 +856,14 @@ class LibraryScanner:
                     removed=0,
                     errors=errors,
                     status="offline",
+                    skipped_dirs=skipped_dirs,
+                    skip_reasons=tuple(skip_reasons),
                 )
 
             protection = _FailureProtectionIndex.build(
-                failed_prefixes, failed_rel_paths, case_insensitive=case_insensitive
+                failed_prefixes | protected_prefixes,
+                failed_rel_paths,
+                case_insensitive=case_insensitive,
             )
             removed = 0
             if not self._cancel.is_set():
@@ -665,6 +935,8 @@ class LibraryScanner:
                 removed=removed,
                 errors=errors,
                 status=report_status,
+                skipped_dirs=skipped_dirs,
+                skip_reasons=tuple(skip_reasons),
             )
         finally:
             conn.close()
@@ -716,13 +988,16 @@ class _ScannedFile:
     ixml_json: str
     indexed_at: float
     fields: list[tuple[str, str]]
+    probe_version: int = 0
+    invalidate_waveform_cache: bool = False
 
 
 def _load_existing_files(
     conn: sqlite3.Connection, root_id: int
-) -> dict[str, tuple[int, int, int, int, int | None]]:
+) -> dict[str, tuple[int, int, int, int, int | None, int]]:
     rows = conn.execute(
-        "SELECT id, rel_path, size_bytes, mtime_ns, is_available, folder_id FROM files WHERE root_id = ?",
+        "SELECT id, rel_path, size_bytes, mtime_ns, is_available, folder_id, probe_version "
+        "FROM files WHERE root_id = ?",
         (root_id,),
     ).fetchall()
     return {
@@ -732,14 +1007,25 @@ def _load_existing_files(
             int(r["mtime_ns"]),
             int(r["is_available"]),
             None if r["folder_id"] is None else int(r["folder_id"]),
+            int(r["probe_version"] or 0),
         )
         for r in rows
     }
 
 
-def _load_existing_folders(conn: sqlite3.Connection, root_id: int) -> dict[str, int]:
-    rows = conn.execute("SELECT id, rel_path FROM folders WHERE root_id = ?", (root_id,)).fetchall()
-    return {str(r["rel_path"]): int(r["id"]) for r in rows}
+def _load_existing_folders(
+    conn: sqlite3.Connection, root_id: int
+) -> tuple[dict[str, int], dict[str, int | None]]:
+    rows = conn.execute(
+        "SELECT id, parent_id, rel_path FROM folders WHERE root_id = ?", (root_id,)
+    ).fetchall()
+    by_rel: dict[str, int] = {}
+    parent_by_rel: dict[str, int | None] = {}
+    for r in rows:
+        rp = str(r["rel_path"])
+        by_rel[rp] = int(r["id"])
+        parent_by_rel[rp] = None if r["parent_id"] is None else int(r["parent_id"])
+    return by_rel, parent_by_rel
 
 
 def _insert_folder(
@@ -965,6 +1251,7 @@ def _inspect_audio_file(
     size_bytes: int,
     mtime_ns: int,
     existing_id: int | None,
+    invalidate_waveform_cache: bool = False,
 ) -> _ScannedFile | None:
     try:
         return _inspect_audio_file_impl(
@@ -976,6 +1263,7 @@ def _inspect_audio_file(
             size_bytes=size_bytes,
             mtime_ns=mtime_ns,
             existing_id=existing_id,
+            invalidate_waveform_cache=invalidate_waveform_cache,
         )
     except Exception:
         return None
@@ -991,6 +1279,7 @@ def _inspect_audio_file_impl(
     size_bytes: int,
     mtime_ns: int,
     existing_id: int | None,
+    invalidate_waveform_cache: bool = False,
 ) -> _ScannedFile | None:
     duration_sec = 0.0
     sample_rate = 0
@@ -1041,6 +1330,8 @@ def _inspect_audio_file_impl(
             ixml_json=json.dumps(ixml_dict, ensure_ascii=False),
             indexed_at=time.time(),
             fields=fields,
+            probe_version=VIDEO_PROBE_VERSION,
+            invalidate_waveform_cache=invalidate_waveform_cache,
         )
 
     try:
@@ -1285,9 +1576,10 @@ def _flush_batch(conn: sqlite3.Connection, rows: list[_ScannedFile]) -> None:
                         root_id, folder_id, rel_path, filename, filename_nat, rel_path_nat,
                         ext, size_bytes, mtime_ns,
                         duration_sec, sample_rate, channels, bit_depth, package, description,
-                        embedded_text, bext_json, ixml_json, is_available, indexed_at
+                        embedded_text, bext_json, ixml_json, is_available, indexed_at,
+                        probe_version
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
                     ON CONFLICT(root_id, rel_path) DO UPDATE SET
                         folder_id = excluded.folder_id,
                         filename = excluded.filename,
@@ -1306,7 +1598,8 @@ def _flush_batch(conn: sqlite3.Connection, rows: list[_ScannedFile]) -> None:
                         bext_json = excluded.bext_json,
                         ixml_json = excluded.ixml_json,
                         is_available = 1,
-                        indexed_at = excluded.indexed_at
+                        indexed_at = excluded.indexed_at,
+                        probe_version = excluded.probe_version
                     RETURNING id
                     """,
                     (
@@ -1329,6 +1622,7 @@ def _flush_batch(conn: sqlite3.Connection, rows: list[_ScannedFile]) -> None:
                         item.bext_json,
                         item.ixml_json,
                         item.indexed_at,
+                        item.probe_version,
                     ),
                 ).fetchone()
                 assert row is not None
@@ -1367,7 +1661,7 @@ def _flush_batch(conn: sqlite3.Connection, rows: list[_ScannedFile]) -> None:
                         rel_path_nat = ?, ext = ?, size_bytes = ?, mtime_ns = ?,
                         duration_sec = ?, sample_rate = ?, channels = ?, bit_depth = ?,
                         package = ?, description = ?, embedded_text = ?, bext_json = ?,
-                        ixml_json = ?, is_available = 1, indexed_at = ?
+                        ixml_json = ?, is_available = 1, indexed_at = ?, probe_version = ?
                     WHERE id = ?
                     """,
                     (
@@ -1389,9 +1683,13 @@ def _flush_batch(conn: sqlite3.Connection, rows: list[_ScannedFile]) -> None:
                         item.bext_json,
                         item.ixml_json,
                         item.indexed_at,
+                        item.probe_version,
                         file_id,
                     ),
                 )
+                if item.invalidate_waveform_cache:
+                    conn.execute("DELETE FROM waveform_cache WHERE file_id = ?", (file_id,))
+                    conn.execute("DELETE FROM waveform_thumbs WHERE file_id = ?", (file_id,))
 
             conn.execute(
                 "DELETE FROM metadata_fields WHERE file_id = ? AND source = 'embedded' AND dirty = 0",

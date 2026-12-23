@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import threading
 import time
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 from PySide6.QtCore import Qt, Signal, Slot
@@ -42,9 +44,10 @@ from audiosearch.library.metadata_writer import (
     WriteBackPreview,
     build_write_back_preview,
     execute_write_back,
+    is_write_batch_recoverable,
     undo_write_batch,
 )
-from audiosearch.library.store import LibraryStore
+from audiosearch.library.store import LibraryStore, safe_path_exists
 from audiosearch.library.ucs import UcsEntry, parse_ucs_filename, search_ucs, validate_cat_id
 
 
@@ -649,12 +652,15 @@ class WriteBackDialog(QDialog):
             id_item = QTableWidgetItem(b.batch_id)
             id_item.setData(Qt.ItemDataRole.UserRole, b)
             t_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(b.created_at))
+            status_text = (
+                "中断（可撤销）"
+                if b.status == "pending" and is_write_batch_recoverable(b)
+                else status_map.get(b.status, b.status)
+            )
             self.batches_table.setItem(b_idx, 0, id_item)
             self.batches_table.setItem(b_idx, 1, QTableWidgetItem(t_str))
             self.batches_table.setItem(b_idx, 2, QTableWidgetItem(f"{b.file_count:,}"))
-            self.batches_table.setItem(
-                b_idx, 3, QTableWidgetItem(status_map.get(b.status, b.status))
-            )
+            self.batches_table.setItem(b_idx, 3, QTableWidgetItem(status_text))
 
     def _apply_preview(self, preview: WriteBackPreview) -> None:
         self._preview = preview
@@ -786,28 +792,89 @@ class WriteBackDialog(QDialog):
                 pass
 
         def _work() -> None:
+            res: Any = None
+            err: str | None = None
             try:
                 res = execute_write_back(
                     self.store,
                     ids_copy,
                     on_progress=_emit_progress,
                 )
+            except Exception as exc:
+                err = str(exc)
+            finally:
+                self.store.close_current_thread()
+            if err is not None:
+                try:
+                    self._writeFailSig.emit(err)
+                except RuntimeError:
+                    pass
+            else:
                 try:
                     self._writeDoneSig.emit(res)
                 except RuntimeError:
                     pass
-            except Exception as exc:
-                try:
-                    self._writeFailSig.emit(str(exc))
-                except RuntimeError:
-                    pass
-            finally:
-                self.store.close_current_thread()
 
         th = threading.Thread(target=_work, name="WhistleWriteBack", daemon=True)
         self._worker_thread = th
         self._register_thread(th)
         th.start()
+
+    @staticmethod
+    def _resolve_batch_file_ids(batch: Any) -> list[int]:
+        backup_dir_raw = str(getattr(batch, "backup_dir", "") or "").strip()
+        if not backup_dir_raw:
+            return []
+        batch_dir = Path(backup_dir_raw)
+        manifest_path = batch_dir / "manifest.json"
+        if not safe_path_exists(manifest_path):
+            return []
+        try:
+            data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except Exception:
+            return []
+        if not isinstance(data, dict):
+            return []
+        entries = data.get("entries")
+        if not isinstance(entries, list):
+            return []
+        file_ids: list[int] = []
+        reverted_ids: set[int] = set()
+        for entry in entries:
+            if not isinstance(entry, dict) or "file_id" not in entry:
+                return []
+            try:
+                fid = int(entry["file_id"])
+            except (TypeError, ValueError):
+                return []
+            if entry.get("reverted"):
+                reverted_ids.add(fid)
+            else:
+                file_ids.append(fid)
+        try:
+            for child in batch_dir.iterdir():
+                if (
+                    child.name == "manifest.json"
+                    or child.name.startswith(".")
+                    or child.suffix.lower() != ".json"
+                    or not child.stem.isdigit()
+                ):
+                    continue
+                try:
+                    rec = json.loads(child.read_text(encoding="utf-8"))
+                except Exception:
+                    return []
+                if not isinstance(rec, dict) or "file_id" not in rec:
+                    return []
+                try:
+                    fid = int(rec["file_id"])
+                except (TypeError, ValueError):
+                    return []
+                if fid not in reverted_ids:
+                    file_ids.append(fid)
+        except OSError:
+            return []
+        return list(dict.fromkeys(file_ids))
 
     def _on_undo_selected(self) -> None:
         if self._is_operation_running():
@@ -822,11 +889,11 @@ class WriteBackDialog(QDialog):
             return
         item = self.batches_table.item(row, 0)
         batch = item.data(Qt.ItemDataRole.UserRole) if item is not None else None
-        if batch is None or batch.status not in ("committed", "partial_reverted"):
-            QMessageBox.information(self, "撤销批次", "所选批次已撤销或不可撤销。")
+        if batch is None or not is_write_batch_recoverable(batch):
+            QMessageBox.information(self, "撤销批次", "所选批次已撤销、正在写入或不可撤销。")
             return
         if self._before_disk_write is not None:
-            self._before_disk_write([])
+            self._before_disk_write(self._resolve_batch_file_ids(batch))
         self._set_busy(True, total=max(1, batch.file_count))
         self.status_label.setText(f"正在撤销批次 {batch.batch_id}…")
 
@@ -837,23 +904,28 @@ class WriteBackDialog(QDialog):
                 pass
 
         def _work() -> None:
+            res: Any = None
+            err: str | None = None
             try:
                 res = undo_write_batch(
                     self.store,
                     batch.batch_id,
                     on_progress=_emit_progress,
                 )
+            except Exception as exc:
+                err = str(exc)
+            finally:
+                self.store.close_current_thread()
+            if err is not None:
+                try:
+                    self._undoFailSig.emit(err)
+                except RuntimeError:
+                    pass
+            else:
                 try:
                     self._undoDoneSig.emit(res)
                 except RuntimeError:
                     pass
-            except Exception as exc:
-                try:
-                    self._undoFailSig.emit(str(exc))
-                except RuntimeError:
-                    pass
-            finally:
-                self.store.close_current_thread()
 
         th = threading.Thread(target=_work, name="WhistleUndoWriteBack", daemon=True)
         self._worker_thread = th
@@ -868,9 +940,18 @@ class WriteBackDialog(QDialog):
         self.progress_bar.setValue(idx)
         self.status_label.setText(f"处理中 ({idx}/{total})：{filename}")
 
+    def _finish_worker(self) -> None:
+        th = self._worker_thread
+        if th is not None and th is not threading.current_thread():
+            if th.is_alive():
+                th.join(timeout=1.0)
+            if not th.is_alive():
+                self._worker_thread = None
+        self._op_running = False
+
     @Slot(object)
     def _on_write_done(self, res: Any) -> None:
-        self._op_running = False
+        self._finish_worker()
         if self._closed:
             return
         self._set_busy(False)
@@ -885,7 +966,7 @@ class WriteBackDialog(QDialog):
 
     @Slot(str)
     def _on_write_failed(self, msg: str) -> None:
-        self._op_running = False
+        self._finish_worker()
         if self._closed:
             return
         self._set_busy(False)
@@ -893,11 +974,16 @@ class WriteBackDialog(QDialog):
 
     @Slot(object)
     def _on_undo_done(self, res: Any) -> None:
-        self._op_running = False
+        self._finish_worker()
         if self._closed:
             return
         self._set_busy(False)
         msg = f"批次 {res.batch_id} 已撤销：恢复 {len(res.restored):,} 条"
+        conflict_count = sum(
+            1 for o in res.restored if "保留后续编辑字段" in str(getattr(o, "message", ""))
+        )
+        if conflict_count:
+            msg += f"（{conflict_count:,} 条保留了后续编辑冲突字段）"
         if res.failed:
             msg += f"，失败 {len(res.failed):,} 条"
         self.status_label.setText(msg)
@@ -906,7 +992,7 @@ class WriteBackDialog(QDialog):
 
     @Slot(str)
     def _on_undo_failed(self, msg: str) -> None:
-        self._op_running = False
+        self._finish_worker()
         if self._closed:
             return
         self._set_busy(False)

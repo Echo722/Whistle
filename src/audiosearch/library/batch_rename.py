@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from audiosearch.library.schema import open_connection
 from audiosearch.library.store import FileRecord, LibraryStore, safe_path_exists
 
 RENAME_PRESETS: tuple[tuple[str, str], ...] = (
@@ -241,6 +242,36 @@ def _write_manifest_atomic(manifest_path: Path, data: dict[str, Any]) -> None:
     except Exception:
         tmp.unlink(missing_ok=True)
         raise
+
+
+def _ensure_no_dangling_tx(store: LibraryStore) -> None:
+    """Ensure the store's active thread connection has no dangling uncommitted transaction."""
+    try:
+        conn = store._conn()
+        if conn.in_transaction:
+            conn.rollback()
+    except Exception:
+        pass
+
+
+def _read_persisted_rename_batch_status(db_path: Path, batch_id: str) -> str | None:
+    """Inspect persisted ``rename_batches.status`` via an independent read-only connection."""
+    ro_conn = open_connection(db_path, read_only=True)
+    try:
+        row = ro_conn.execute(
+            "SELECT status FROM rename_batches WHERE batch_id = ?",
+            (batch_id,),
+        ).fetchone()
+        return None if row is None else str(row["status"])
+    finally:
+        ro_conn.close()
+
+
+def _manifest_file_exists(manifest_path: Path) -> bool:
+    try:
+        return safe_path_exists(manifest_path) and manifest_path.is_file()
+    except OSError:
+        return False
 
 
 def build_rename_preview(
@@ -570,23 +601,6 @@ def execute_batch_rename(
         status="pending",
     )
 
-    rename_pairs = [(x.old_path, x.new_path) for x in ready]
-    try:
-        _two_phase_rename(rename_pairs)
-    except Exception as exc:
-        store.update_rename_batch_status(batch_id, "failed", file_count=0)
-        return RenameBatchResult(
-            batch_id=batch_id,
-            status="failed",
-            manifest_path=str(manifest_path),
-            renamed=(),
-            failed=tuple(
-                RenameOutcome(x.file_id, x.old_filename, x.new_filename, False, str(exc))
-                for x in ready
-            ),
-            skipped=skipped,
-        )
-
     manifest_data = {
         "batch_id": batch_id,
         "created_at": time.time(),
@@ -605,17 +619,10 @@ def execute_batch_rename(
         ],
     }
 
+    # Persist the rename plan before touching any audio files on disk.
     try:
         _write_manifest_atomic(manifest_path, manifest_data)
-        store.apply_file_renames_db([(x.file_id, x.new_rel_path, x.new_filename) for x in ready])
-        store.update_rename_batch_status(batch_id, "committed", file_count=len(ready))
     except Exception as exc:
-        rollback_note = ""
-        try:
-            _two_phase_rename([(new_p, old_p) for old_p, new_p in rename_pairs])
-            manifest_path.unlink(missing_ok=True)
-        except Exception as rb_exc:
-            rollback_note = f"（磁盘回滚失败：{rb_exc}）"
         try:
             store.update_rename_batch_status(batch_id, "failed", file_count=0)
         except Exception:
@@ -623,7 +630,87 @@ def execute_batch_rename(
         return RenameBatchResult(
             batch_id=batch_id,
             status="failed",
-            manifest_path=str(manifest_path),
+            manifest_path="",
+            renamed=(),
+            failed=tuple(
+                RenameOutcome(
+                    x.file_id,
+                    x.old_filename,
+                    x.new_filename,
+                    False,
+                    f"写入改名恢复清单失败，未改动任何文件：{exc}",
+                )
+                for x in ready
+            ),
+            skipped=skipped,
+        )
+
+    rename_pairs = [(x.old_path, x.new_path) for x in ready]
+    try:
+        _two_phase_rename(rename_pairs)
+    except Exception as exc:
+        if all(safe_path_exists(old_p) for old_p, _new_p in rename_pairs):
+            manifest_path.unlink(missing_ok=True)
+        try:
+            store.update_rename_batch_status(batch_id, "failed", file_count=0)
+        except Exception:
+            pass
+        return RenameBatchResult(
+            batch_id=batch_id,
+            status="failed",
+            manifest_path=str(manifest_path) if _manifest_file_exists(manifest_path) else "",
+            renamed=(),
+            failed=tuple(
+                RenameOutcome(x.file_id, x.old_filename, x.new_filename, False, str(exc))
+                for x in ready
+            ),
+            skipped=skipped,
+        )
+
+    try:
+        with store.transaction():
+            store.apply_file_renames_db(
+                [(x.file_id, x.new_rel_path, x.new_filename) for x in ready]
+            )
+            store.update_rename_batch_status(batch_id, "committed", file_count=len(ready))
+    except Exception as exc:
+        _ensure_no_dangling_tx(store)
+        committed_in_db = False
+        try:
+            committed_in_db = (
+                _read_persisted_rename_batch_status(store.db_path, batch_id) == "committed"
+            )
+        except Exception:
+            committed_in_db = False
+        if committed_in_db:
+            return RenameBatchResult(
+                batch_id=batch_id,
+                status="committed",
+                manifest_path=str(manifest_path) if _manifest_file_exists(manifest_path) else "",
+                renamed=tuple(
+                    RenameOutcome(x.file_id, x.old_filename, x.new_filename, True, "改名成功")
+                    for x in ready
+                ),
+                failed=(),
+                skipped=skipped,
+            )
+        rollback_note = ""
+        try:
+            _two_phase_rename([(new_p, old_p) for old_p, new_p in rename_pairs])
+            manifest_path.unlink(missing_ok=True)
+        except Exception as rb_exc:
+            if _manifest_file_exists(manifest_path):
+                rollback_note = f"（磁盘回滚失败，已保留恢复清单：{rb_exc}）"
+            else:
+                rollback_note = f"（磁盘回滚失败，恢复清单未写入或不存在：{rb_exc}）"
+        try:
+            store.update_rename_batch_status(batch_id, "failed", file_count=0)
+        except Exception:
+            pass
+        return RenameBatchResult(
+            batch_id=batch_id,
+            status="failed",
+            manifest_path=str(manifest_path) if _manifest_file_exists(manifest_path) else "",
             renamed=(),
             failed=tuple(
                 RenameOutcome(
@@ -725,20 +812,30 @@ def undo_rename_batch(store: LibraryStore, batch_id: str) -> UndoRenameResult:
     rename_pairs = [(cur_p, old_p) for _r, cur_p, old_p, _or, _of, _nf in plan]
     _two_phase_rename(rename_pairs)
     try:
-        store.apply_file_renames_db(
-            [
-                (rec.id, old_rel_path, old_filename)
-                for rec, _c, _o, old_rel_path, old_filename, _nf in plan
-            ]
-        )
-        store.update_rename_batch_status(batch_id, "reverted")
+        with store.transaction():
+            store.apply_file_renames_db(
+                [
+                    (rec.id, old_rel_path, old_filename)
+                    for rec, _c, _o, old_rel_path, old_filename, _nf in plan
+                ]
+            )
+            store.update_rename_batch_status(batch_id, "reverted")
     except Exception as exc:
+        _ensure_no_dangling_tx(store)
+        reverted_in_db = False
         try:
-            _two_phase_rename([(dst, src) for src, dst in rename_pairs])
-        except Exception as rb_exc:
-            raise RuntimeError(
-                f"撤销改名更新数据库失败且磁盘回滚失败（{rb_exc}）：{exc}"
-            ) from exc
+            reverted_in_db = (
+                _read_persisted_rename_batch_status(store.db_path, batch_id) == "reverted"
+            )
+        except Exception:
+            reverted_in_db = False
+        if not reverted_in_db:
+            try:
+                _two_phase_rename([(dst, src) for src, dst in rename_pairs])
+            except Exception as rb_exc:
+                raise RuntimeError(
+                    f"撤销改名更新数据库失败且磁盘回滚失败（{rb_exc}）：{exc}"
+                ) from exc
         raise
 
     return UndoRenameResult(

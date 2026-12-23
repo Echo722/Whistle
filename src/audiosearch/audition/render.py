@@ -16,9 +16,49 @@ from audiosearch.audioio.decode import open_audio_file
 from audiosearch.audition.stream import FractionalResampler
 
 RENDER_DIR_NAME = "renders"
+_MAX_TARGET_NAME_CHARS = 240
 _HIGH_BIT_SUBTYPES = frozenset(
     {"PCM_24", "PCM_32", "FLOAT", "DOUBLE", "INT24", "INT32", "FLOAT32", "FLOAT64"}
 )
+
+
+def _utf16_code_units(text: str) -> int:
+    """Return UTF-16 code-unit length (NTFS filename component length metric)."""
+    return sum(2 if ord(ch) > 0xFFFF else 1 for ch in text)
+
+
+def _truncate_utf16(text: str, max_units: int) -> str:
+    """Truncate ``text`` at whole code-point boundaries within ``max_units`` UTF-16 units."""
+    if max_units <= 0 or not text:
+        return ""
+    used = 0
+    chars: list[str] = []
+    for ch in text:
+        cost = 2 if ord(ch) > 0xFFFF else 1
+        if used + cost > max_units:
+            break
+        chars.append(ch)
+        used += cost
+    return "".join(chars)
+
+
+def _fit_target_filename(stem: str, suffix_tail: str) -> str:
+    """Trim ``stem`` so ``stem + suffix_tail`` stays safely under filesystem limits."""
+    suffix_units = _utf16_code_units(suffix_tail)
+    max_stem_units = max(1, _MAX_TARGET_NAME_CHARS - suffix_units)
+    if _utf16_code_units(stem) > max_stem_units:
+        fitted = _truncate_utf16(stem, max_stem_units).rstrip(" .")
+    else:
+        fitted = stem
+    if not fitted:
+        fitted = _truncate_utf16("clip", max_stem_units) or "c"
+    if os.name != "nt":
+        suffix_bytes = len(suffix_tail.encode("utf-8", errors="surrogateescape"))
+        budget = max(1, _MAX_TARGET_NAME_CHARS - suffix_bytes)
+        while fitted and len(fitted.encode("utf-8", errors="surrogateescape")) > budget:
+            fitted = fitted[:-1]
+        fitted = fitted.rstrip(" .") or (_truncate_utf16("clip", budget) or "c")
+    return f"{fitted}{suffix_tail}"
 
 
 def render_range(
@@ -132,8 +172,9 @@ def render_range(
         f"{resolved_src}|{mtime_ns}".encode("utf-8", errors="surrogateescape"),
         digest_size=4,
     ).hexdigest()
-    target = out_dir / f"{source.stem}_{src_hash}_{start_ms}-{end_ms}{tone_suffix}{fade_suffix}.wav"
-    tmp_path = out_dir / f".{target.stem}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp.wav"
+    suffix_tail = f"_{src_hash}_{start_ms}-{end_ms}{tone_suffix}{fade_suffix}.wav"
+    target = out_dir / _fit_target_filename(source.stem, suffix_tail)
+    tmp_path = out_dir / f".w_{os.getpid()}_{uuid.uuid4().hex[:8]}.tmp.wav"
     try:
         sf.write(str(tmp_path), block, sr, subtype=subtype, format="WAV")
         for attempt in range(5):

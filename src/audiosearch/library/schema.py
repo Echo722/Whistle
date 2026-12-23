@@ -15,6 +15,9 @@ from audiosearch.library.natural_sort import (
 )
 
 SCHEMA_USER_VERSION = 7
+VIDEO_PROBE_VERSION = 2
+VIDEO_CACHE_MIGRATION_KEY = "video_cache_migrated_v2"
+_VIDEO_EXT_NAMES: tuple[str, ...] = ("mp4", "mov", "mkv", "webm", "avi", "m4v")
 SYNC_NAT_BACKFILL_MAX_ROWS = 50_000
 
 SCHEMA_SQL = """
@@ -63,6 +66,7 @@ CREATE TABLE IF NOT EXISTS files (
     ixml_json TEXT NOT NULL DEFAULT '{}',
     is_available INTEGER NOT NULL DEFAULT 1,
     indexed_at REAL NOT NULL DEFAULT 0.0,
+    probe_version INTEGER NOT NULL DEFAULT 0,
     UNIQUE(root_id, rel_path)
 );
 
@@ -207,6 +211,11 @@ CREATE TABLE IF NOT EXISTS duplicate_members (
     PRIMARY KEY(group_id, file_id)
 );
 
+CREATE TABLE IF NOT EXISTS schema_migrations (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_folders_root_parent ON folders(root_id, parent_id);
 CREATE INDEX IF NOT EXISTS idx_folders_parent ON folders(parent_id);
 CREATE INDEX IF NOT EXISTS idx_files_root_folder ON files(root_id, folder_id);
@@ -332,6 +341,62 @@ def _rebuild_files_fts_atomic(conn: sqlite3.Connection) -> None:
             except sqlite3.Error:
                 pass
         else:
+            conn.rollback()
+        raise
+
+
+def _migrate_video_cache_atomic(
+    conn: sqlite3.Connection, *, has_probe_col: bool = False
+) -> None:
+    """Atomically add ``probe_version``, purge video waveform caches, and mark done."""
+    del has_probe_col  # Always re-check schema & migration flag under BEGIN IMMEDIATE.
+    if conn.in_transaction:
+        conn.commit()
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        mig_row = conn.execute(
+            "SELECT value FROM schema_migrations WHERE key = ?",
+            (VIDEO_CACHE_MIGRATION_KEY,),
+        ).fetchone()
+        video_cache_migrated = mig_row is not None and str(mig_row[0]) == "1"
+        live_cols = {
+            str(r[1]) for r in conn.execute("PRAGMA table_info(files)").fetchall()
+        }
+        has_col = "probe_version" in live_cols
+        if has_col and video_cache_migrated:
+            conn.rollback()
+            return
+        if not has_col:
+            conn.execute(
+                "ALTER TABLE files ADD COLUMN probe_version INTEGER NOT NULL DEFAULT 0"
+            )
+        placeholders = ",".join("?" for _ in _VIDEO_EXT_NAMES)
+        video_ids = [
+            int(r[0])
+            for r in conn.execute(
+                f"SELECT id FROM files WHERE ext COLLATE NOCASE IN ({placeholders})",
+                _VIDEO_EXT_NAMES,
+            ).fetchall()
+        ]
+        for i in range(0, len(video_ids), 500):
+            chunk = video_ids[i : i + 500]
+            c_ph = ",".join("?" for _ in chunk)
+            conn.execute(
+                f"DELETE FROM waveform_cache WHERE file_id IN ({c_ph})",
+                chunk,
+            )
+            conn.execute(
+                f"DELETE FROM waveform_thumbs WHERE file_id IN ({c_ph})",
+                chunk,
+            )
+        conn.execute(
+            "INSERT INTO schema_migrations(key, value) VALUES (?, '1') "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (VIDEO_CACHE_MIGRATION_KEY,),
+        )
+        conn.commit()
+    except BaseException:
+        if conn.in_transaction:
             conn.rollback()
         raise
 
@@ -465,6 +530,14 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE files ADD COLUMN filename_nat TEXT NOT NULL DEFAULT ''")
     if "rel_path_nat" not in file_cols:
         conn.execute("ALTER TABLE files ADD COLUMN rel_path_nat TEXT NOT NULL DEFAULT ''")
+    has_probe_col = "probe_version" in file_cols
+    mig_row = conn.execute(
+        "SELECT value FROM schema_migrations WHERE key = ?",
+        (VIDEO_CACHE_MIGRATION_KEY,),
+    ).fetchone()
+    video_cache_migrated = mig_row is not None and str(mig_row[0]) == "1"
+    if not has_probe_col or not video_cache_migrated:
+        _migrate_video_cache_atomic(conn, has_probe_col=has_probe_col)
 
     conn.execute(
         """

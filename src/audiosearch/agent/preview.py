@@ -998,6 +998,12 @@ def render_audition_strip(
     ]
 
     for idx, spec in enumerate(items):
+        orig_idx = idx
+        if isinstance(spec, dict) and spec.get("input_index") is not None:
+            try:
+                orig_idx = _parse_int_id(spec["input_index"], "input_index")
+            except (TypeError, ValueError):
+                orig_idx = idx
         fid: int | None = None
         raw_path: Any = None
         meta: dict[str, Any] = {}
@@ -1083,7 +1089,7 @@ def render_audition_strip(
             slot_entry = {
                 "slot_number": slot_num,
                 "candidate_id": cand_id,
-                "input_index": idx,
+                "input_index": orig_idx,
                 "status": "ok",
                 **meta,
                 "strip_start_sec": strip_s0,
@@ -1098,8 +1104,8 @@ def render_audition_strip(
             )
         except Exception as exc:
             err_entry = {
-                "index": idx,
-                "input_index": idx,
+                "index": orig_idx,
+                "input_index": orig_idx,
                 "status": "error",
                 **meta,
                 "file_id": fid,

@@ -104,6 +104,7 @@ class AuditionController(QObject):
         """Switch audio output endpoint live and update target sample rate."""
         requested = str(device_name or "").strip()
         self.stop()
+        self._player.wait_for_workers(timeout=2.0)
         self._sink.close()
         if refresh_portaudio:
             try:
@@ -160,14 +161,27 @@ class AuditionController(QObject):
         return self._player.preserve_pitch
 
     @property
+    def is_loading(self) -> bool:
+        return self._player.is_loading
+
+    @property
+    def is_paused_while_loading(self) -> bool:
+        return self._player.is_paused_while_loading
+
+    @property
     def can_resume_buffered(self) -> bool:
-        return self._player.state == "paused" and self._player.has_buffered_audio
+        return self._player.state == "paused" and (
+            self._player.has_buffered_audio or self._player.is_paused_while_loading
+        )
 
     def device_available(self) -> bool:
         return self._sink.available()
 
+    def wait_for_all_workers(self, timeout: float = 3.0) -> bool:
+        return self._player.wait_for_all_workers(timeout=timeout)
+
     def wait_for_paths(
-        self, paths: Iterable[Path | str], timeout: float = 2.0
+        self, paths: Iterable[Path | str] | None, timeout: float = 3.0
     ) -> bool:
         return self._player.wait_for_paths(paths, timeout=timeout)
 

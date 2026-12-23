@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
 import math
 import os
 import sqlite3
@@ -160,6 +161,74 @@ from audiosearch.library.store import (
 from audiosearch.library.ucs import parse_ucs_filename
 
 OVERVIEW_POINTS = 2048
+_DISK_WRITE_WAIT_TIMEOUT_SEC = 3.0
+_AI_INDEX_OPEN_TIMEOUT_MS = 200
+_AI_INDEX_RETRY_COOLDOWN_SEC = 1.5
+logger = logging.getLogger(__name__)
+
+
+def _classify_ai_index_error(exc: BaseException) -> tuple[str, str]:
+    """Classify AI vector index open/access failures without blaming missing deps."""
+    if isinstance(exc, ImportError):
+        return ("missing_deps", str(exc))
+    if isinstance(exc, PermissionError):
+        return ("readonly", str(exc))
+    if isinstance(exc, sqlite3.OperationalError):
+        code = getattr(exc, "sqlite_errorcode", None)
+        msg = str(exc).lower()
+        if (
+            (code is not None and (code & 0xFF) in (5, 6))
+            or "locked" in msg
+            or "busy" in msg
+        ):
+            return ("locked", str(exc))
+        if "readonly" in msg or "read-only" in msg:
+            return ("readonly", str(exc))
+        return ("unavailable", str(exc))
+    if isinstance(exc, (TimeoutError, BlockingIOError)):
+        return ("locked", str(exc))
+    return ("unavailable", str(exc))
+
+
+def _ai_index_status_text(err_kind: str | None) -> tuple[str, str]:
+    if err_kind == "locked":
+        return (
+            "AI 索引: 暂时被占用",
+            "AI 向量索引正被其他进程或连接独占，待释放后自动恢复。",
+        )
+    if err_kind == "readonly":
+        return (
+            "AI 索引: 只读",
+            "AI 向量索引当前只读，暂无法写入或清理。",
+        )
+    if err_kind == "unavailable":
+        return (
+            "AI 索引: 暂时不可用",
+            "AI 向量索引暂时无法打开或读写，请稍后重试。",
+        )
+    return ("AI 索引: 依赖未安装", "")
+
+
+def _ai_index_cleanup_warning(
+    err_kind: str | None, *, read_only: bool = False
+) -> str | None:
+    if read_only or err_kind == "readonly":
+        return "已移除根目录；AI 向量索引当前只读，残留向量待恢复可写后清理"
+    if err_kind == "locked":
+        return "已移除根目录；AI 向量索引正被占用，残留向量待释放后清理"
+    if err_kind == "unavailable":
+        return "已移除根目录；AI 向量索引暂时不可用，残留向量待后续清理"
+    return None
+
+
+def _ai_index_idle_banner_unavailable(err_kind: str | None) -> str:
+    if err_kind == "locked":
+        return "AI 向量索引正被其他进程占用，待释放后可继续 AI 检索"
+    if err_kind == "readonly":
+        return "AI 向量索引当前只读，待恢复可写后可更新索引"
+    if err_kind == "unavailable":
+        return "AI 向量索引暂时不可用，请稍后重试"
+    return "当前环境未启用 AI 检索依赖（ai extra）"
 
 
 def _strip_one_shot_cli_args(argv: list[str]) -> list[str]:
@@ -1708,6 +1777,11 @@ class BrowserWindow(QMainWindow):
         self._ai_index = ai_index
         self._ai_engine = ai_engine
         self._ai_init_lock = threading.Lock()
+        self._ai_index_error_kind: str | None = None
+        self._ai_index_error_detail: str = ""
+        self._ai_index_retry_after: float = 0.0
+        self._pending_ai_deactivate_ids: set[int] = set()
+        self._ai_prune_retry_after: float = 0.0
         self._ai_owns_index = ai_index is None
         self._ai_owns_engine = ai_engine is None
         self._ai_mode = False
@@ -3065,6 +3139,7 @@ class BrowserWindow(QMainWindow):
                     row_rec = self.table_model.record_at(row)
                     is_playing = (
                         self.audition.state == "playing"
+                        or getattr(self.audition, "is_loading", False)
                         or self._silent_video_state == "playing"
                     )
                     if (
@@ -4145,8 +4220,10 @@ class BrowserWindow(QMainWindow):
             "paused",
             "finished",
         ):
-            if self.audition.state == "playing" or getattr(
-                self.audition, "can_resume_buffered", True
+            if (
+                self.audition.state == "playing"
+                or getattr(self.audition, "is_loading", False)
+                or getattr(self.audition, "can_resume_buffered", True)
             ):
                 self.audition.toggle_pause_resume()
                 return
@@ -5276,10 +5353,36 @@ class BrowserWindow(QMainWindow):
         ):
             self._clear_current_file(stop_playback=True)
         self.store.remove_root(root_id)
+        ai_cleanup_warning: str | None = None
         if removed_ids:
-            idx = self._ensure_ai_index()
-            if idx is not None and hasattr(idx, "deactivate_file_ids"):
-                idx.deactivate_file_ids(removed_ids)
+            idx: Any | None = None
+            try:
+                idx = self._ensure_ai_index()
+                if idx is not None and hasattr(idx, "deactivate_file_ids"):
+                    idx.deactivate_file_ids(removed_ids)
+                elif idx is None:
+                    err_kind = getattr(self, "_ai_index_error_kind", None)
+                    if isinstance(err_kind, str):
+                        ai_cleanup_warning = _ai_index_cleanup_warning(err_kind)
+            except (PermissionError, TimeoutError, OSError, sqlite3.Error) as exc:
+                logger.warning(
+                    "Failed to deactivate %d AI vector rows after removing root %d: %s",
+                    len(removed_ids),
+                    root_id,
+                    exc,
+                )
+                err_kind, _err_detail = _classify_ai_index_error(exc)
+                is_ro = (
+                    err_kind == "readonly"
+                    or getattr(idx, "read_only", False) is True
+                )
+                ai_cleanup_warning = _ai_index_cleanup_warning(err_kind, read_only=is_ro)
+            if ai_cleanup_warning:
+                pending_ids = getattr(self, "_pending_ai_deactivate_ids", None)
+                if isinstance(pending_ids, set):
+                    pending_ids.update(int(fid) for fid in removed_ids)
+                self._ai_prune_retry_after = 0.0
+                self._ai_auto_pruned = False
         removed_active = self._location.root_id == root_id
         removed_sidebar = (
             self._active_sidebar is not None
@@ -5299,6 +5402,15 @@ class BrowserWindow(QMainWindow):
         if self._ai_mode and self._similar_request is None and not self.search_input.text().strip():
             self._update_ai_banner_idle()
         self._refresh_active_view(scroll_to_top=removed_active or removed_sidebar)
+        if ai_cleanup_warning:
+            status_bar_fn = getattr(self, "statusBar", None)
+            if callable(status_bar_fn):
+                try:
+                    sb = status_bar_fn()
+                    if sb is not None:
+                        sb.showMessage(ai_cleanup_warning, 6000)
+                except Exception:
+                    pass
 
     @Slot(object, int)
     def _on_scan_progress(
@@ -5373,13 +5485,33 @@ class BrowserWindow(QMainWindow):
                 return None
             if self._ai_index is not None:
                 return self._ai_index
+            retry_after = getattr(self, "_ai_index_retry_after", 0.0)
+            if isinstance(retry_after, (int, float)) and time.monotonic() < float(retry_after):
+                return None
             try:
                 from audiosearch.ai.vector_store import LibraryVectorIndex, vector_dir_for_db
 
                 vec_dir = vector_dir_for_db(self.store.db_path, self._settings.ai_profile)
-                self._ai_index = LibraryVectorIndex(vec_dir, profile=self._settings.ai_profile)
+                self._ai_index = LibraryVectorIndex(
+                    vec_dir,
+                    profile=self._settings.ai_profile,
+                    busy_timeout_ms=_AI_INDEX_OPEN_TIMEOUT_MS,
+                )
+                self._ai_index_error_kind = None
+                self._ai_index_error_detail = ""
+                self._ai_index_retry_after = 0.0
                 return self._ai_index
-            except Exception:
+            except Exception as exc:
+                err_kind, err_detail = _classify_ai_index_error(exc)
+                self._ai_index_error_kind = err_kind
+                self._ai_index_error_detail = err_detail
+                self._ai_index_retry_after = (
+                    0.0
+                    if err_kind == "missing_deps"
+                    else time.monotonic() + _AI_INDEX_RETRY_COOLDOWN_SEC
+                )
+                if err_kind != "missing_deps":
+                    logger.warning("Failed to open AI vector index (%s): %s", err_kind, exc)
                 return None
 
     def _ensure_ai_engine(self) -> Any | None:
@@ -5422,7 +5554,11 @@ class BrowserWindow(QMainWindow):
             idx = self._ensure_ai_index()
             if idx is None:
                 return False
-            cov = idx.coverage(self.store.total_file_count())
+            try:
+                cov = idx.coverage(self.store.total_file_count())
+            except (PermissionError, OSError, sqlite3.Error) as exc:
+                logger.warning("Failed to read AI vector coverage for warmup: %s", exc)
+                return False
             self._last_ai_coverage = cov
         if cov.text_files <= 0 and cov.audio_files <= 0:
             return False
@@ -5443,9 +5579,18 @@ class BrowserWindow(QMainWindow):
     def _apply_ai_coverage(self, cov: Any | None, total: int) -> None:
         self._last_ai_coverage = cov
         if cov is None:
-            self.status_ai.setText("AI 索引: 依赖未安装")
-            self.status_ai.setToolTip("")
-            self.ai_index_btn.setEnabled(False)
+            raw_kind = getattr(self, "_ai_index_error_kind", None)
+            err_kind = raw_kind if isinstance(raw_kind, str) else None
+            if err_kind is None and getattr(self, "_ai_index", None) is not None:
+                err_kind = "unavailable"
+            raw_detail = getattr(self, "_ai_index_error_detail", "")
+            err_detail = raw_detail if isinstance(raw_detail, str) else ""
+            label, tip = _ai_index_status_text(err_kind)
+            if err_detail and err_kind in ("locked", "readonly", "unavailable"):
+                tip = f"{tip}\n详情：{err_detail}" if tip else err_detail
+            self.status_ai.setText(label)
+            self.status_ai.setToolTip(tip)
+            self.ai_index_btn.setEnabled(err_kind in ("locked", "readonly", "unavailable"))
             return
         self.ai_index_btn.setEnabled(True)
         audio_windows = int(getattr(cov, "audio_windows", 0))
@@ -5470,6 +5615,16 @@ class BrowserWindow(QMainWindow):
             if (cov.text_files > total or cov.audio_files > total) and not self._ai_auto_pruned:
                 self._ai_auto_pruned = True
                 self._schedule_ai_orphan_prune()
+        pending_ids = getattr(self, "_pending_ai_deactivate_ids", None)
+        prune_retry = getattr(self, "_ai_prune_retry_after", 0.0)
+        if (
+            isinstance(pending_ids, set)
+            and pending_ids
+            and getattr(self._ai_index, "read_only", False) is not True
+            and isinstance(prune_retry, (int, float))
+            and time.monotonic() >= float(prune_retry)
+        ):
+            self._schedule_ai_orphan_prune()
 
     def _schedule_ai_coverage_refresh(self) -> None:
         if self._closing:
@@ -5505,7 +5660,17 @@ class BrowserWindow(QMainWindow):
             self._apply_ai_coverage(None, 0)
             return
         total = self.store.total_file_count()
-        cov = idx.coverage(total)
+        try:
+            cov = idx.coverage(total)
+        except (PermissionError, TimeoutError, OSError, sqlite3.Error) as exc:
+            logger.warning("Failed to refresh AI vector coverage: %s", exc)
+            err_kind, err_detail = _classify_ai_index_error(exc)
+            self._ai_index_error_kind = err_kind
+            self._ai_index_error_detail = err_detail
+            self._apply_ai_coverage(None, total)
+            return
+        self._ai_index_error_kind = None
+        self._ai_index_error_detail = ""
         self._apply_ai_coverage(cov, total)
 
     @Slot()
@@ -5525,10 +5690,16 @@ class BrowserWindow(QMainWindow):
         if self._ai_index_thread is not None and self._ai_index_thread.is_alive():
             return
         idx = self._ensure_ai_index()
-        if idx is None or not hasattr(idx, "prune_missing_file_ids"):
+        if (
+            idx is None
+            or not hasattr(idx, "prune_missing_file_ids")
+            or getattr(idx, "read_only", False) is True
+        ):
             return
         self._ai_prune_running = True
         db_path = self.store.db_path
+        pending_ids = getattr(self, "_pending_ai_deactivate_ids", None)
+        pending_snapshot = set(pending_ids) if isinstance(pending_ids, set) else set()
 
         def _prune() -> None:
             worker_store: LibraryStore | None = None
@@ -5540,9 +5711,17 @@ class BrowserWindow(QMainWindow):
                 if self._closing_event.is_set():
                     return
                 idx.prune_missing_file_ids(valid_ids)
+                if isinstance(pending_ids, set) and pending_snapshot:
+                    pending_ids.difference_update(pending_snapshot)
+                self._ai_prune_retry_after = 0.0
             except Exception:
-                pass
+                self._ai_prune_retry_after = time.monotonic() + 5.0
             finally:
+                if hasattr(idx, "close_current_thread"):
+                    try:
+                        idx.close_current_thread()
+                    except Exception:
+                        pass
                 if worker_store is not None:
                     try:
                         worker_store.close()
@@ -5623,9 +5802,15 @@ class BrowserWindow(QMainWindow):
         self.ai_load_more_btn.setVisible(False)
         idx = self._ensure_ai_index()
         if idx is None:
-            self.ai_banner_label.setText("当前环境未启用 AI 检索依赖（ai extra）")
+            raw_kind = getattr(self, "_ai_index_error_kind", None)
+            err_kind = raw_kind if isinstance(raw_kind, str) else None
+            self.ai_banner_label.setText(_ai_index_idle_banner_unavailable(err_kind))
             return
-        cov = idx.coverage(self.store.total_file_count())
+        try:
+            cov = idx.coverage(self.store.total_file_count())
+        except (PermissionError, OSError, sqlite3.Error) as exc:
+            logger.warning("Failed to read AI vector coverage for idle banner: %s", exc)
+            return
         if cov.text_files == 0 and cov.audio_files == 0:
             self.ai_banner_label.setText(
                 "AI 语义就绪：请先点击右下角「AI 建库」构建本地向量库，之后可按中文自然语言搜氛围/质感"
@@ -7622,28 +7807,81 @@ class BrowserWindow(QMainWindow):
         else:
             self.statusBar().showMessage("选中文件名中未检测到可识别的 UCS 规范前缀", 3500)
 
-    def _prepare_files_for_disk_write(self, file_ids: list[int]) -> None:
+    def _prepare_files_for_disk_write(
+        self,
+        file_ids: list[int],
+        *,
+        wait_timeout: float = _DISK_WRITE_WAIT_TIMEOUT_SEC,
+    ) -> None:
         target_set = {int(fid) for fid in file_ids} if file_ids else set()
         target_paths: list[Path] = []
+        resolved_all_paths = False
         if target_set:
             try:
                 recs = self.store.get_files_by_ids(list(target_set))
-                target_paths = [rec.full_path for rec in recs.values()]
+                target_paths = [
+                    recs[fid].full_path for fid in target_set if fid in recs
+                ]
+                resolved_all_paths = len(target_paths) == len(target_set)
             except Exception:
                 target_paths = []
+                resolved_all_paths = False
         audition_fid = getattr(self.audition, "current_file_id", None)
         affects_playback = (
-            not target_set
+            not resolved_all_paths
             or (self._current_file is not None and self._current_file.id in target_set)
             or (audition_fid is not None and int(audition_fid) in target_set)
         )
+        if (
+            not affects_playback
+            and target_paths
+            and not hasattr(self.audition, "current_file_id")
+        ):
+            cur_checker = getattr(self.audition, "is_current_path_in", None)
+            if callable(cur_checker) and cur_checker(target_paths):
+                affects_playback = True
         if affects_playback:
             self.audition.stop()
             self._stop_silent_video(reset_pos=True, clear_state=True)
-        if target_paths:
+        released = True
+        if resolved_all_paths and target_paths:
             waiter = getattr(self.audition, "wait_for_paths", None)
             if callable(waiter):
-                waiter(target_paths)
+                released = bool(waiter(target_paths, timeout=wait_timeout))
+        else:
+            wait_all = getattr(self.audition, "wait_for_all_workers", None)
+            if callable(wait_all):
+                released = bool(wait_all(timeout=wait_timeout))
+            else:
+                wait_workers = getattr(self.audition, "wait_for_workers", None)
+                if callable(wait_workers):
+                    released = bool(wait_workers(timeout=wait_timeout))
+                else:
+                    waiter = getattr(self.audition, "wait_for_paths", None)
+                    if callable(waiter):
+                        try:
+                            released = bool(waiter(None, timeout=wait_timeout))
+                        except TypeError:
+                            released = True
+        if not released:
+            logger.warning(
+                "Timed out waiting %.1fs for audition decoder workers to release handles "
+                "(resolved_all_paths=%s, target_count=%d)",
+                wait_timeout,
+                resolved_all_paths,
+                len(target_set),
+            )
+            status_bar_fn = getattr(self, "statusBar", None)
+            if callable(status_bar_fn):
+                try:
+                    sb = status_bar_fn()
+                    if sb is not None:
+                        sb.showMessage(
+                            "等待试听解码线程释放文件句柄超时，将继续尝试磁盘操作",
+                            4000,
+                        )
+                except Exception:
+                    pass
         inspector_fid = getattr(self.inspector, "_current_file_id", None)
         if (
             not target_set
