@@ -10,7 +10,7 @@ from collections import deque
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -43,7 +43,7 @@ WINDOW_SECONDS = 10.0
 HOP_SECONDS = 5.0
 MAX_WINDOWS_PER_FILE = 24
 MIN_CLAP2_AUDIO_SEC = 0.25
-VIDEO_AUDIO_END_TOLERANCE_SEC = 0.02
+VIDEO_AUDIO_END_TOLERANCE_SEC = 0.005
 _PROVISIONAL_VIDEO_AUDIO_DECODE_VERSION = max(1, CURRENT_VIDEO_AUDIO_DECODE_VERSION - 1)
 
 
@@ -86,6 +86,72 @@ def _load_video_probe_versions(
     return versions
 
 
+def _refresh_video_audio_snapshots(
+    store: LibraryStore, records: list[FileRecord]
+) -> tuple[list[FileRecord], dict[int, int]]:
+    """Read video audio metadata and ``probe_version`` atomically from one SQLite snapshot."""
+    video_ids = [rec.id for rec in records if is_video_ext(rec.ext)]
+    if not video_ids:
+        return records, {}
+    conn_fn = getattr(store, "_conn", None)
+    if not callable(conn_fn):
+        return records, {fid: 0 for fid in video_ids}
+    conn = conn_fn()
+    cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(files)").fetchall()}
+    audio_cols = {"mtime_ns", "duration_sec", "sample_rate", "channels"}
+    if not (audio_cols <= cols):
+        return records, _load_video_probe_versions(store, records)
+    probe_expr = "probe_version" if "probe_version" in cols else "0 AS probe_version"
+    snapshots: dict[int, tuple[int, float, int, int, int]] = {}
+    for i in range(0, len(video_ids), 500):
+        chunk = video_ids[i : i + 500]
+        placeholders = ",".join("?" for _ in chunk)
+        rows = conn.execute(
+            f"SELECT id, mtime_ns, duration_sec, sample_rate, channels, {probe_expr} "
+            f"FROM files WHERE id IN ({placeholders})",
+            chunk,
+        ).fetchall()
+        for r in rows:
+            snapshots[int(r[0])] = (
+                int(r[1] or 0),
+                float(r[2] or 0.0),
+                int(r[3] or 0),
+                int(r[4] or 0),
+                int(r[5] or 0),
+            )
+    refreshed: list[FileRecord] = []
+    versions: dict[int, int] = {}
+    for rec in records:
+        if not is_video_ext(rec.ext):
+            refreshed.append(rec)
+            continue
+        snap = snapshots.get(rec.id)
+        if snap is None:
+            versions[rec.id] = 0
+            refreshed.append(rec)
+            continue
+        mtime_ns, dur_sec, sr, ch, pv = snap
+        versions[rec.id] = pv
+        if (rec.mtime_ns, rec.duration_sec, rec.sample_rate, rec.channels) != (
+            mtime_ns,
+            dur_sec,
+            sr,
+            ch,
+        ):
+            refreshed.append(
+                replace(
+                    rec,
+                    mtime_ns=mtime_ns,
+                    duration_sec=dur_sec,
+                    sample_rate=sr,
+                    channels=ch,
+                )
+            )
+        else:
+            refreshed.append(rec)
+    return refreshed, versions
+
+
 def _needs_video_audio_reindex(
     rec: FileRecord,
     prev_max_end_sec: float,
@@ -102,7 +168,7 @@ def _needs_video_audio_reindex(
     if rec.duration_sec > 0.0:
         planned = plan_audio_windows(rec.duration_sec)
         expected_end = planned[-1][1] if planned else float(rec.duration_sec)
-        if abs(expected_end - float(prev_max_end_sec)) > VIDEO_AUDIO_END_TOLERANCE_SEC:
+        if abs(expected_end - float(prev_max_end_sec)) > VIDEO_AUDIO_END_TOLERANCE_SEC + 1e-9:
             return True
     return False
 
@@ -687,9 +753,11 @@ class VectorIndexer:
             # -- Phase 2: Audio Embeddings (CLAP2-Large/Small BF16) ---------
             if status != "cancelled" and not text_only and total_files > 0:
                 existing_audio = index.indexed_audio_coverage_map()
-                video_probe_versions = _load_video_probe_versions(store, all_records)
+                audio_records, video_probe_versions = _refresh_video_audio_snapshots(
+                    store, all_records
+                )
                 audio_todo: list[FileRecord] = []
-                for rec in all_records:
+                for rec in audio_records:
                     if rec.sample_rate <= 0 or rec.channels <= 0 or rec.duration_sec <= 0:
                         skipped_audio += 1
                         continue

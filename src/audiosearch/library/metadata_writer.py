@@ -61,6 +61,194 @@ _INFO_MANAGED_TAGS = frozenset(
 _UNSET: Any = object()
 _ACTIVE_WRITE_BATCHES_LOCK = threading.Lock()
 _ACTIVE_WRITE_BATCHES: set[str] = set()
+_DEFAULT_OS_REPLACE = os.replace
+_WIN_KERNEL32: Any = None
+_WIN_FILE_RENAME_STRUCT: Any = None
+_WIN_FILE_RENAME_NAME_OFFSET: int = 0
+_WIN_GENERIC_READ = 0x80000000
+_WIN_DELETE = 0x00010000
+_WIN_SYNCHRONIZE = 0x00100000
+_WIN_FILE_SHARE_READ = 0x01
+_WIN_FILE_SHARE_WRITE = 0x02
+_WIN_FILE_SHARE_DELETE = 0x04
+_WIN_OPEN_EXISTING = 3
+_WIN_FILE_ATTRIBUTE_NORMAL = 0x80
+_WIN_FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000
+_WIN_FILE_RENAME_INFO_EX = 22
+_WIN_RENAME_FLAGS_POSIX_REPLACE = 0x01 | 0x02
+
+
+def _win_long_path(path: Path) -> str:
+    abs_p = os.path.abspath(str(path))
+    if abs_p.startswith("\\\\?\\") or len(abs_p) < 248:
+        return abs_p
+    if abs_p.startswith("\\\\"):
+        return "\\\\?\\UNC\\" + abs_p[2:]
+    return "\\\\?\\" + abs_p
+
+
+def _get_win_kernel32() -> tuple[Any, Any, int, int]:
+    """Lazily initialize private Win32 kernel32 handle and FILE_RENAME_INFO layout."""
+    global _WIN_KERNEL32, _WIN_FILE_RENAME_STRUCT, _WIN_FILE_RENAME_NAME_OFFSET
+    import ctypes
+    import ctypes.wintypes as wt
+
+    if _WIN_KERNEL32 is None:
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateFileW.argtypes = [
+            wt.LPCWSTR,
+            wt.DWORD,
+            wt.DWORD,
+            wt.LPVOID,
+            wt.DWORD,
+            wt.DWORD,
+            wt.HANDLE,
+        ]
+        k32.CreateFileW.restype = wt.HANDLE
+        k32.SetFileInformationByHandle.argtypes = [
+            wt.HANDLE,
+            wt.DWORD,
+            wt.LPVOID,
+            wt.DWORD,
+        ]
+        k32.SetFileInformationByHandle.restype = wt.BOOL
+        k32.CloseHandle.argtypes = [wt.HANDLE]
+        k32.CloseHandle.restype = wt.BOOL
+
+        class _FileRenameInfoHdr(ctypes.Structure):
+            _fields_ = [
+                ("Flags", wt.DWORD),
+                ("RootDirectory", wt.HANDLE),
+                ("FileNameLength", wt.DWORD),
+                ("FileName", wt.WCHAR * 1),
+            ]
+
+        _WIN_KERNEL32 = k32
+        _WIN_FILE_RENAME_STRUCT = _FileRenameInfoHdr
+        _WIN_FILE_RENAME_NAME_OFFSET = int(_FileRenameInfoHdr.FileName.offset)
+    return (
+        _WIN_KERNEL32,
+        _WIN_FILE_RENAME_STRUCT,
+        _WIN_FILE_RENAME_NAME_OFFSET,
+        int(wt.HANDLE(-1).value),
+    )
+
+
+def _win_guarded_replace_atomic(
+    src: Path,
+    dst: Path,
+    expected_version: tuple[int, int, int, int],
+) -> None:
+    """Replace ``dst`` with ``src`` while holding a deny-write guard handle on ``dst``.
+
+    Opening ``dst`` with ``FILE_SHARE_READ | FILE_SHARE_DELETE`` (explicitly omitting
+    ``FILE_SHARE_WRITE``) blocks external writers for the entire verification + POSIX
+    rename window (``FileRenameInfoEx`` with ``REPLACE_IF_EXISTS | POSIX_SEMANTICS``),
+    eliminating the post-hash TOCTOU gap. Falls back cleanly to ``os.replace`` only if
+    the filesystem/OS reports ``FileRenameInfoEx`` unsupported.
+    """
+    import ctypes
+    import msvcrt
+
+    k32, rename_cls, name_off, invalid_handle = _get_win_kernel32()
+    dst_win = _win_long_path(dst)
+    h_guard = k32.CreateFileW(
+        dst_win,
+        _WIN_GENERIC_READ,
+        _WIN_FILE_SHARE_READ | _WIN_FILE_SHARE_DELETE,
+        None,
+        _WIN_OPEN_EXISTING,
+        _WIN_FILE_ATTRIBUTE_NORMAL,
+        None,
+    )
+    if h_guard == invalid_handle:
+        err = ctypes.get_last_error()
+        if err in (2, 3):
+            raise AudioIntegrityError(
+                f"替换前目标文件已不存在或不可访问（winerror={err}），已中止替换"
+            )
+        raise ctypes.WinError(err)
+
+    fd_guard = -1
+    try:
+        fd_guard = msvcrt.open_osfhandle(h_guard, os.O_RDONLY)
+    except BaseException:
+        k32.CloseHandle(h_guard)
+        raise
+
+    fallback_needed = False
+    try:
+        try:
+            st_guard = os.fstat(fd_guard)
+            st_path = os.stat(dst)
+        except OSError as exc:
+            if _is_windows_sharing_lock_error(exc):
+                raise
+            raise AudioIntegrityError(
+                f"替换前目标文件不可访问（{exc}），已中止替换"
+            ) from exc
+        if (
+            _file_version_key(st_guard) != expected_version
+            or _file_version_key(st_path) != expected_version
+        ):
+            raise AudioIntegrityError(
+                "目标文件在替换前已被外部修改，已中止并保留外部改动"
+            )
+
+        src_win = _win_long_path(src)
+        h_src = k32.CreateFileW(
+            src_win,
+            _WIN_DELETE | _WIN_SYNCHRONIZE,
+            _WIN_FILE_SHARE_READ | _WIN_FILE_SHARE_WRITE | _WIN_FILE_SHARE_DELETE,
+            None,
+            _WIN_OPEN_EXISTING,
+            _WIN_FILE_FLAG_OPEN_REPARSE_POINT,
+            None,
+        )
+        if h_src == invalid_handle:
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            name_u16 = dst_win.encode("utf-16-le")
+            buf = ctypes.create_string_buffer(name_off + len(name_u16) + 2)
+            hdr = rename_cls.from_buffer(buf)
+            hdr.Flags = _WIN_RENAME_FLAGS_POSIX_REPLACE
+            hdr.RootDirectory = None
+            hdr.FileNameLength = len(name_u16)
+            ctypes.memmove(
+                ctypes.addressof(buf) + name_off,
+                name_u16 + b"\x00\x00",
+                len(name_u16) + 2,
+            )
+            ok = k32.SetFileInformationByHandle(
+                h_src, _WIN_FILE_RENAME_INFO_EX, buf, ctypes.sizeof(buf)
+            )
+            if not ok:
+                err = ctypes.get_last_error()
+                if err in (1, 50, 87):
+                    fallback_needed = True
+                else:
+                    raise ctypes.WinError(err)
+        finally:
+            k32.CloseHandle(h_src)
+        if not fallback_needed:
+            return
+    finally:
+        if fd_guard >= 0:
+            os.close(fd_guard)
+            fd_guard = -1
+
+    # Fallback only when OS/FS lacks FileRenameInfoEx POSIX semantics.
+    try:
+        st_fallback = os.stat(dst)
+    except OSError as exc:
+        if _is_windows_sharing_lock_error(exc):
+            raise
+        raise AudioIntegrityError(
+            f"替换前目标文件不可访问（{exc}），已中止替换"
+        ) from exc
+    if _file_version_key(st_fallback) != expected_version:
+        raise AudioIntegrityError("目标文件在替换前已被外部修改，已中止并保留外部改动")
+    os.replace(src, dst)
 
 
 def _file_version_key(st: os.stat_result) -> tuple[int, int, int, int]:
@@ -227,7 +415,10 @@ def _read_progress_journal(
 
 
 def _read_small_bytes_fast(
-    path: Path, max_bytes: int = _COPY_BUF_BYTES
+    path: Path,
+    max_bytes: int = _COPY_BUF_BYTES,
+    *,
+    post_stat_out: list[os.stat_result] | None = None,
 ) -> tuple[bytes | None, os.stat_result]:
     """Single-open fast read for files ``<= max_bytes`` using raw OS descriptors."""
     fd = os.open(str(path), os.O_RDONLY | _O_BINARY)
@@ -237,6 +428,8 @@ def _read_small_bytes_fast(
         if size > max_bytes:
             return None, st
         if size == 0:
+            if post_stat_out is not None:
+                post_stat_out.append(os.fstat(fd))
             return b"", st
         chunks: list[bytes] = []
         rem = size
@@ -247,6 +440,8 @@ def _read_small_bytes_fast(
             chunks.append(buf)
             rem -= len(buf)
         raw = chunks[0] if len(chunks) == 1 else b"".join(chunks)
+        if post_stat_out is not None:
+            post_stat_out.append(os.fstat(fd))
         return raw, st
     finally:
         os.close(fd)
@@ -460,14 +655,26 @@ def _load_batch_plan_and_manifest(
             entries_by_fid[fid] = e_copy
             manifest_entry_fids.add(fid)
 
+    untouched_fids: set[int] = set()
+    for pitem in merged_planned:
+        if str(pitem.get("state") or "") == "aborted_untouched":
+            try:
+                ufid = int(pitem["file_id"])
+                if ufid not in entries_by_fid:
+                    untouched_fids.add(ufid)
+            except (KeyError, TypeError, ValueError):
+                pass
+
     if manifest is not None and isinstance(manifest.get("untouched_file_ids"), list):
         for raw_uid in manifest["untouched_file_ids"]:
             try:
                 ufid = int(raw_uid)
             except (TypeError, ValueError):
                 continue
-            if ufid not in entries_by_fid and ufid in merged_by_fid:
-                merged_by_fid[ufid]["state"] = "aborted_untouched"
+            if ufid not in entries_by_fid:
+                untouched_fids.add(ufid)
+                if ufid in merged_by_fid:
+                    merged_by_fid[ufid]["state"] = "aborted_untouched"
 
     for rec in progress_records:
         op = str(rec.get("op") or "")
@@ -480,6 +687,7 @@ def _load_batch_plan_and_manifest(
             if fid not in entries_by_fid:
                 ordered_entry_fids.append(fid)
                 entries_by_fid[fid] = e_copy
+            untouched_fids.discard(fid)
             if fid in merged_by_fid and merged_by_fid[fid].get("state") == "planned":
                 merged_by_fid[fid]["state"] = "written"
         elif op == "rolled_back":
@@ -491,6 +699,7 @@ def _load_batch_plan_and_manifest(
                 entries_by_fid.pop(fid, None)
                 if fid in ordered_entry_fids:
                     ordered_entry_fids.remove(fid)
+                untouched_fids.add(fid)
             if fid in merged_by_fid:
                 merged_by_fid[fid]["state"] = "aborted_untouched"
         elif op in ("failed", "skipped") and rec.get("touched_disk") is False:
@@ -498,8 +707,10 @@ def _load_batch_plan_and_manifest(
                 fid = int(rec["file_id"])
             except (KeyError, TypeError, ValueError):
                 continue
-            if fid not in entries_by_fid and fid in merged_by_fid:
-                merged_by_fid[fid]["state"] = "aborted_untouched"
+            if fid not in entries_by_fid:
+                untouched_fids.add(fid)
+                if fid in merged_by_fid:
+                    merged_by_fid[fid]["state"] = "aborted_untouched"
         elif op == "reverted":
             try:
                 fid = int(rec["file_id"])
@@ -512,6 +723,7 @@ def _load_batch_plan_and_manifest(
                 e_copy["reverted"] = True
                 ordered_entry_fids.append(fid)
                 entries_by_fid[fid] = e_copy
+            untouched_fids.discard(fid)
             if fid in merged_by_fid:
                 merged_by_fid[fid]["state"] = "reverted"
 
@@ -529,6 +741,9 @@ def _load_batch_plan_and_manifest(
     else:
         manifest_out = dict(manifest)
         manifest_out["entries"] = merged_entries
+    final_untouched = sorted(untouched_fids - set(entries_by_fid.keys()))
+    if final_untouched:
+        manifest_out["untouched_file_ids"] = final_untouched
     has_write_progress = any(
         str(rec.get("op") or "") in ("written", "rolled_back", "failed", "skipped")
         for rec in progress_records
@@ -578,6 +793,23 @@ def _inspect_pending_manifest_recoverable(batch_id: str, batch_dir: Path) -> boo
             except OSError:
                 continue
 
+    aborted_untouched_fids: set[int] = set()
+    for pitem in merged_planned:
+        if str(pitem.get("state") or "") == "aborted_untouched":
+            try:
+                ufid = int(pitem["file_id"])
+                if ufid not in recorded_file_ids:
+                    aborted_untouched_fids.add(ufid)
+            except (KeyError, TypeError, ValueError):
+                pass
+    for raw_u in manifest.get("untouched_file_ids") or ():
+        try:
+            ufid = int(raw_u)
+            if ufid not in recorded_file_ids:
+                aborted_untouched_fids.add(ufid)
+        except (TypeError, ValueError):
+            pass
+
     # Check for unrecorded per-file backups in batch_dir (e.g. manifest flush hit ENOSPC).
     try:
         with os.scandir(batch_dir) as it:
@@ -592,6 +824,9 @@ def _inspect_pending_manifest_recoverable(batch_id: str, batch_dir: Path) -> boo
                     continue
                 if name in recorded_backup_files:
                     continue
+                stem = name[:-5]
+                if stem.isdigit() and int(stem) in aborted_untouched_fids:
+                    continue
                 try:
                     if not d_entry.is_file(follow_symlinks=False):
                         continue
@@ -603,7 +838,8 @@ def _inspect_pending_manifest_recoverable(batch_id: str, batch_dir: Path) -> boo
                 fid_raw = brec.get("file_id")
                 if fid_raw is not None:
                     try:
-                        if int(fid_raw) in recorded_file_ids:
+                        fid_int = int(fid_raw)
+                        if fid_int in recorded_file_ids or fid_int in aborted_untouched_fids:
                             continue
                     except (TypeError, ValueError):
                         pass
@@ -620,7 +856,7 @@ def _inspect_pending_manifest_recoverable(batch_id: str, batch_dir: Path) -> boo
             fid = int(pitem["file_id"])
         except (KeyError, TypeError, ValueError):
             continue
-        if fid in recorded_file_ids:
+        if fid in recorded_file_ids or fid in aborted_untouched_fids:
             continue
         raw_p = str(pitem.get("path") or "").strip()
         if not raw_p or not _planned_item_confirmed_untouched(pitem, Path(raw_p)):
@@ -682,23 +918,31 @@ def _replace_file_atomic(
     dst: Path,
     *,
     pre_replace_check: Callable[[], None] | None = None,
+    expected_version: tuple[int, int, int, int] | None = None,
 ) -> None:
     """Atomically replace ``dst`` with ``src``, retrying transient Windows sharing locks.
 
     When ``pre_replace_check`` is supplied, it runs immediately before every attempt
-    (initial and each retry). Non-sharing-lock errors abort immediately without retry.
+    (initial and each retry). On Windows, when ``expected_version`` is provided and
+    ``os.replace`` has not been monkeypatched, a deny-write guard handle and POSIX
+    ``FileRenameInfoEx`` replace eliminate the post-check write window.
     """
     if os.name != "nt":
         if pre_replace_check is not None:
             pre_replace_check()
         os.replace(src, dst)
         return
+    use_win_guard = expected_version is not None and os.replace is _DEFAULT_OS_REPLACE
     attempts = len(_WIN_REPLACE_BACKOFFS) + 1
     for attempt in range(attempts):
         try:
             if pre_replace_check is not None:
                 pre_replace_check()
-            os.replace(src, dst)
+            if use_win_guard:
+                assert expected_version is not None
+                _win_guarded_replace_atomic(src, dst, expected_version)
+            else:
+                os.replace(src, dst)
             return
         except OSError as exc:
             if not _is_windows_sharing_lock_error(exc):
@@ -861,9 +1105,10 @@ def _hash_wav_data_from_bytes(raw: bytes, filename: str) -> str:
     raise ValueError(f"未找到 WAV data chunk：{filename}")
 
 
-def hash_wav_data_chunk(path: Path) -> str:
-    """Compute SHA-256 of the exact RIFF/WAVE ``data`` chunk payload."""
-    raw, st = _read_small_bytes_fast(path, _COPY_BUF_BYTES)
+def _hash_wav_data_chunk_impl(
+    path: Path, *, post_stat_out: list[os.stat_result] | None = None
+) -> str:
+    raw, st = _read_small_bytes_fast(path, _COPY_BUF_BYTES, post_stat_out=post_stat_out)
     if raw is not None:
         return _hash_wav_data_from_bytes(raw, path.name)
     size_total = st.st_size
@@ -883,13 +1128,22 @@ def hash_wav_data_chunk(path: Path) -> str:
             if cid == b"data":
                 if csize == 0xFFFFFFFF or body_start + csize > size_total:
                     raise ValueError("WAV data chunk 长度无效或被截断")
-                return _stream_hash(fh, body_start, csize)
+                digest = _stream_hash(fh, body_start, csize)
+                if post_stat_out is not None:
+                    post_stat_out.append(os.fstat(fh.fileno()))
+                return digest
             pos = body_start + csize + (csize & 1)
     raise ValueError(f"未找到 WAV data chunk：{path.name}")
 
 
-def hash_aiff_ssnd_chunk(path: Path) -> str:
-    """Compute SHA-256 of the exact FORM/AIFF ``SSND`` chunk payload."""
+def hash_wav_data_chunk(path: Path) -> str:
+    """Compute SHA-256 of the exact RIFF/WAVE ``data`` chunk payload."""
+    return _hash_wav_data_chunk_impl(path)
+
+
+def _hash_aiff_ssnd_chunk_impl(
+    path: Path, *, post_stat_out: list[os.stat_result] | None = None
+) -> str:
     size_total = path.stat().st_size
     with path.open("rb") as fh:
         hdr = fh.read(12)
@@ -907,13 +1161,22 @@ def hash_aiff_ssnd_chunk(path: Path) -> str:
             if cid == b"SSND":
                 if body_start + csize > size_total:
                     raise ValueError("AIFF SSND chunk 长度无效或被截断")
-                return _stream_hash(fh, body_start, csize)
+                digest = _stream_hash(fh, body_start, csize)
+                if post_stat_out is not None:
+                    post_stat_out.append(os.fstat(fh.fileno()))
+                return digest
             pos = body_start + csize + (csize & 1)
     raise ValueError(f"未找到 AIFF SSND chunk：{path.name}")
 
 
-def hash_flac_audio_frames(path: Path) -> str:
-    """Compute SHA-256 of all FLAC audio frames after the final metadata block."""
+def hash_aiff_ssnd_chunk(path: Path) -> str:
+    """Compute SHA-256 of the exact FORM/AIFF ``SSND`` chunk payload."""
+    return _hash_aiff_ssnd_chunk_impl(path)
+
+
+def _hash_flac_audio_frames_impl(
+    path: Path, *, post_stat_out: list[os.stat_result] | None = None
+) -> str:
     size_total = path.stat().st_size
     with path.open("rb") as fh:
         if fh.read(4) != b"fLaC":
@@ -930,8 +1193,16 @@ def hash_flac_audio_frames(path: Path) -> str:
             if pos > size_total:
                 raise ValueError("FLAC metadata block 超出文件末尾")
             if is_last:
-                return _stream_hash(fh, pos, size_total - pos)
+                digest = _stream_hash(fh, pos, size_total - pos)
+                if post_stat_out is not None:
+                    post_stat_out.append(os.fstat(fh.fileno()))
+                return digest
     raise ValueError(f"FLAC 元数据块结构不完整：{path.name}")
+
+
+def hash_flac_audio_frames(path: Path) -> str:
+    """Compute SHA-256 of all FLAC audio frames after the final metadata block."""
+    return _hash_flac_audio_frames_impl(path)
 
 
 # --------------------------------------------------------------------------- MP3 layout & hashing
@@ -1164,18 +1435,32 @@ def _detect_mp3_tail(
     return detected_v1, end
 
 
-def hash_mp3_audio_frames(path: Path, *, has_id3v1: bool | None = None) -> str:
-    """Compute SHA-256 of MPEG audio bitstream, ignoring ID3v2, verified ID3v1, and APEv2."""
+def _hash_mp3_audio_frames_impl(
+    path: Path,
+    *,
+    has_id3v1: bool | None = None,
+    post_stat_out: list[os.stat_result] | None = None,
+) -> str:
     size_total = path.stat().st_size
     with path.open("rb") as fh:
         start, _v2_ver = _mp3_id3v2_info(fh, size_total)
         _has_v1, end = _detect_mp3_tail(fh, start, size_total, has_id3v1=has_id3v1)
         if end <= start:
             raise ValueError(f"未找到有效 MP3 音频帧：{path.name}")
-        return _stream_hash(fh, start, end - start)
+        digest = _stream_hash(fh, start, end - start)
+        if post_stat_out is not None:
+            post_stat_out.append(os.fstat(fh.fileno()))
+        return digest
 
 
-def hash_ogg_audio_packets(path: Path) -> str:
+def hash_mp3_audio_frames(path: Path, *, has_id3v1: bool | None = None) -> str:
+    """Compute SHA-256 of MPEG audio bitstream, ignoring ID3v2, verified ID3v1, and APEv2."""
+    return _hash_mp3_audio_frames_impl(path, has_id3v1=has_id3v1)
+
+
+def _hash_ogg_audio_packets_impl(
+    path: Path, *, post_stat_out: list[os.stat_result] | None = None
+) -> str:
     """Stream-hash Ogg packets per bitstream serial, excluding Vorbis/Opus comment headers."""
     h = hashlib.sha256()
     file_size = path.stat().st_size
@@ -1248,6 +1533,8 @@ def hash_ogg_audio_packets(path: Path) -> str:
 
         if fh.tell() != file_size:
             raise ValueError(f"Ogg 文件未完整消费（{fh.tell()} != {file_size}）：{path.name}")
+        if post_stat_out is not None:
+            post_stat_out.append(os.fstat(fh.fileno()))
 
     if not found_page:
         raise ValueError(f"未找到 Ogg 页面：{path.name}")
@@ -1258,7 +1545,14 @@ def hash_ogg_audio_packets(path: Path) -> str:
     return h.hexdigest()
 
 
-def _hash_ogg_audio_packets_v1(path: Path) -> str:
+def hash_ogg_audio_packets(path: Path) -> str:
+    """Stream-hash Ogg packets per bitstream serial, excluding Vorbis/Opus comment headers."""
+    return _hash_ogg_audio_packets_impl(path)
+
+
+def _hash_ogg_audio_packets_v1(
+    path: Path, *, post_stat_out: list[os.stat_result] | None = None
+) -> str:
     """Legacy v1 Ogg packet SHA-256 (092a95a): single logical stream without serial prefix."""
     h = hashlib.sha256()
     packet_idx = 0
@@ -1290,6 +1584,8 @@ def _hash_ogg_audio_packets_v1(path: Path) -> str:
                         h.update(packet_buf)
                     packet_idx += 1
                     packet_buf.clear()
+        if post_stat_out is not None:
+            post_stat_out.append(os.fstat(fh.fileno()))
     if not found_page:
         raise ValueError(f"未找到 Ogg 页面：{path.name}")
     if packet_buf and packet_idx != 1:
@@ -1327,6 +1623,10 @@ def _wav_fast_meta_enabled() -> bool:
 
 
 _DEFAULT_HASH_WAV_DATA_CHUNK = hash_wav_data_chunk
+_DEFAULT_HASH_AIFF_SSND_CHUNK = hash_aiff_ssnd_chunk
+_DEFAULT_HASH_FLAC_AUDIO_FRAMES = hash_flac_audio_frames
+_DEFAULT_HASH_MP3_AUDIO_FRAMES = hash_mp3_audio_frames
+_DEFAULT_HASH_OGG_AUDIO_PACKETS = hash_ogg_audio_packets
 _DEFAULT_COMPUTE_AUDIO_HASH = compute_audio_hash
 _DEFAULT_READ_EMBEDDED_METADATA = read_embedded_metadata
 
@@ -1340,11 +1640,18 @@ def _verify_target_unchanged_before_replace(
     mp3_has_id3v1: bool | None = None,
     ogg_mode: str | None = None,
 ) -> None:
-    """Re-verify target file identity/version and live audio hash before os.replace."""
+    """Re-verify target file identity/version and live audio hash before replace.
+
+    Re-checks both open-handle ``fstat`` and ``os.stat(path)`` immediately after
+    streaming the hash so edits to already-read regions during hashing abort cleanly.
+    """
     ext_low = ext.lower().lstrip(".")
+    post_fh_stats: list[os.stat_result] = []
     try:
         if ext_low == "wav":
-            raw_now, st_now = _read_small_bytes_fast(path, _COPY_BUF_BYTES)
+            raw_now, st_now = _read_small_bytes_fast(
+                path, _COPY_BUF_BYTES, post_stat_out=post_fh_stats
+            )
         else:
             raw_now = None
             st_now = path.stat()
@@ -1355,9 +1662,12 @@ def _verify_target_unchanged_before_replace(
             f"替换前目标文件不可访问（{exc}），已中止替换"
         ) from exc
 
-    if expected_stat is not None and _file_version_key(st_now) != _file_version_key(
-        expected_stat
-    ):
+    ref_version = (
+        _file_version_key(expected_stat)
+        if expected_stat is not None
+        else _file_version_key(st_now)
+    )
+    if expected_stat is not None and _file_version_key(st_now) != ref_version:
         raise AudioIntegrityError("目标文件在替换前已被外部修改，已中止并保留外部改动")
 
     if expected_audio_hash is not None:
@@ -1365,17 +1675,52 @@ def _verify_target_unchanged_before_replace(
             if ext_low == "wav":
                 if raw_now is not None and _wav_fast_hash_enabled():
                     cur_hash = _hash_wav_data_from_bytes(raw_now, path.name)
+                elif _wav_fast_hash_enabled():
+                    cur_hash = _hash_wav_data_chunk_impl(path, post_stat_out=post_fh_stats)
                 else:
                     cur_hash = hash_wav_data_chunk(path)
             elif ext_low == "mp3":
-                cur_hash = hash_mp3_audio_frames(path, has_id3v1=mp3_has_id3v1)
+                if (
+                    hash_mp3_audio_frames is _DEFAULT_HASH_MP3_AUDIO_FRAMES
+                    and compute_audio_hash is _DEFAULT_COMPUTE_AUDIO_HASH
+                ):
+                    cur_hash = _hash_mp3_audio_frames_impl(
+                        path, has_id3v1=mp3_has_id3v1, post_stat_out=post_fh_stats
+                    )
+                else:
+                    cur_hash = hash_mp3_audio_frames(path, has_id3v1=mp3_has_id3v1)
             elif ext_low == "flac":
-                cur_hash = hash_flac_audio_frames(path)
+                if (
+                    hash_flac_audio_frames is _DEFAULT_HASH_FLAC_AUDIO_FRAMES
+                    and compute_audio_hash is _DEFAULT_COMPUTE_AUDIO_HASH
+                ):
+                    cur_hash = _hash_flac_audio_frames_impl(
+                        path, post_stat_out=post_fh_stats
+                    )
+                else:
+                    cur_hash = hash_flac_audio_frames(path)
             elif ext_low in ("aif", "aiff"):
-                cur_hash = hash_aiff_ssnd_chunk(path)
+                if (
+                    hash_aiff_ssnd_chunk is _DEFAULT_HASH_AIFF_SSND_CHUNK
+                    and compute_audio_hash is _DEFAULT_COMPUTE_AUDIO_HASH
+                ):
+                    cur_hash = _hash_aiff_ssnd_chunk_impl(
+                        path, post_stat_out=post_fh_stats
+                    )
+                else:
+                    cur_hash = hash_aiff_ssnd_chunk(path)
             elif ext_low in ("ogg", "oga", "opus"):
                 if ogg_mode == "v1":
-                    cur_hash = _hash_ogg_audio_packets_v1(path)
+                    cur_hash = _hash_ogg_audio_packets_v1(
+                        path, post_stat_out=post_fh_stats
+                    )
+                elif (
+                    hash_ogg_audio_packets is _DEFAULT_HASH_OGG_AUDIO_PACKETS
+                    and compute_audio_hash is _DEFAULT_COMPUTE_AUDIO_HASH
+                ):
+                    cur_hash = _hash_ogg_audio_packets_impl(
+                        path, post_stat_out=post_fh_stats
+                    )
                 else:
                     cur_hash = hash_ogg_audio_packets(path)
             else:
@@ -1386,6 +1731,25 @@ def _verify_target_unchanged_before_replace(
             raise AudioIntegrityError(
                 f"替换前目标文件不可访问（{exc}），已中止替换"
             ) from exc
+
+        try:
+            st_post = path.stat()
+        except OSError as exc:
+            if os.name == "nt" and _is_windows_sharing_lock_error(exc):
+                raise
+            raise AudioIntegrityError(
+                f"替换前目标文件不可访问（{exc}），已中止替换"
+            ) from exc
+
+        for st_fh in post_fh_stats:
+            if _file_version_key(st_fh) != ref_version:
+                raise AudioIntegrityError(
+                    "目标文件在最终校验读取期间已被外部修改，已中止并保留外部改动"
+                )
+        if _file_version_key(st_post) != ref_version:
+            raise AudioIntegrityError(
+                "目标文件在最终校验读取期间已被外部修改，已中止并保留外部改动"
+            )
         if cur_hash != expected_audio_hash:
             raise AudioIntegrityError(
                 "目标文件音频内容在替换前已被外部修改"
@@ -1660,6 +2024,63 @@ def _build_ixml_body(
     return ElementTree.tostring(root, encoding="utf-8", xml_declaration=True)
 
 
+def _build_ixml_body_legacy_v1(
+    existing_body: bytes | None, canonical: dict[str, str]
+) -> bytes | None:
+    """Reproduce legacy ``092a95a`` iXML serialization for exact undo verification."""
+    root: ElementTree.Element | None = None
+    if existing_body:
+        raw = existing_body[3:] if existing_body[:3] == b"\xef\xbb\xbf" else existing_body
+        # 092a95a called ElementTree.fromstring(raw.decode("utf-8")) without stripping
+        # trailing NUL padding, so any NUL byte or non-UTF-8 input reset root to None.
+        if b"\x00" not in raw:
+            try:
+                raw.decode("utf-8")
+                parsed = parse_ixml_bytes_safe(raw)
+                if parsed.tag.rsplit("}", 1)[-1].upper() == "BWFXML":
+                    root = parsed
+            except Exception:
+                root = None
+
+    if root is None:
+        root = ElementTree.Element("BWFXML")
+        ver = ElementTree.SubElement(root, "IXML_VERSION")
+        ver.text = "1.50"
+
+    def _set_or_remove_v1(
+        parent: ElementTree.Element, tag_name: str, value: str
+    ) -> None:
+        existing = _find_child(parent, tag_name.upper())
+        cleaned = str(value or "").strip()
+        if cleaned:
+            if existing is None:
+                existing = ElementTree.SubElement(parent, tag_name)
+            existing.text = cleaned
+        elif existing is not None:
+            parent.remove(existing)
+
+    _set_or_remove_v1(root, "PROJECT", canonical.get("library", ""))
+    _set_or_remove_v1(root, "NOTE", canonical.get("description", ""))
+
+    user_el = _find_child(root, "USER")
+    if user_el is None:
+        user_el = ElementTree.Element("USER")
+        root.append(user_el)
+
+    for xml_tag, field_key in _USER_TAG_TO_FIELD:
+        _set_or_remove_v1(user_el, xml_tag, canonical.get(field_key, ""))
+
+    if len(user_el) == 0:
+        root.remove(user_el)
+
+    has_any_content = any(
+        child.tag.rsplit("}", 1)[-1].upper() != "IXML_VERSION" for child in root
+    )
+    if not has_any_content:
+        return None
+    return ElementTree.tostring(root, encoding="utf-8", xml_declaration=True)
+
+
 @dataclass(frozen=True, slots=True)
 class _WavManagedLayout:
     bext_body: bytes | None
@@ -1795,10 +2216,15 @@ def _infer_legacy_wav_chunk_ops(
     exp_info: Any = _UNSET
     exp_ixml: Any = _UNSET
     legacy_v1_bext: Any = _UNSET
+    legacy_v1_ixml: Any = _UNSET
     if after_canon is not None:
         exp_bext = _build_bext_body(old_bext, after_canon, modified_fields=mod_fields)
         if mod_fields is None:
             legacy_v1_bext = _build_bext_body_legacy_v1(old_bext, after_canon)
+            try:
+                legacy_v1_ixml = _build_ixml_body_legacy_v1(old_ixml, after_canon)
+            except Exception:
+                legacy_v1_ixml = _UNSET
         exp_info = _build_list_info_body(old_info, after_canon, modified_fields=mod_fields)
         try:
             exp_ixml = _build_ixml_body(old_ixml, after_canon, modified_fields=mod_fields)
@@ -1822,12 +2248,26 @@ def _infer_legacy_wav_chunk_ops(
         if old_b is None:
             if cur_b is None:
                 ops[kind] = {"action": "unchanged"}
-            elif (
-                kind == "bext"
-                and legacy_v1_bext is not _UNSET
-                and cur_b == legacy_v1_bext
-            ):
-                ops[kind] = {"action": "inserted"}
+            elif kind == "bext":
+                if (
+                    exp_b is not _UNSET
+                    and exp_b is not None
+                    and cur_b == exp_b
+                ) or (
+                    legacy_v1_bext is not _UNSET
+                    and cur_b == legacy_v1_bext
+                ):
+                    ops[kind] = {"action": "inserted"}
+                elif exp_b is None and legacy_v1_bext is _UNSET:
+                    # Write never inserted this chunk; do not delete an unrelated chunk on disk.
+                    ops[kind] = {"action": "unchanged"}
+                elif exp_b is not _UNSET or legacy_v1_bext is not _UNSET:
+                    raise ValueError(
+                        "旧版 WAV 备份缺少 chunk_ops 且当前 bext 块与写后状态不一致，"
+                        "存在覆盖外部编辑冲突风险，已拒绝撤销"
+                    )
+                else:
+                    ops[kind] = {"action": "inserted"}
             elif exp_b is None:
                 # Write never inserted this chunk; do not delete an unrelated chunk on disk.
                 ops[kind] = {"action": "unchanged"}
@@ -1864,6 +2304,15 @@ def _infer_legacy_wav_chunk_ops(
             continue
 
         if kind == "bext" and legacy_v1_bext is not _UNSET and cur_b == legacy_v1_bext:
+            ops[kind] = {"action": "updated"}
+            continue
+
+        if (
+            kind == "ixml"
+            and legacy_v1_ixml is not _UNSET
+            and legacy_v1_ixml is not None
+            and cur_b == legacy_v1_ixml
+        ):
             ops[kind] = {"action": "updated"}
             continue
 
@@ -1930,6 +2379,8 @@ def _is_wav_already_restored(
     old_info: bytes | None,
     old_ixml: bytes | None,
     chunk_ops: dict[str, dict[str, Any]] | None,
+    cur_file_size: int | None = None,
+    expected_file_size_before: int | None = None,
 ) -> bool:
     """Return True iff live WAV managed chunks already match the restored pre-write layout."""
     cur_map = {
@@ -1938,6 +2389,7 @@ def _is_wav_already_restored(
         "ixml": cur_layout.ixml_body,
     }
     old_map = {"bext": old_bext, "info": old_info, "ixml": old_ixml}
+    needs_size_confirm = False
     for kind in ("bext", "info", "ixml"):
         if cur_map[kind] != old_map[kind]:
             return False
@@ -1950,6 +2402,12 @@ def _is_wav_already_restored(
             elif op.get("action") == "deleted" and op.get("before_same_kind") is True:
                 if not cur_layout.has_following[kind]:
                     return False
+                needs_size_confirm = True
+    if needs_size_confirm:
+        if expected_file_size_before is None or cur_file_size is None:
+            return False
+        if int(cur_file_size) != int(expected_file_size_before):
+            return False
     return True
 
 
@@ -1964,6 +2422,7 @@ def _write_wav_chunks_atomic(
     chunk_ops: dict[str, dict[str, Any]] | None = None,
     expected_audio_hash: str | None = None,
     expected_stat: os.stat_result | None = None,
+    expected_file_size_before: int | None = None,
     verify_meta_out: list[Any] | None = None,
 ) -> None:
     """Rebuild RIFF/WAVE file atomically preserving all unknown chunks and exact ``data`` stream."""
@@ -2093,6 +2552,7 @@ def _write_wav_chunks_atomic(
                 return src_fh.read(csz) == expected_body
 
             to_insert: list[tuple[int, int, int, bytes, bytes]] = []
+            ambiguous_inserts: list[tuple[int, int, int, bytes, bytes]] = []
             for order_fallback, kind in enumerate(("bext", "info", "ixml")):
                 act = actions[kind]
                 old_body = body_by_kind[kind]
@@ -2101,6 +2561,7 @@ def _write_wav_chunks_atomic(
                 if act != "deleted" and not (act == "updated" and kind not in updated_handled):
                     continue
                 op = chunk_ops.get(kind) or {}
+                is_ambiguous = False
                 # Anti-duplicate guard for idempotent retry undo when the block is already present.
                 if kind in base_first_surviving and _base_item_matches_body(
                     base_first_surviving[kind], old_body
@@ -2109,11 +2570,10 @@ def _write_wav_chunks_atomic(
                     if isinstance(raw_orig_count, int):
                         if base_kind_counts.get(kind, 0) >= raw_orig_count:
                             continue
-                    elif (
-                        op.get("before_same_kind") is not True
-                        or base_kind_counts.get(kind, 0) >= 2
-                    ):
+                    elif op.get("before_same_kind") is not True:
                         continue
+                    elif base_kind_counts.get(kind, 0) >= 2:
+                        is_ambiguous = True
                 raw_sp = op.get("stable_pos")
                 if isinstance(raw_sp, int):
                     pos = max(0, min(raw_sp, len(base_items)))
@@ -2129,7 +2589,40 @@ def _write_wav_chunks_atomic(
                     pos = min(pos, base_first_surviving[kind])
                 raw_oi = op.get("orig_index")
                 oi = raw_oi if isinstance(raw_oi, int) else order_fallback
-                to_insert.append((pos, oi, order_fallback, cid_by_kind[kind], old_body))
+                rec_ins = (pos, oi, order_fallback, cid_by_kind[kind], old_body)
+                if is_ambiguous:
+                    ambiguous_inserts.append(rec_ins)
+                else:
+                    to_insert.append(rec_ins)
+
+            if ambiguous_inserts:
+                if expected_file_size_before is None:
+                    raise ValueError(
+                        "旧版 WAV 备份缺少 orig_count 且缺少写前文件大小记录，"
+                        "无法确认重复块是否已完整还原，已拒绝撤销"
+                    )
+                base_file_size = 12
+                for mode, _bcid, _boff, bsz, bbody in base_items:
+                    item_sz = len(bbody) if mode == "mem" and bbody is not None else bsz
+                    base_file_size += 8 + item_sz + (item_sz & 1)
+                definite_ins_bytes = sum(
+                    8 + len(ib) + (len(ib) & 1) for _p, _oi, _fb, _c, ib in to_insert
+                )
+                ambiguous_ins_bytes = sum(
+                    8 + len(ib) + (len(ib) & 1)
+                    for _p, _oi, _fb, _c, ib in ambiguous_inserts
+                )
+                deficit = int(expected_file_size_before) - (
+                    base_file_size + definite_ins_bytes
+                )
+                if deficit == ambiguous_ins_bytes:
+                    to_insert.extend(ambiguous_inserts)
+                elif deficit != 0:
+                    raise ValueError(
+                        "旧版 WAV 备份缺少 orig_count 且当前文件大小与写前布局不匹配"
+                        f"（差值 {deficit} != 预期 {ambiguous_ins_bytes}），"
+                        "无法确认重复块是否已完整还原，已拒绝撤销"
+                    )
 
             to_insert.sort(key=lambda t: (t[0], t[1], t[2]))
             inserts_at: dict[int, list[tuple[str, bytes, int, int, bytes | None]]] = {}
@@ -2318,6 +2811,7 @@ def _write_wav_chunks_atomic(
                 expected_stat=st,
                 expected_audio_hash=pre_hash,
             ),
+            expected_version=_file_version_key(st),
         )
         _ensure_mtime_advanced(path, old_mtime_ns)
     except Exception:
@@ -2867,6 +3361,7 @@ def _write_mp3_atomic(
                 expected_audio_hash=pre_hash,
                 mp3_has_id3v1=detected_v1,
             ),
+            expected_version=_file_version_key(orig_st),
         )
         _ensure_mtime_advanced(path, old_mtime_ns)
     except Exception:
@@ -2995,6 +3490,7 @@ def _write_mutagen_atomic(
                 expected_audio_hash=pre_hash,
                 ogg_mode=ogg_mode if ogg_mode == "v2" else None,
             ),
+            expected_version=_file_version_key(orig_st),
         )
         _ensure_mtime_advanced(path, old_mtime_ns)
     except Exception:
@@ -3110,6 +3606,14 @@ def _restore_payload_to_path(
                 old_info=old_info,
                 old_ixml=old_ixml,
             )
+        raw_sz_before = (
+            backup_rec.get("file_size_before") if isinstance(backup_rec, dict) else None
+        )
+        expected_sz_before = (
+            int(raw_sz_before)
+            if isinstance(raw_sz_before, int) and not isinstance(raw_sz_before, bool)
+            else None
+        )
         _write_wav_chunks_atomic(
             path,
             new_bext=old_bext,
@@ -3120,6 +3624,7 @@ def _restore_payload_to_path(
             chunk_ops=chunk_ops,
             expected_audio_hash=expected_audio_hash,
             expected_stat=expected_stat,
+            expected_file_size_before=expected_sz_before,
         )
     else:
         _write_mutagen_atomic(
@@ -3392,6 +3897,7 @@ def _is_file_already_in_restored_state(
     *,
     ogg_hash_ver: Any = None,
     mp3_had_v1: bool | None = None,
+    backup_rec: dict[str, Any] | None = None,
 ) -> tuple[bool, str | None, tuple[bytes, os.stat_result] | None]:
     """Check if ``path`` already matches the pre-write restored layout & intact audio hash.
 
@@ -3426,12 +3932,22 @@ def _is_file_already_in_restored_state(
         )
         raw_chunk_ops = payload.get("chunk_ops")
         chunk_ops = raw_chunk_ops if isinstance(raw_chunk_ops, dict) else None
+        raw_sz_before = (
+            backup_rec.get("file_size_before") if isinstance(backup_rec, dict) else None
+        )
+        expected_sz_before = (
+            int(raw_sz_before)
+            if isinstance(raw_sz_before, int) and not isinstance(raw_sz_before, bool)
+            else None
+        )
         if not _is_wav_already_restored(
             cur_layout,
             old_bext=old_bext,
             old_info=old_info,
             old_ixml=old_ixml,
             chunk_ops=chunk_ops,
+            cur_file_size=int(cur_st.st_size),
+            expected_file_size_before=expected_sz_before,
         ):
             return False, None, None
         wav_box = (cur_raw, cur_st) if cur_raw is not None else None
@@ -3789,23 +4305,16 @@ def execute_write_back(
             if not log_journal or not added_new:
                 return
             if use_progress_journal:
-                try:
-                    _append_progress_record(
-                        progress_path,
-                        {
-                            "batch_id": batch_id,
-                            "op": op_name,
-                            "file_id": fid,
-                            "touched_disk": False,
-                        },
-                    )
-                except OSError:
-                    pass
+                _record_progress(
+                    {
+                        "batch_id": batch_id,
+                        "op": op_name,
+                        "file_id": fid,
+                        "touched_disk": False,
+                    }
+                )
             else:
-                try:
-                    _flush_manifest(completed=False)
-                except _ManifestFlushError:
-                    manifest_dirty = True
+                _flush_manifest(completed=False)
 
         succeeded: list[WriteFileOutcome] = []
         failed: list[WriteFileOutcome] = []
@@ -4293,6 +4802,23 @@ def undo_write_batch(
                 )
             )
 
+        aborted_untouched_fids: set[int] = set()
+        for pitem in planned_list:
+            if str(pitem.get("state") or "") == "aborted_untouched":
+                try:
+                    ufid = int(pitem["file_id"])
+                    if ufid not in recorded_fids:
+                        aborted_untouched_fids.add(ufid)
+                except (KeyError, TypeError, ValueError):
+                    pass
+        for raw_u in manifest.get("untouched_file_ids") or ():
+            try:
+                ufid = int(raw_u)
+                if ufid not in recorded_fids:
+                    aborted_untouched_fids.add(ufid)
+            except (TypeError, ValueError):
+                pass
+
         covered_unrec_fids: set[int] = set()
         if is_interrupted:
             # Reconcile unrecorded backup files present in batch_dir (e.g. manifest flush ENOSPC).
@@ -4309,6 +4835,9 @@ def undo_write_batch(
                         ):
                             continue
                         if name in recorded_backup_files:
+                            continue
+                        stem = name[:-5]
+                        if stem.isdigit() and int(stem) in aborted_untouched_fids:
                             continue
                         try:
                             if d_entry.is_file(follow_symlinks=False):
@@ -4336,7 +4865,11 @@ def undo_write_batch(
                         )
                     )
                     continue
-                if fid in recorded_fids or fid in covered_unrec_fids:
+                if (
+                    fid in recorded_fids
+                    or fid in covered_unrec_fids
+                    or fid in aborted_untouched_fids
+                ):
                     continue
                 covered_unrec_fids.add(fid)
                 p_info = planned_by_fid.get(fid) or {}
@@ -4360,6 +4893,7 @@ def undo_write_batch(
         lookup_fids = list(dict.fromkeys(lookup_fids_raw))
         live_recs = store.get_files_by_ids(lookup_fids) if lookup_fids else {}
 
+        newly_confirmed_untouched: list[int] = []
         if is_interrupted:
             # Reconcile planned items that have neither a manifest entry nor a backup file.
             for pitem in planned_list:
@@ -4369,7 +4903,11 @@ def undo_write_batch(
                     fid = int(pitem["file_id"])
                 except (KeyError, TypeError, ValueError):
                     continue
-                if fid in recorded_fids or fid in covered_unrec_fids:
+                if (
+                    fid in recorded_fids
+                    or fid in covered_unrec_fids
+                    or fid in aborted_untouched_fids
+                ):
                     continue
                 rec_now = live_recs.get(fid)
                 p_path = (
@@ -4383,6 +4921,9 @@ def undo_write_batch(
                     else str(pitem.get("filename") or p_path.name)
                 )
                 if _planned_item_confirmed_untouched(pitem, p_path):
+                    pitem["state"] = "aborted_untouched"
+                    aborted_untouched_fids.add(fid)
+                    newly_confirmed_untouched.append(fid)
                     continue
                 failed.append(
                     WriteFileOutcome(
@@ -4396,9 +4937,25 @@ def undo_write_batch(
 
         total = len(work_items)
         use_undo_journal = total > _LARGE_BATCH_JOURNAL_THRESHOLD
-        manifest_needs_final_flush = has_progress_log or (not manifest_exists)
+        manifest_needs_final_flush = (
+            has_progress_log or (not manifest_exists) or bool(newly_confirmed_untouched)
+        )
         if has_progress_log:
             _sanitize_progress_log(progress_path)
+        if use_undo_journal and newly_confirmed_untouched:
+            for ufid in newly_confirmed_untouched:
+                try:
+                    _append_progress_record(
+                        progress_path,
+                        {
+                            "batch_id": batch_id,
+                            "op": "skipped",
+                            "file_id": ufid,
+                            "touched_disk": False,
+                        },
+                    )
+                except OSError:
+                    break
 
         def _flush_manifest() -> None:
             nonlocal manifest_needs_final_flush
@@ -4565,18 +5122,24 @@ def undo_write_batch(
                     expected_sha,
                     ogg_hash_ver=ogg_hash_ver,
                     mp3_had_v1=mp3_had_v1,
+                    backup_rec=backup_rec,
                 )
                 if already_restored and already_sha is not None:
                     post_sha = already_sha
                     if already_wav is not None:
                         post_wav_box.append(already_wav)
                 else:
-                    if is_unrec and not _backup_record_matches_expected_written_state(
+                    if is_interrupted and not _backup_record_matches_expected_written_state(
                         backup_rec, path, ext
                     ):
+                        if is_unrec:
+                            raise ValueError(
+                                "未入清单备份与磁盘当前元数据不一致"
+                                "（可能已由后续批次写入），为防覆盖已拒绝撤销"
+                            )
                         raise ValueError(
-                            "未入清单备份与磁盘当前元数据不一致（可能已由后续批次写入），"
-                            "为防覆盖已拒绝撤销"
+                            "中断批次备份与磁盘当前元数据不一致"
+                            "（可能已由后续批次写入），为防覆盖已拒绝撤销"
                         )
                     post_sha = _verify_and_restore_audio(
                         path,

@@ -6,6 +6,7 @@ import errno
 import json
 import os
 import sqlite3
+import stat
 import threading
 import time
 import uuid
@@ -304,10 +305,20 @@ class LibraryVectorIndex:
         *,
         profile: str = "large",
         read_only: bool = False,
+        busy_timeout_ms: int | None = None,
     ) -> None:
         self.profile = resolve_profile(profile)
         self.directory = Path(directory)
         self._read_only = bool(read_only)
+        self._busy_timeout_ms = (
+            5000 if busy_timeout_ms is None else max(0, int(busy_timeout_ms))
+        )
+        self._sqlite_timeout_sec = max(0.05, self._busy_timeout_ms / 1000.0)
+        self._file_lock_timeout_sec = (
+            _LOCK_TIMEOUT_SEC
+            if busy_timeout_ms is None
+            else max(0.05, self._busy_timeout_ms / 1000.0)
+        )
         if not self._read_only and not self.directory.exists():
             self.directory.mkdir(parents=True, exist_ok=True)
         self.db_path = self.directory / "index.sqlite3"
@@ -324,6 +335,8 @@ class LibraryVectorIndex:
         self._conns: list[tuple[int, sqlite3.Connection]] = []
         self._active_conn_ids: set[int] = set()
         self._conn_uids: dict[int, int] = {}
+        self._immutable_conn_snaps: dict[int, tuple[Any, ...]] = {}
+        self._is_immutable = False
         self._next_conn_uid = 0
 
         self._text_cache_sig: tuple[int, int, int] | None = None
@@ -376,8 +389,11 @@ class LibraryVectorIndex:
         if self._read_only:
             raise PermissionError(f"Vector index {self.directory} is opened read-only")
 
-    def _write_file_lock(self, timeout_sec: float = _LOCK_TIMEOUT_SEC):
-        return _interprocess_file_lock(self.lock_path, timeout_sec=timeout_sec)
+    def _write_file_lock(self, timeout_sec: float | None = None):
+        eff_timeout = (
+            self._file_lock_timeout_sec if timeout_sec is None else float(timeout_sec)
+        )
+        return _interprocess_file_lock(self.lock_path, timeout_sec=eff_timeout)
 
     @staticmethod
     def _is_sqlite_lock_or_busy(exc: sqlite3.OperationalError) -> bool:
@@ -436,11 +452,41 @@ class LibraryVectorIndex:
                 return True
         return False
 
+    @staticmethod
+    def _stat_path_sig(path: Path) -> tuple[bool, int, int] | None:
+        try:
+            st = path.stat()
+            return (stat.S_ISDIR(st.st_mode), int(st.st_size), int(st.st_mtime_ns))
+        except FileNotFoundError:
+            return None
+        except OSError:
+            return (False, -1, -1)
+
+    def _immutable_disk_snapshot(
+        self,
+    ) -> tuple[
+        tuple[bool, int, int] | None,
+        tuple[bool, int, int] | None,
+        tuple[bool, int, int] | None,
+        tuple[bool, int, int] | None,
+    ]:
+        return (
+            self._stat_path_sig(self.db_path),
+            self._stat_path_sig(Path(f"{self.db_path}-wal")),
+            self._stat_path_sig(Path(f"{self.db_path}-journal")),
+            self._stat_path_sig(Path(f"{self.db_path}-shm")),
+        )
+
     def _connect_readonly_uri(self, conn_uri: str) -> sqlite3.Connection:
-        conn = sqlite3.connect(conn_uri, uri=True, check_same_thread=False)
+        conn = sqlite3.connect(
+            conn_uri,
+            uri=True,
+            timeout=self._sqlite_timeout_sec,
+            check_same_thread=False,
+        )
         try:
             conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA busy_timeout = 5000")
+            conn.execute(f"PRAGMA busy_timeout = {self._busy_timeout_ms}")
             conn.execute("PRAGMA cache_size = -65536")
             conn.execute("PRAGMA temp_store = MEMORY")
             try:
@@ -453,10 +499,10 @@ class LibraryVectorIndex:
             conn.close()
             raise
 
-    def _open_readonly_conn(self) -> sqlite3.Connection:
+    def _open_readonly_conn(self) -> tuple[sqlite3.Connection, tuple[Any, ...] | None]:
         uri = _sqlite_readonly_uri(self.db_path)
         try:
-            return self._connect_readonly_uri(uri)
+            return self._connect_readonly_uri(uri), None
         except sqlite3.OperationalError as exc:
             if (
                 not self.db_path.is_file()
@@ -464,23 +510,99 @@ class LibraryVectorIndex:
                 or self._has_pending_journal_sidecar()
             ):
                 raise
-        return self._connect_readonly_uri(f"{uri}&immutable=1")
+        snap = self._immutable_disk_snapshot()
+        return self._connect_readonly_uri(f"{uri}&immutable=1"), snap
+
+    def _register_thread_conn(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        immutable_snap: tuple[Any, ...] | None = None,
+    ) -> None:
+        self._local.conn = conn
+        tid = threading.get_ident()
+        with self._conns_lock:
+            self._next_conn_uid += 1
+            self._conns.append((tid, conn))
+            self._active_conn_ids.add(id(conn))
+            self._conn_uids[id(conn)] = self._next_conn_uid
+            if immutable_snap is not None:
+                self._immutable_conn_snaps[id(conn)] = immutable_snap
+            self._is_immutable = bool(self._immutable_conn_snaps)
+
+    def _unregister_and_close_conn(self, conn: sqlite3.Connection) -> None:
+        cur_tid = threading.get_ident()
+        with self._conns_lock:
+            self._conns = [
+                (tid, c) for tid, c in self._conns if not (tid == cur_tid and c is conn)
+            ]
+            self._active_conn_ids.discard(id(conn))
+            self._conn_uids.pop(id(conn), None)
+            self._immutable_conn_snaps.pop(id(conn), None)
+            self._is_immutable = bool(self._immutable_conn_snaps)
+        if getattr(self._local, "conn", None) is conn:
+            self._local.conn = None
+        try:
+            conn.close()
+        except sqlite3.Error:
+            pass
+
+    def _refresh_immutable_conn(
+        self, conn: sqlite3.Connection, saved_snap: tuple[Any, ...]
+    ) -> sqlite3.Connection:
+        cur_snap = self._immutable_disk_snapshot()
+        disk_changed = cur_snap != saved_snap
+        has_pending = self._has_pending_journal_sidecar()
+        uri = _sqlite_readonly_uri(self.db_path)
+        try:
+            new_conn = self._connect_readonly_uri(uri)
+        except sqlite3.OperationalError as exc:
+            if not disk_changed and not has_pending and self._is_static_readonly_open_error(exc):
+                return conn
+            self._unregister_and_close_conn(conn)
+            self._invalidate_mem_caches(text=True, audio=True)
+            if (
+                not self.db_path.is_file()
+                or not self._is_static_readonly_open_error(exc)
+                or self._has_pending_journal_sidecar()
+            ):
+                raise
+            fresh_snap = self._immutable_disk_snapshot()
+            new_conn = self._connect_readonly_uri(f"{uri}&immutable=1")
+            self._register_thread_conn(new_conn, immutable_snap=fresh_snap)
+            return new_conn
+        self._unregister_and_close_conn(conn)
+        self._invalidate_mem_caches(text=True, audio=True)
+        self._register_thread_conn(new_conn, immutable_snap=None)
+        return new_conn
 
     def _conn(self) -> sqlite3.Connection:
         conn: sqlite3.Connection | None = getattr(self._local, "conn", None)
         if conn is not None:
+            saved_snap: tuple[Any, ...] | None = None
+            is_active = False
             with self._conns_lock:
-                if id(conn) in self._active_conn_ids:
+                is_active = id(conn) in self._active_conn_ids
+                if is_active:
+                    saved_snap = self._immutable_conn_snaps.get(id(conn))
+            if is_active:
+                if saved_snap is None:
                     return conn
+                return self._refresh_immutable_conn(conn, saved_snap)
             self._local.conn = None
             conn = None
+        immutable_snap: tuple[Any, ...] | None = None
         if self._read_only:
-            conn = self._open_readonly_conn()
+            conn, immutable_snap = self._open_readonly_conn()
         else:
-            conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+            conn = sqlite3.connect(
+                str(self.db_path),
+                timeout=self._sqlite_timeout_sec,
+                check_same_thread=False,
+            )
             try:
                 conn.row_factory = sqlite3.Row
-                conn.execute("PRAGMA busy_timeout = 5000")
+                conn.execute(f"PRAGMA busy_timeout = {self._busy_timeout_ms}")
                 conn.execute("PRAGMA cache_size = -65536")
                 conn.execute("PRAGMA temp_store = MEMORY")
                 conn.execute("PRAGMA journal_mode = WAL")
@@ -493,13 +615,7 @@ class LibraryVectorIndex:
             except BaseException:
                 conn.close()
                 raise
-        self._local.conn = conn
-        tid = threading.get_ident()
-        with self._conns_lock:
-            self._next_conn_uid += 1
-            self._conns.append((tid, conn))
-            self._active_conn_ids.add(id(conn))
-            self._conn_uids[id(conn)] = self._next_conn_uid
+        self._register_thread_conn(conn, immutable_snap=immutable_snap)
         return conn
 
     def _validate_existing_meta(self, conn: sqlite3.Connection) -> dict[str, str]:
@@ -581,18 +697,7 @@ class LibraryVectorIndex:
         conn: sqlite3.Connection | None = getattr(self._local, "conn", None)
         if conn is None:
             return
-        self._local.conn = None
-        cur_tid = threading.get_ident()
-        with self._conns_lock:
-            self._conns = [
-                (tid, c) for tid, c in self._conns if not (tid == cur_tid and c is conn)
-            ]
-            self._active_conn_ids.discard(id(conn))
-            self._conn_uids.pop(id(conn), None)
-        try:
-            conn.close()
-        except sqlite3.Error:
-            pass
+        self._unregister_and_close_conn(conn)
 
     def close(self, *, skip_thread_ids: set[int] | None = None) -> None:
         skip = skip_thread_ids or set()
@@ -607,7 +712,9 @@ class LibraryVectorIndex:
                     to_close.append(conn)
                     self._active_conn_ids.discard(id(conn))
                     self._conn_uids.pop(id(conn), None)
+                    self._immutable_conn_snaps.pop(id(conn), None)
             self._conns = kept
+            self._is_immutable = bool(self._immutable_conn_snaps)
         if cur_tid not in skip:
             self._local.conn = None
         for conn in to_close:
@@ -655,14 +762,16 @@ class LibraryVectorIndex:
         )
 
     def _invalidate_mem_caches(self, *, text: bool = False, audio: bool = False) -> None:
+        if text or audio:
+            with self._lock:
+                if text:
+                    self._text_cache_sig = None
+                    self._text_meta_rev = None
+                if audio:
+                    self._audio_cache_sig = None
+                    self._audio_meta_rev = None
         with self._cov_lock:
             self._coverage_cache = None
-        if text:
-            self._text_cache_sig = None
-            self._text_meta_rev = None
-        if audio:
-            self._audio_cache_sig = None
-            self._audio_meta_rev = None
 
     # -- status & incremental maps ----------------------------------------
     @staticmethod
