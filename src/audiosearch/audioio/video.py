@@ -10,6 +10,8 @@ from typing import Any
 
 import numpy as np
 
+from audiosearch.fs_paths import to_fs_path
+
 from .errors import DecodeError, UnsupportedFormatError
 
 VIDEO_EXTENSIONS = frozenset({".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v"})
@@ -147,7 +149,7 @@ def probe_video(path: str | Path) -> VideoProbeInfo:
     av = _import_av()
     file_path = Path(path)
     try:
-        container = av.open(str(file_path), mode="r")
+        container = av.open(to_fs_path(file_path), mode="r")
     except Exception as exc:
         raise DecodeError(f"无法打开视频文件：{file_path.name}") from exc
 
@@ -221,7 +223,7 @@ class PyAvAudioReader:
         self._av = av
         self._path = Path(path)
         try:
-            self._container = av.open(str(self._path), mode="r")
+            self._container = av.open(to_fs_path(self._path), mode="r")
         except Exception as exc:
             raise DecodeError(f"无法打开视频音轨：{self._path.name}") from exc
 

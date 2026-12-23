@@ -590,28 +590,10 @@ class VectorIndexer:
             index = LibraryVectorIndex(self.vector_dir, profile=self.profile)
             prof = index.profile
 
-            if root_id is None and not folder_rel_path and limit is None:
-                pruned_text, pruned_audio = index.prune_missing_file_ids(store.all_file_ids())
-
-            all_records: list[FileRecord] = []
-            if limit != 0:
-                for chunk in store.iter_files_for_indexing(
-                    root_id=root_id,
-                    folder_rel_path=folder_rel_path,
-                    online_only=True,
-                    batch_size=500,
-                ):
-                    if self._cancel_event.is_set():
-                        status = "cancelled"
-                        break
-                    all_records.extend(chunk)
-                    if limit is not None and len(all_records) >= limit:
-                        all_records = all_records[:limit]
-                        break
-
-            total_files = len(all_records)
+            total_files = 0
             text_done = 0
             audio_done = 0
+            last_prep_emit = 0.0
 
             def emit(phase: str, st: str, msg: str, t0: float, count_done: int) -> None:
                 if on_progress is None:
@@ -633,11 +615,62 @@ class VectorIndexer:
                     )
                 )
 
+            def emit_prepare(msg: str, *, force: bool = False) -> None:
+                nonlocal last_prep_emit
+                now_mono = time.perf_counter()
+                if not force and (now_mono - last_prep_emit) < 0.2:
+                    return
+                last_prep_emit = now_mono
+                emit("prepare", "indexing", msg, started, 0)
+
+            if self._wait_if_paused(
+                lambda: emit("prepare", "paused", "AI 建库已暂停（准备阶段）", started, 0)
+            ):
+                status = "cancelled"
+
+            if status != "cancelled" and root_id is None and not folder_rel_path and limit is None:
+                emit_prepare("AI 建库准备：校验索引一致性…", force=True)
+                pruned_text, pruned_audio = index.prune_missing_file_ids(store.all_file_ids())
+
+            all_records: list[FileRecord] = []
+            if status != "cancelled" and limit != 0:
+                emit_prepare("AI 建库准备：读取素材清单…", force=True)
+                for chunk in store.iter_files_for_indexing(
+                    root_id=root_id,
+                    folder_rel_path=folder_rel_path,
+                    online_only=True,
+                    batch_size=500,
+                ):
+                    if self._wait_if_paused(
+                        lambda: emit("prepare", "paused", "AI 建库已暂停（准备阶段）", started, 0)
+                    ):
+                        status = "cancelled"
+                        break
+                    all_records.extend(chunk)
+                    emit_prepare(f"AI 建库准备：读取素材清单 {len(all_records):,}…")
+                    if limit is not None and len(all_records) >= limit:
+                        all_records = all_records[:limit]
+                        break
+
+            total_files = len(all_records)
+
             # -- Phase 1: Text Embeddings (Qwen3-0.6B MRL 512d) -------------
             if status != "cancelled" and not audio_only and total_files > 0:
+                emit_prepare("AI 建库准备：比对文本增量…", force=True)
                 existing_text = index.indexed_text_map()
                 text_todo: list[tuple[FileRecord, str, str]] = []
-                for rec in all_records:
+                for idx_i, rec in enumerate(all_records):
+                    if (idx_i & 4095) == 0:
+                        if self._wait_if_paused(
+                            lambda: emit(
+                                "prepare", "paused", "AI 建库已暂停（准备阶段）", started, 0
+                            )
+                        ):
+                            status = "cancelled"
+                            break
+                        if idx_i > 0:
+                            prep_pct = int(round((idx_i / total_files) * 100.0))
+                            emit_prepare(f"AI 建库准备：比对文本增量 {prep_pct}%…")
                     mtxt = build_file_meta_text(rec)
                     h = text_input_hash(mtxt)
                     prev = existing_text.get(rec.id)
@@ -647,7 +680,7 @@ class VectorIndexer:
                         text_todo.append((rec, mtxt, h))
                 text_done = reused_text
 
-                if text_todo:
+                if status != "cancelled" and text_todo:
                     if self._wait_if_paused(
                         lambda: emit("text", "paused", "AI 建库已暂停（文本阶段）", started, 0)
                     ):
@@ -744,7 +777,7 @@ class VectorIndexer:
                                 and hasattr(encoder, "close")
                             ):
                                 encoder.close()
-                else:
+                elif status != "cancelled":
                     emit("text", "indexing", f"文本索引已全部复用 ({reused_text}/{total_files})", started, 0)
 
             if self._cancel_event.is_set():
@@ -752,12 +785,25 @@ class VectorIndexer:
 
             # -- Phase 2: Audio Embeddings (CLAP2-Large/Small BF16) ---------
             if status != "cancelled" and not text_only and total_files > 0:
+                emit_prepare("AI 建库准备：比对声波增量…", force=True)
                 existing_audio = index.indexed_audio_coverage_map()
                 audio_records, video_probe_versions = _refresh_video_audio_snapshots(
                     store, all_records
                 )
+                audio_total = max(1, len(audio_records))
                 audio_todo: list[FileRecord] = []
-                for rec in audio_records:
+                for idx_i, rec in enumerate(audio_records):
+                    if (idx_i & 8191) == 0:
+                        if self._wait_if_paused(
+                            lambda: emit(
+                                "prepare", "paused", "AI 建库已暂停（准备阶段）", started, 0
+                            )
+                        ):
+                            status = "cancelled"
+                            break
+                        if idx_i > 0:
+                            prep_pct = int(round((idx_i / audio_total) * 100.0))
+                            emit_prepare(f"AI 建库准备：比对声波增量 {prep_pct}%…")
                     if rec.sample_rate <= 0 or rec.channels <= 0 or rec.duration_sec <= 0:
                         skipped_audio += 1
                         continue
@@ -777,7 +823,7 @@ class VectorIndexer:
                         audio_todo.append(rec)
                 audio_done = reused_audio + skipped_audio
 
-                if audio_todo:
+                if status != "cancelled" and audio_todo:
                     if self._wait_if_paused(
                         lambda: emit("audio", "paused", "AI 建库已暂停（声波阶段）", started, 0)
                     ):
@@ -1006,7 +1052,7 @@ class VectorIndexer:
                                 and hasattr(a_encoder, "close")
                             ):
                                 a_encoder.close()
-                else:
+                elif status != "cancelled":
                     msg = (
                         f"声波索引已完成 ({audio_done}/{total_files}，"
                         f"跳过 {skipped_audio} 个无音轨/空音频)"

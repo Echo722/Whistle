@@ -66,6 +66,18 @@ from audiosearch.browser.waveform_delegate import (
     WaveformItemDelegate,
     paint_selection_chrome,
 )
+from audiosearch.fs_paths import (
+    safe_path_exists as _win_path_exists,
+)
+from audiosearch.fs_paths import (
+    strip_extended_prefix as _strip_win32_extended_prefix,  # noqa: F401
+)
+from audiosearch.fs_paths import (
+    to_win32_extended_path as _to_win32_extended_path,  # noqa: F401
+)
+from audiosearch.fs_paths import (
+    to_win32_short_path as _to_win32_short_path,
+)
 from audiosearch.library.natural_sort import natural_path_sort_key, natural_sort_key
 from audiosearch.library.store import (
     FileRecord,
@@ -2473,59 +2485,6 @@ def _is_win32_low_integrity() -> bool:
                 kernel32.CloseHandle(h_token)
             except Exception:
                 pass
-
-
-def _to_win32_extended_path(path_str: str) -> str:
-    if path_str.startswith("\\\\?\\"):
-        return path_str
-    if path_str.startswith("\\\\"):
-        return f"\\\\?\\UNC\\{path_str[2:]}"
-    return f"\\\\?\\{path_str}"
-
-
-def _strip_win32_extended_prefix(path_str: str) -> str:
-    if path_str.startswith("\\\\?\\UNC\\"):
-        return f"\\\\{path_str[8:]}"
-    if path_str.startswith("\\\\?\\"):
-        return path_str[4:]
-    return path_str
-
-
-def _win_path_exists(path: Path) -> bool:
-    try:
-        if path.exists():
-            return True
-    except OSError:
-        pass
-    if os.name == "nt":
-        raw = str(path)
-        if len(raw) >= 248 and not raw.startswith("\\\\?\\"):
-            try:
-                return os.path.exists(_to_win32_extended_path(raw))
-            except OSError:
-                return False
-    return False
-
-
-def _to_win32_short_path(path_str: str) -> str | None:
-    if os.name != "nt":
-        return None
-    try:
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        kernel32.GetShortPathNameW.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_uint]
-        kernel32.GetShortPathNameW.restype = ctypes.c_uint
-        src = _to_win32_extended_path(path_str)
-        need = int(kernel32.GetShortPathNameW(src, None, 0))
-        if need <= 0:
-            return None
-        buf = ctypes.create_unicode_buffer(need + 1)
-        written = int(kernel32.GetShortPathNameW(src, buf, len(buf)))
-        if written <= 0:
-            return None
-        short = _strip_win32_extended_prefix(buf.value)
-        return short or None
-    except Exception:
-        return None
 
 
 def _win32_shell_execute_explorer(target: str, *, select: bool = True) -> bool:

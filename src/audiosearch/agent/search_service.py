@@ -67,10 +67,9 @@ def _path_in_excluded_roots(path_val: Any, prefixes: list[str]) -> bool:
 
 
 def _safe_is_file(path: Path) -> bool:
-    try:
-        return path.is_file()
-    except OSError:
-        return False
+    from audiosearch.fs_paths import safe_is_file
+
+    return safe_is_file(path)
 
 
 def _parse_int_id(raw: Any, label: str = "file_id") -> int:

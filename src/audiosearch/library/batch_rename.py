@@ -12,6 +12,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from audiosearch.fs_paths import (
+    safe_access,
+    safe_open,
+    safe_rename,
+    safe_replace,
+    safe_stat,
+    safe_unlink,
+)
 from audiosearch.library.schema import open_connection
 from audiosearch.library.store import FileRecord, LibraryStore, safe_path_exists
 
@@ -184,11 +192,11 @@ def _build_rel_path(old_rel_path: str, new_filename: str) -> str:
 
 def _can_write_file(path: Path) -> bool:
     try:
-        st = path.stat()
+        st = safe_stat(path)
         return (
             stat.S_ISREG(st.st_mode)
             and bool(st.st_mode & stat.S_IWRITE)
-            and os.access(path, os.W_OK)
+            and safe_access(path, os.W_OK)
         )
     except OSError:
         return False
@@ -199,8 +207,8 @@ def _validate_target_path_length(candidate_path: Path, candidate_name: str) -> s
         return "目标文件名超过 255 字符上限"
     if os.name == "nt":
         path_str = str(candidate_path)
-        if not path_str.startswith("\\\\?\\") and len(path_str) >= 260:
-            return "目标完整路径长度超过 Windows MAX_PATH(260) 上限"
+        if len(path_str) >= 32000:
+            return "目标完整路径长度超过 Windows 扩展路径上限"
     return None
 
 
@@ -216,31 +224,31 @@ _WIN_REPLACE_BACKOFFS = (0.02, 0.04, 0.06, 0.08, 0.10)
 
 def _replace_file_atomic(src: Path, dst: Path) -> None:
     if os.name != "nt":
-        os.replace(src, dst)
+        safe_replace(src, dst)
         return
     for delay in _WIN_REPLACE_BACKOFFS:
         try:
-            os.replace(src, dst)
+            safe_replace(src, dst)
             return
         except OSError as exc:
             winerr = getattr(exc, "winerror", None)
             if not isinstance(exc, PermissionError) and winerr not in (5, 32):
                 raise
             time.sleep(delay)
-    os.replace(src, dst)
+    safe_replace(src, dst)
 
 
 def _write_manifest_atomic(manifest_path: Path, data: dict[str, Any]) -> None:
     tmp = manifest_path.with_name(f".{manifest_path.name}.{uuid.uuid4().hex[:8]}.tmp")
     raw = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
     try:
-        with tmp.open("wb") as fh:
+        with safe_open(tmp, "wb") as fh:
             fh.write(raw)
             fh.flush()
             os.fsync(fh.fileno())
         _replace_file_atomic(tmp, manifest_path)
     except Exception:
-        tmp.unlink(missing_ok=True)
+        safe_unlink(tmp, missing_ok=True)
         raise
 
 
@@ -497,14 +505,14 @@ def _two_phase_rename(pairs: list[tuple[Path, Path]]) -> None:
             tmp_p = old_p.with_name(f".r_{token}_{idx}")
             while safe_path_exists(tmp_p):
                 tmp_p = old_p.with_name(f".r_{uuid.uuid4().hex[:8]}_{idx}")
-            os.rename(old_p, tmp_p)
+            safe_rename(old_p, tmp_p)
             staged.append((old_p, tmp_p, new_p))
     except Exception as exc:
         rollback_errors: list[str] = []
         for old_p, tmp_p, _new_p in reversed(staged):
             try:
                 if safe_path_exists(tmp_p):
-                    os.rename(tmp_p, old_p)
+                    safe_rename(tmp_p, old_p)
             except OSError as rb_exc:
                 rollback_errors.append(f"{tmp_p.name}->{old_p.name}: {rb_exc}")
         if rollback_errors:
@@ -517,7 +525,7 @@ def _two_phase_rename(pairs: list[tuple[Path, Path]]) -> None:
     try:
         # Phase 2: tmp -> final new_p
         for old_p, tmp_p, new_p in staged:
-            os.rename(tmp_p, new_p)
+            safe_rename(tmp_p, new_p)
             moved_final.append((old_p, tmp_p, new_p))
     except Exception as exc:
         rollback_errors = []
@@ -525,13 +533,13 @@ def _two_phase_rename(pairs: list[tuple[Path, Path]]) -> None:
         for _old_p, tmp_p, new_p in reversed(moved_final):
             try:
                 if safe_path_exists(new_p):
-                    os.rename(new_p, tmp_p)
+                    safe_rename(new_p, tmp_p)
             except OSError as rb_exc:
                 rollback_errors.append(f"{new_p.name}->{tmp_p.name}: {rb_exc}")
         for old_p, tmp_p, _new_p in reversed(staged):
             try:
                 if safe_path_exists(tmp_p):
-                    os.rename(tmp_p, old_p)
+                    safe_rename(tmp_p, old_p)
             except OSError as rb_exc:
                 rollback_errors.append(f"{tmp_p.name}->{old_p.name}: {rb_exc}")
         if rollback_errors:

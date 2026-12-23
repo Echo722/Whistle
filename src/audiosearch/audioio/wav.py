@@ -16,6 +16,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO, Final
 
+from audiosearch.fs_paths import safe_open
+
 from .errors import DecodeError, UnsupportedFormatError
 
 PCM = 0x0001
@@ -180,5 +182,5 @@ def parse_wav(stream: BinaryIO, *, file_size: int | None = None) -> WavInfo:
 
 
 def read_wav_info(path: Path) -> WavInfo:
-    with path.open("rb") as stream:
+    with safe_open(path, "rb") as stream:
         return parse_wav(stream)

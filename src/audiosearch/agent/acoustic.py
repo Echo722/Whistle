@@ -18,6 +18,8 @@ import numpy as np
 
 from audiosearch.audioio.decode import open_audio_file
 from audiosearch.audioio.resample import resample as polyphase_resample
+from audiosearch.fs_paths import safe_is_file as _fs_safe_is_file
+from audiosearch.fs_paths import safe_stat
 
 _NOTE_NAMES = ("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
 _EPS = 1e-9
@@ -27,10 +29,7 @@ _INSPECT_CACHE: OrderedDict[tuple[Any, ...], dict[str, Any]] = OrderedDict()
 
 
 def _safe_is_file(path: Path) -> bool:
-    try:
-        return path.is_file()
-    except OSError:
-        return False
+    return _fs_safe_is_file(path)
 
 
 def _sanitize_audio(arr: np.ndarray) -> np.ndarray:
@@ -882,7 +881,7 @@ def inspect_audio_file(
     base_cache_prefix: tuple[Any, ...] | None = None
     if use_cache and _safe_is_file(file_path):
         try:
-            st = file_path.stat()
+            st = safe_stat(file_path)
             base_cache_prefix = (
                 str(file_path.resolve()),
                 int(st.st_mtime_ns),

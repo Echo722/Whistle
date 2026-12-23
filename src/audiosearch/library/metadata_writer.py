@@ -36,6 +36,12 @@ from audiosearch.catalog.embedded import (
     parse_ixml_bytes_safe,
     read_embedded_metadata,
 )
+from audiosearch.fs_paths import (
+    safe_open,
+    safe_stat,
+    safe_unlink,
+    to_fs_path,
+)
 from audiosearch.library.metadata_fields import (
     EDITABLE_FIELD_KEYS,
     FIELD_SPEC_MAP,
@@ -79,12 +85,7 @@ _WIN_RENAME_FLAGS_POSIX_REPLACE = 0x01 | 0x02
 
 
 def _win_long_path(path: Path) -> str:
-    abs_p = os.path.abspath(str(path))
-    if abs_p.startswith("\\\\?\\") or len(abs_p) < 248:
-        return abs_p
-    if abs_p.startswith("\\\\"):
-        return "\\\\?\\UNC\\" + abs_p[2:]
-    return "\\\\?\\" + abs_p
+    return to_fs_path(os.path.abspath(str(path)))
 
 
 def _get_win_kernel32() -> tuple[Any, Any, int, int]:
@@ -180,7 +181,7 @@ def _win_guarded_replace_atomic(
     try:
         try:
             st_guard = os.fstat(fd_guard)
-            st_path = os.stat(dst)
+            st_path = safe_stat(dst)
         except OSError as exc:
             if _is_windows_sharing_lock_error(exc):
                 raise
@@ -239,7 +240,7 @@ def _win_guarded_replace_atomic(
 
     # Fallback only when OS/FS lacks FileRenameInfoEx POSIX semantics.
     try:
-        st_fallback = os.stat(dst)
+        st_fallback = safe_stat(dst)
     except OSError as exc:
         if _is_windows_sharing_lock_error(exc):
             raise
@@ -248,7 +249,7 @@ def _win_guarded_replace_atomic(
         ) from exc
     if _file_version_key(st_fallback) != expected_version:
         raise AudioIntegrityError("目标文件在替换前已被外部修改，已中止并保留外部改动")
-    os.replace(src, dst)
+    os.replace(to_fs_path(src), to_fs_path(dst))
 
 
 def _file_version_key(st: os.stat_result) -> tuple[int, int, int, int]:
@@ -421,7 +422,7 @@ def _read_small_bytes_fast(
     post_stat_out: list[os.stat_result] | None = None,
 ) -> tuple[bytes | None, os.stat_result]:
     """Single-open fast read for files ``<= max_bytes`` using raw OS descriptors."""
-    fd = os.open(str(path), os.O_RDONLY | _O_BINARY)
+    fd = os.open(to_fs_path(path), os.O_RDONLY | _O_BINARY)
     try:
         st = os.fstat(fd)
         size = st.st_size
@@ -449,7 +450,7 @@ def _read_small_bytes_fast(
 
 def _read_json_file_fast(path: Path) -> Any:
     """Read and parse a UTF-8 JSON file with minimal OS syscalls."""
-    fd = os.open(str(path), os.O_RDONLY | _O_BINARY)
+    fd = os.open(to_fs_path(path), os.O_RDONLY | _O_BINARY)
     try:
         first = os.read(fd, 1_048_576)
         if len(first) < 1_048_576:
@@ -469,7 +470,7 @@ def _read_json_file_fast(path: Path) -> Any:
 
 def _write_bytes_fsync_fast(path: Path, data: bytes | bytearray) -> None:
     """Write ``data`` to ``path`` via raw OS fd with ``os.fsync`` in minimal syscalls."""
-    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | _O_BINARY, 0o666)
+    fd = os.open(to_fs_path(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | _O_BINARY, 0o666)
     try:
         mv = memoryview(data)
         total = len(mv)
@@ -902,13 +903,28 @@ def _active_write_batch(batch_id: str, batch_dir: Path) -> Iterator[None]:
             _ACTIVE_WRITE_BATCHES.discard(batch_id)
 
 
+def _make_temp_sibling_path(path: Path) -> Path:
+    """Create a sibling temp path staying within filesystem filename limits (255)."""
+    prefix = f".audiosearch_tmp_{uuid.uuid4().hex[:10]}_"
+    name = path.name
+    candidate = f"{prefix}{name}"
+    if os.name == "nt":
+        if len(candidate) <= 255:
+            return path.with_name(candidate)
+        budget = max(1, 255 - len(prefix))
+        return path.with_name(f"{prefix}{name[-budget:]}")
+    if len(candidate.encode("utf-8")) <= 255:
+        return path.with_name(candidate)
+    return path.with_name(f"{prefix.rstrip('_')}{path.suffix}")
+
+
 def _ensure_mtime_advanced(path: Path, old_mtime_ns: int) -> None:
     """Ensure ``path`` mtime_ns strictly increases after a content-modifying rewrite."""
     try:
-        st = path.stat()
+        st = safe_stat(path)
         if st.st_mtime_ns <= old_mtime_ns:
             target_ns = max(time.time_ns(), old_mtime_ns + 1_000_000)
-            os.utime(path, ns=(max(st.st_atime_ns, target_ns), target_ns))
+            os.utime(to_fs_path(path), ns=(max(st.st_atime_ns, target_ns), target_ns))
     except OSError:
         pass
 
@@ -941,6 +957,8 @@ def _replace_file_atomic(
             if use_win_guard:
                 assert expected_version is not None
                 _win_guarded_replace_atomic(src, dst, expected_version)
+            elif os.replace is _DEFAULT_OS_REPLACE:
+                os.replace(to_fs_path(src), to_fs_path(dst))
             else:
                 os.replace(src, dst)
             return
@@ -1112,7 +1130,7 @@ def _hash_wav_data_chunk_impl(
     if raw is not None:
         return _hash_wav_data_from_bytes(raw, path.name)
     size_total = st.st_size
-    with path.open("rb") as fh:
+    with safe_open(path, "rb") as fh:
         hdr = fh.read(12)
         if len(hdr) < 12 or hdr[:4] != b"RIFF" or hdr[8:12] != b"WAVE":
             raise ValueError(f"仅支持标准 RIFF/WAVE 文件写回与校验：{path.name}")
@@ -1144,8 +1162,8 @@ def hash_wav_data_chunk(path: Path) -> str:
 def _hash_aiff_ssnd_chunk_impl(
     path: Path, *, post_stat_out: list[os.stat_result] | None = None
 ) -> str:
-    size_total = path.stat().st_size
-    with path.open("rb") as fh:
+    size_total = safe_stat(path).st_size
+    with safe_open(path, "rb") as fh:
         hdr = fh.read(12)
         if len(hdr) < 12 or hdr[:4] != b"FORM" or hdr[8:12] not in (b"AIFF", b"AIFC"):
             raise ValueError(f"仅支持标准 FORM/AIFF 文件：{path.name}")
@@ -1177,8 +1195,8 @@ def hash_aiff_ssnd_chunk(path: Path) -> str:
 def _hash_flac_audio_frames_impl(
     path: Path, *, post_stat_out: list[os.stat_result] | None = None
 ) -> str:
-    size_total = path.stat().st_size
-    with path.open("rb") as fh:
+    size_total = safe_stat(path).st_size
+    with safe_open(path, "rb") as fh:
         if fh.read(4) != b"fLaC":
             raise ValueError(f"不是有效的 FLAC 文件：{path.name}")
         pos = 4
@@ -1441,8 +1459,8 @@ def _hash_mp3_audio_frames_impl(
     has_id3v1: bool | None = None,
     post_stat_out: list[os.stat_result] | None = None,
 ) -> str:
-    size_total = path.stat().st_size
-    with path.open("rb") as fh:
+    size_total = safe_stat(path).st_size
+    with safe_open(path, "rb") as fh:
         start, _v2_ver = _mp3_id3v2_info(fh, size_total)
         _has_v1, end = _detect_mp3_tail(fh, start, size_total, has_id3v1=has_id3v1)
         if end <= start:
@@ -1463,7 +1481,7 @@ def _hash_ogg_audio_packets_impl(
 ) -> str:
     """Stream-hash Ogg packets per bitstream serial, excluding Vorbis/Opus comment headers."""
     h = hashlib.sha256()
-    file_size = path.stat().st_size
+    file_size = safe_stat(path).st_size
     # serial -> [packet_buf, packet_idx, comment_skipped]
     streams: dict[int, list[Any]] = {}
     found_page = False
@@ -1485,7 +1503,7 @@ def _hash_ogg_audio_packets_impl(
         state[1] = p_idx + 1
         buf.clear()
 
-    with path.open("rb") as fh:
+    with safe_open(path, "rb") as fh:
         while True:
             hdr = fh.read(27)
             if not hdr:
@@ -1558,7 +1576,7 @@ def _hash_ogg_audio_packets_v1(
     packet_idx = 0
     packet_buf = bytearray()
     found_page = False
-    with path.open("rb") as fh:
+    with safe_open(path, "rb") as fh:
         while True:
             hdr = fh.read(27)
             if len(hdr) < 27:
@@ -1654,7 +1672,7 @@ def _verify_target_unchanged_before_replace(
             )
         else:
             raw_now = None
-            st_now = path.stat()
+            st_now = safe_stat(path)
     except OSError as exc:
         if os.name == "nt" and _is_windows_sharing_lock_error(exc):
             raise
@@ -1733,7 +1751,7 @@ def _verify_target_unchanged_before_replace(
             ) from exc
 
         try:
-            st_post = path.stat()
+            st_post = safe_stat(path)
         except OSError as exc:
             if os.name == "nt" and _is_windows_sharing_lock_error(exc):
                 raise
@@ -1822,7 +1840,7 @@ def _walk_riff_chunks(path: Path) -> list[tuple[bytes, int, int]]:
     raw, st = _read_small_bytes_fast(path, _COPY_BUF_BYTES)
     if raw is not None:
         return _walk_riff_chunks_bytes(raw, path.name)
-    with path.open("rb") as fh:
+    with safe_open(path, "rb") as fh:
         return _walk_riff_chunks_fh(fh, st.st_size, path.name)
 
 
@@ -2426,7 +2444,7 @@ def _write_wav_chunks_atomic(
     verify_meta_out: list[Any] | None = None,
 ) -> None:
     """Rebuild RIFF/WAVE file atomically preserving all unknown chunks and exact ``data`` stream."""
-    tmp_path = path.with_name(f".audiosearch_tmp_{uuid.uuid4().hex[:10]}_{path.name}")
+    tmp_path = _make_temp_sibling_path(path)
     out_items: list[tuple[str, bytes, int, int, bytes | None]] = []
 
     src_fh: BinaryIO | None = None
@@ -2449,7 +2467,7 @@ def _write_wav_chunks_atomic(
             else:
                 pre_hash = hash_wav_data_chunk(path)
         else:
-            src_fh = path.open("rb")
+            src_fh = safe_open(path, "rb")
             chunks = _walk_riff_chunks_fh(src_fh, file_size, path.name)
             if _wav_fast_hash_enabled():
                 data_span: tuple[int, int] | None = None
@@ -2718,7 +2736,7 @@ def _write_wav_chunks_atomic(
                 _write_bytes_fsync_fast(tmp_path, out_buf)
             else:
                 assert src_fh is not None
-                with tmp_path.open("wb") as dst:
+                with safe_open(tmp_path, "wb") as dst:
                     pending = bytearray()
                     pending.extend(b"RIFF")
                     pending.extend(struct.pack("<I", riff_payload))
@@ -2763,7 +2781,7 @@ def _write_wav_chunks_atomic(
                     dst.flush()
                     os.fsync(dst.fileno())
         except Exception:
-            tmp_path.unlink(missing_ok=True)
+            safe_unlink(tmp_path, missing_ok=True)
             raise
     finally:
         if src_fh is not None:
@@ -2846,7 +2864,7 @@ def _inspect_wav_managed_chunks_impl(
         if raw_mem is not None:
             chunks = _walk_riff_chunks_bytes(raw_mem, path.name)
         else:
-            fh = path.open("rb")
+            fh = safe_open(path, "rb")
             chunks = _walk_riff_chunks_fh(fh, file_size, path.name)
 
         def _hash_chunk_body(off_c: int, sz_c: int) -> str:
@@ -3011,8 +3029,8 @@ def _serialize_mutagen_backup(path: Path, ext: str) -> dict[str, Any]:
 
     ext_low = ext.lower().lstrip(".")
     if ext_low == "mp3":
-        size_total = path.stat().st_size
-        with path.open("rb") as fh:
+        size_total = safe_stat(path).st_size
+        with safe_open(path, "rb") as fh:
             v2_end, v2_major = _mp3_id3v2_info(fh, size_total)
             has_v1, _audio_end, v1_offset, has_apev2 = _inspect_mp3_tail(
                 fh, v2_end, size_total
@@ -3036,7 +3054,7 @@ def _serialize_mutagen_backup(path: Path, ext: str) -> dict[str, Any]:
         }
 
     if ext_low in ("aif", "aiff"):
-        aiff = AIFF(str(path))
+        aiff = AIFF(to_fs_path(path))
         if not aiff.tags:
             return {"kind": "id3", "had_tags": False, "v2_version": None, "frames": []}
         ver_tuple = getattr(aiff.tags, "version", None)
@@ -3050,7 +3068,7 @@ def _serialize_mutagen_backup(path: Path, ext: str) -> dict[str, Any]:
 
     cls_map = {"flac": FLAC, "ogg": OggVorbis, "opus": OggOpus}
     loader = cls_map.get(ext_low)
-    audio = loader(str(path)) if loader else mutagen.File(str(path))
+    audio = loader(to_fs_path(path)) if loader else mutagen.File(to_fs_path(path))
     if audio is None or not getattr(audio, "tags", None):
         return {"kind": "vorbis", "had_tags": False, "items": []}
     items: list[tuple[str, list[str]]] = []
@@ -3240,14 +3258,14 @@ def _write_mp3_atomic(
     """Rewrite MP3 ID3 tags by stream-copying the exact MPEG audio payload bit-for-bit."""
     from mutagen.id3 import ID3, ParseID3v1
 
-    orig_st = path.stat()
+    orig_st = safe_stat(path)
     if expected_stat is not None and _file_version_key(orig_st) != _file_version_key(
         expected_stat
     ):
         raise AudioIntegrityError("目标 MP3 文件在写回前已被外部修改，已中止并保留外部改动")
     size_total = orig_st.st_size
     old_mtime_ns = orig_st.st_mtime_ns
-    with path.open("rb") as fh:
+    with safe_open(path, "rb") as fh:
         v2_end, v2_major = _mp3_id3v2_info(fh, size_total)
         detected_v1, _audio_end, v1_offset, _has_apev2 = _inspect_mp3_tail(
             fh, v2_end, size_total, has_id3v1=mp3_has_id3v1
@@ -3271,7 +3289,7 @@ def _write_mp3_atomic(
     trailing_start = (
         v1_offset + 128 if (detected_v1 and v1_offset is not None) else size_total
     )
-    tmp_path = path.with_name(f".audiosearch_tmp_{uuid.uuid4().hex[:10]}_{path.name}")
+    tmp_path = _make_temp_sibling_path(path)
 
     try:
         if restore_backup is not None:
@@ -3315,7 +3333,7 @@ def _write_mp3_atomic(
                 out_v1 = b""
             post_has_v1 = detected_v1
 
-        with path.open("rb") as src, tmp_path.open("wb") as dst:
+        with safe_open(path, "rb") as src, safe_open(tmp_path, "wb") as dst:
             if out_v2:
                 dst.write(out_v2)
             src.seek(v2_end)
@@ -3341,7 +3359,7 @@ def _write_mp3_atomic(
             os.fsync(dst.fileno())
 
         try:
-            shutil.copymode(path, tmp_path)
+            shutil.copymode(to_fs_path(path), to_fs_path(tmp_path))
         except OSError:
             pass
 
@@ -3365,7 +3383,7 @@ def _write_mp3_atomic(
         )
         _ensure_mtime_advanced(path, old_mtime_ns)
     except Exception:
-        tmp_path.unlink(missing_ok=True)
+        safe_unlink(tmp_path, missing_ok=True)
         raise
 
 
@@ -3399,7 +3417,7 @@ def _write_mutagen_atomic(
         )
         return
 
-    orig_st = path.stat()
+    orig_st = safe_stat(path)
     if expected_stat is not None and _file_version_key(orig_st) != _file_version_key(
         expected_stat
     ):
@@ -3413,16 +3431,16 @@ def _write_mutagen_atomic(
             f"目标 {ext_low.upper()} 音频内容在写回前已被外部修改"
             f"（{expected_audio_hash[:12]} != {pre_hash[:12]}），已中止并保留外部改动"
         )
-    tmp_path = path.with_name(f".audiosearch_tmp_{uuid.uuid4().hex[:10]}_{path.name}")
+    tmp_path = _make_temp_sibling_path(path)
 
     try:
-        shutil.copyfile(path, tmp_path)
+        shutil.copyfile(to_fs_path(path), to_fs_path(tmp_path))
         try:
-            shutil.copymode(path, tmp_path)
+            shutil.copymode(to_fs_path(path), to_fs_path(tmp_path))
         except OSError:
             pass
         if ext_low in ("aif", "aiff"):
-            aiff = AIFF(str(tmp_path))
+            aiff = AIFF(to_fs_path(tmp_path))
             orig_ver_tuple = getattr(aiff.tags, "version", None) if aiff.tags else None
             orig_v2_ver = (
                 int(orig_ver_tuple[1])
@@ -3452,7 +3470,7 @@ def _write_mutagen_atomic(
                 aiff.save(v2_version=target_v2)
         else:
             cls_map = {"flac": FLAC, "ogg": OggVorbis, "oga": OggVorbis, "opus": OggOpus}
-            audio = cls_map[ext_low](str(tmp_path))
+            audio = cls_map[ext_low](to_fs_path(tmp_path))
             if audio.tags is None:
                 audio.add_tags()
             assert audio.tags is not None
@@ -3469,7 +3487,7 @@ def _write_mutagen_atomic(
                 _apply_vorbis_canonical(audio.tags, canonical, modified_fields=modified_fields)
                 audio.save()
 
-        with tmp_path.open("rb+") as sync_fh:
+        with safe_open(tmp_path, "rb+") as sync_fh:
             sync_fh.flush()
             os.fsync(sync_fh.fileno())
 
@@ -3494,7 +3512,7 @@ def _write_mutagen_atomic(
         )
         _ensure_mtime_advanced(path, old_mtime_ns)
     except Exception:
-        tmp_path.unlink(missing_ok=True)
+        safe_unlink(tmp_path, missing_ok=True)
         raise
 
 
@@ -3502,8 +3520,8 @@ def _write_mutagen_atomic(
 def _mp3_has_real_tags(path: Path) -> bool:
     """Return True iff an MP3 has ID3v2, verified (non-audio) ID3v1, or valid APEv2 tags."""
     try:
-        size_total = path.stat().st_size
-        with path.open("rb") as fh:
+        size_total = safe_stat(path).st_size
+        with safe_open(path, "rb") as fh:
             v2_end, _v2_ver = _mp3_id3v2_info(fh, size_total)
             if v2_end > 0:
                 return True
@@ -3642,7 +3660,7 @@ def _restore_payload_to_path(
 def _stat_writable_file(path: Path) -> tuple[os.stat_result | None, str | None]:
     """Single-stat writability probe returning ``(stat_result, error_reason)``."""
     try:
-        st = path.stat()
+        st = safe_stat(path)
     except OSError:
         return None, "missing"
     if not stat.S_ISREG(st.st_mode) or not (st.st_mode & stat.S_IWRITE):
@@ -4007,7 +4025,7 @@ def _verify_and_restore_audio(
             )
     else:
         if orig_stat is None:
-            orig_stat = path.stat()
+            orig_stat = safe_stat(path)
         matched, ogg_mode, pre_v2_sha = _verify_audio_hash_match(
             path,
             ext_low,
@@ -4221,7 +4239,7 @@ def execute_write_back(
             mt0 = item.file_mtime_ns_before
             if sz0 is None or mt0 is None:
                 try:
-                    st0 = item.path.stat()
+                    st0 = safe_stat(item.path)
                     sz0 = int(st0.st_size)
                     mt0 = int(st0.st_mtime_ns)
                 except OSError:
@@ -4456,7 +4474,7 @@ def execute_write_back(
                             "chunk_ops": chunk_ops,
                         }
                     else:
-                        st_pre = target_path.stat()
+                        st_pre = safe_stat(target_path)
                         pre_size = int(st_pre.st_size)
                         pre_mtime_ns = int(st_pre.st_mtime_ns)
                         plan_item["file_size_before"] = pre_size
@@ -4602,7 +4620,7 @@ def execute_write_back(
                             + ("，已从备份自动回滚" if rolled_back else "，自动回滚失败")
                         )
 
-                    st = post_st if post_st is not None else target_path.stat()
+                    st = post_st if post_st is not None else safe_stat(target_path)
                     if verify_meta_box:
                         bext_json, ixml_json, emb_fields = _embedded_meta_to_snapshot(
                             verify_meta_box[0]
@@ -5159,7 +5177,7 @@ def undo_write_batch(
                         parse_embedded_stream(io.BytesIO(post_raw_w), file_size=len(post_raw_w))
                     )
                 else:
-                    st = path.stat()
+                    st = safe_stat(path)
                     bext_json, ixml_json, emb_fields = _read_disk_metadata_snapshot(path, ext)
                 conflict_fields: list[str] = []
                 if rec_now is not None:

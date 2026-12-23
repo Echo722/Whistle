@@ -62,6 +62,8 @@ from enum import StrEnum
 from pathlib import Path
 from typing import BinaryIO
 
+from audiosearch.fs_paths import safe_open
+
 # Bump when the field mapping or the decoding rules change: stored reads carrying an
 # older version are re-read, because a new mapping can only be applied by looking at
 # the file again.
@@ -307,7 +309,7 @@ def read_embedded_verified(
     """
     target = Path(path)
     try:
-        with target.open("rb") as stream:
+        with safe_open(target, "rb") as stream:
             stat = os.fstat(stream.fileno())
             observed = (int(stat.st_size), int(stat.st_mtime_ns))
             metadata = parse_embedded_stream(stream, file_size=observed[0])

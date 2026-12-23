@@ -163,9 +163,11 @@ def render_range(
         tone_suffix = f"_p{pitch_clamped:+.1f}_r{rate_clamped:.2f}{pp}"
     fade_suffix = f"_{fade_ms:g}ms_fade" if fade_ms > 0 else ""
 
+    from audiosearch.fs_paths import safe_stat
+
     resolved_src = source.resolve()
     try:
-        mtime_ns = resolved_src.stat().st_mtime_ns
+        mtime_ns = safe_stat(resolved_src).st_mtime_ns
     except OSError:
         mtime_ns = 0
     src_hash = hashlib.blake2b(

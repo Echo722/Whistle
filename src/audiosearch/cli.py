@@ -47,6 +47,9 @@ def main(argv: list[str] | None = None) -> int:
         root = store.add_root(args.root)
         scanner = LibraryScanner(args.db)
         report = scanner.scan_root(root.id)
+        if (report.added + report.updated + report.removed) > 0:
+            store.run_analyze_if_needed(force=True)
+        store.close()
         print(
             f"scanned={report.scanned} added={report.added} "
             f"updated={report.updated} skipped={report.skipped} errors={report.errors}"
@@ -59,6 +62,8 @@ def main(argv: list[str] | None = None) -> int:
         last_pct = {"val": -1}
 
         def _on_prog(p: IndexProgress) -> None:
+            if p.phase == "prepare":
+                return
             pct = int(
                 round(
                     ((p.text_done + p.audio_done) / max(1, 2 * p.total_files)) * 100.0
