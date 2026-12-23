@@ -36,24 +36,68 @@ from audiosearch.inference.qwen3_encoder import (
     Qwen3TextEncoder,
     Qwen3TextEncoderConfig,
 )
+from audiosearch.library.schema import VIDEO_PROBE_VERSION
 from audiosearch.library.store import FileRecord, LibraryStore
 
 WINDOW_SECONDS = 10.0
 HOP_SECONDS = 5.0
 MAX_WINDOWS_PER_FILE = 24
 MIN_CLAP2_AUDIO_SEC = 0.25
-VIDEO_AUDIO_END_TOLERANCE_SEC = 0.25
+VIDEO_AUDIO_END_TOLERANCE_SEC = 0.02
+_PROVISIONAL_VIDEO_AUDIO_DECODE_VERSION = max(1, CURRENT_VIDEO_AUDIO_DECODE_VERSION - 1)
+
+
+def _target_video_decode_version(probe_version: int) -> int:
+    """Return decode_version to stamp for a video given its source ``probe_version``.
+
+    Videos whose source row has not yet been re-probed (``probe_version < VIDEO_PROBE_VERSION``)
+    must not be stamped with ``CURRENT_VIDEO_AUDIO_DECODE_VERSION`` so a subsequent rescan
+    that updates ``probe_version`` and ``duration_sec`` always triggers audio re-encoding.
+    """
+    if int(probe_version) >= VIDEO_PROBE_VERSION:
+        return CURRENT_VIDEO_AUDIO_DECODE_VERSION
+    return _PROVISIONAL_VIDEO_AUDIO_DECODE_VERSION
+
+
+def _load_video_probe_versions(
+    store: LibraryStore, records: list[FileRecord]
+) -> dict[int, int]:
+    """Load ``files.probe_version`` for video records (missing column treated as 0)."""
+    video_ids = [rec.id for rec in records if is_video_ext(rec.ext)]
+    if not video_ids:
+        return {}
+    conn_fn = getattr(store, "_conn", None)
+    if not callable(conn_fn):
+        return {fid: 0 for fid in video_ids}
+    conn = conn_fn()
+    cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(files)").fetchall()}
+    if "probe_version" not in cols:
+        return {fid: 0 for fid in video_ids}
+    versions: dict[int, int] = {}
+    for i in range(0, len(video_ids), 500):
+        chunk = video_ids[i : i + 500]
+        placeholders = ",".join("?" for _ in chunk)
+        rows = conn.execute(
+            f"SELECT id, probe_version FROM files WHERE id IN ({placeholders})",
+            chunk,
+        ).fetchall()
+        for r in rows:
+            versions[int(r[0])] = int(r[1] or 0)
+    return versions
 
 
 def _needs_video_audio_reindex(
     rec: FileRecord,
     prev_max_end_sec: float,
     prev_decode_version: int,
+    *,
+    probe_version: int = VIDEO_PROBE_VERSION,
 ) -> bool:
     """Return True when an already-indexed video's audio windows must be re-encoded."""
     if not is_video_ext(rec.ext):
         return False
-    if prev_decode_version < CURRENT_VIDEO_AUDIO_DECODE_VERSION:
+    target_decode_version = _target_video_decode_version(probe_version)
+    if prev_decode_version < target_decode_version:
         return True
     if rec.duration_sec > 0.0:
         planned = plan_audio_windows(rec.duration_sec)
@@ -643,6 +687,7 @@ class VectorIndexer:
             # -- Phase 2: Audio Embeddings (CLAP2-Large/Small BF16) ---------
             if status != "cancelled" and not text_only and total_files > 0:
                 existing_audio = index.indexed_audio_coverage_map()
+                video_probe_versions = _load_video_probe_versions(store, all_records)
                 audio_todo: list[FileRecord] = []
                 for rec in all_records:
                     if rec.sample_rate <= 0 or rec.channels <= 0 or rec.duration_sec <= 0:
@@ -652,7 +697,12 @@ class VectorIndexer:
                     if (
                         prev is not None
                         and prev[0] == rec.mtime_ns
-                        and not _needs_video_audio_reindex(rec, prev[1], prev[2])
+                        and not _needs_video_audio_reindex(
+                            rec,
+                            prev[1],
+                            prev[2],
+                            probe_version=video_probe_versions.get(rec.id, 0),
+                        )
                     ):
                         reused_audio += 1
                     else:
@@ -854,7 +904,9 @@ class VectorIndexer:
                                     pending_files.append((rec.id, rec.mtime_ns))
                                     if is_video_ext(rec.ext):
                                         pending_decode_versions[rec.id] = (
-                                            CURRENT_VIDEO_AUDIO_DECODE_VERSION
+                                            _target_video_decode_version(
+                                                video_probe_versions.get(rec.id, 0)
+                                            )
                                         )
                                     for (s0, s1), item in zip(wins, items, strict=True):
                                         pending_spans.append((rec.id, rec.mtime_ns, s0, s1))

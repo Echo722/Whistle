@@ -5282,10 +5282,29 @@ class BrowserWindow(QMainWindow):
         ):
             self._clear_current_file(stop_playback=True)
         self.store.remove_root(root_id)
+        ai_cleanup_warning: str | None = None
         if removed_ids:
-            idx = self._ensure_ai_index()
-            if idx is not None and hasattr(idx, "deactivate_file_ids"):
-                idx.deactivate_file_ids(removed_ids)
+            idx: Any | None = None
+            try:
+                idx = self._ensure_ai_index()
+                if idx is not None and hasattr(idx, "deactivate_file_ids"):
+                    idx.deactivate_file_ids(removed_ids)
+            except (PermissionError, OSError, sqlite3.Error) as exc:
+                logger.warning(
+                    "Failed to deactivate %d AI vector rows after removing root %d: %s",
+                    len(removed_ids),
+                    root_id,
+                    exc,
+                )
+                is_ro = (
+                    isinstance(exc, PermissionError)
+                    or getattr(idx, "read_only", False) is True
+                )
+                ai_cleanup_warning = (
+                    "已移除根目录；AI 向量索引当前只读，残留向量待恢复可写后清理"
+                    if is_ro
+                    else "已移除根目录；AI 向量索引暂时不可写，残留向量待后续清理"
+                )
         removed_active = self._location.root_id == root_id
         removed_sidebar = (
             self._active_sidebar is not None
@@ -5305,6 +5324,15 @@ class BrowserWindow(QMainWindow):
         if self._ai_mode and self._similar_request is None and not self.search_input.text().strip():
             self._update_ai_banner_idle()
         self._refresh_active_view(scroll_to_top=removed_active or removed_sidebar)
+        if ai_cleanup_warning:
+            status_bar_fn = getattr(self, "statusBar", None)
+            if callable(status_bar_fn):
+                try:
+                    sb = status_bar_fn()
+                    if sb is not None:
+                        sb.showMessage(ai_cleanup_warning, 6000)
+                except Exception:
+                    pass
 
     @Slot(object, int)
     def _on_scan_progress(
@@ -5428,7 +5456,11 @@ class BrowserWindow(QMainWindow):
             idx = self._ensure_ai_index()
             if idx is None:
                 return False
-            cov = idx.coverage(self.store.total_file_count())
+            try:
+                cov = idx.coverage(self.store.total_file_count())
+            except (PermissionError, OSError, sqlite3.Error) as exc:
+                logger.warning("Failed to read AI vector coverage for warmup: %s", exc)
+                return False
             self._last_ai_coverage = cov
         if cov.text_files <= 0 and cov.audio_files <= 0:
             return False
@@ -5511,7 +5543,11 @@ class BrowserWindow(QMainWindow):
             self._apply_ai_coverage(None, 0)
             return
         total = self.store.total_file_count()
-        cov = idx.coverage(total)
+        try:
+            cov = idx.coverage(total)
+        except (PermissionError, OSError, sqlite3.Error) as exc:
+            logger.warning("Failed to refresh AI vector coverage: %s", exc)
+            return
         self._apply_ai_coverage(cov, total)
 
     @Slot()
@@ -5531,7 +5567,11 @@ class BrowserWindow(QMainWindow):
         if self._ai_index_thread is not None and self._ai_index_thread.is_alive():
             return
         idx = self._ensure_ai_index()
-        if idx is None or not hasattr(idx, "prune_missing_file_ids"):
+        if (
+            idx is None
+            or not hasattr(idx, "prune_missing_file_ids")
+            or getattr(idx, "read_only", False) is True
+        ):
             return
         self._ai_prune_running = True
         db_path = self.store.db_path
@@ -5631,7 +5671,11 @@ class BrowserWindow(QMainWindow):
         if idx is None:
             self.ai_banner_label.setText("当前环境未启用 AI 检索依赖（ai extra）")
             return
-        cov = idx.coverage(self.store.total_file_count())
+        try:
+            cov = idx.coverage(self.store.total_file_count())
+        except (PermissionError, OSError, sqlite3.Error) as exc:
+            logger.warning("Failed to read AI vector coverage for idle banner: %s", exc)
+            return
         if cov.text_files == 0 and cov.audio_files == 0:
             self.ai_banner_label.setText(
                 "AI 语义就绪：请先点击右下角「AI 建库」构建本地向量库，之后可按中文自然语言搜氛围/质感"

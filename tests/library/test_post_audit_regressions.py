@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import errno
 import json
 import os
@@ -14,6 +15,7 @@ import threading
 import time
 from fractions import Fraction
 from pathlib import Path
+from types import SimpleNamespace
 
 import av
 import numpy as np
@@ -1989,5 +1991,741 @@ def test_recheck_p0_large_over_1mib_wav_and_mp3_pre_replace_same_mtime_guard(
         assert res_m.status == "failed" and len(mp3_ext_hashes) == 1
         assert compute_audio_hash(big_mp3, "mp3") == mp3_ext_hashes[0]
         assert store.get_canonical_metadata(mp3_id)["description"] == ("big-mp3-tag", "user", True)
+    finally:
+        store.close()
+
+
+# --- R4 Track A #1 [P0]: Windows sharing-lock retry re-verifies target before EVERY replace ---
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows 共享锁")
+@pytest.mark.parametrize("undo", [False, True])
+def test_r4_p0_windows_sharing_lock_retry_rechecks_wav_and_mp3_write_and_undo(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, undo: bool
+) -> None:
+    root, store, _rid, scan = _init_library(tmp_path)
+    try:
+        # 1. WAV write-back & undo with genuine Windows r+b sharing violation.
+        wav = root / "retry_race.wav"
+        sr = 8000
+        samples_440 = 0.3 * np.sin(2.0 * np.pi * 440.0 * np.arange(sr) / sr)
+        samples_880 = 0.3 * np.sin(2.0 * np.pi * 880.0 * np.arange(sr) / sr)
+        sf.write(str(wav), samples_440, sr)
+        pcm_880 = (samples_880 * 32767).astype("<i2").tobytes()
+
+        # 2. MP3 write-back & undo with genuine Windows r+b sharing violation.
+        mp3 = root / "retry_race.mp3"
+        mp3_a = (b"\xff\xfb\x90\x00" + b"\x11" * 413) * 8
+        mp3_b = (b"\xff\xfb\x90\x00" + b"\x22" * 413) * 8
+        mp3.write_bytes(mp3_a)
+
+        # 3. FLAC write-back & undo with genuine Windows r+b sharing violation.
+        flac = root / "retry_race.flac"
+        sf.write(str(flac), samples_440, sr)
+
+        _rep, rows = scan()
+        by_name = {r.filename: r.id for r in rows}
+        wav_id = by_name["retry_race.wav"]
+        mp3_id = by_name["retry_race.mp3"]
+        flac_id = by_name["retry_race.flac"]
+
+        store.update_file_metadata(wav_id, {"description": "wav-tag-only"})
+        store.update_file_metadata(mp3_id, {"description": "mp3-tag-only"})
+        store.update_file_metadata(flac_id, {"description": "flac-tag-only"})
+
+        written_wav = written_mp3 = written_flac = None
+        if undo:
+            written_wav = execute_write_back(store, [wav_id])
+            written_mp3 = execute_write_back(store, [mp3_id])
+            written_flac = execute_write_back(store, [flac_id])
+            assert len(written_wav.succeeded) == 1
+            assert len(written_mp3.succeeded) == 1
+            assert len(written_flac.succeeded) == 1
+
+        real_replace = os.replace
+
+        # WAV retry race: external editor saves 880 Hz PCM on first sharing conflict.
+        wav_attempts: list[int | None] = []
+        with wav.open("r+b") as editor:
+
+            def _replace_wav(source: Path, target: Path) -> None:
+                try:
+                    return real_replace(source, target)
+                except PermissionError as exc:
+                    if target == wav and not editor.closed:
+                        wav_attempts.append(exc.winerror)
+                        editor.seek(0)
+                        raw = editor.read()
+                        off = raw.index(b"data") + 8
+                        editor.seek(off)
+                        editor.write(pcm_880)
+                        editor.close()
+                    raise
+
+            with monkeypatch.context() as mp:
+                mp.setattr(
+                    writer_mod,
+                    "os",
+                    SimpleNamespace(**{**vars(os), "replace": _replace_wav}),
+                )
+                res_wav = (
+                    undo_write_batch(store, written_wav.batch_id)
+                    if undo
+                    else execute_write_back(store, [wav_id])
+                )
+        assert wav_attempts
+        assert len(res_wav.failed) == 1
+        y_wav, sr_wav = sf.read(wav)
+        hz_wav = int(np.argmax(abs(np.fft.rfft(y_wav))) * sr_wav / len(y_wav))
+        assert hz_wav == 880, (wav_attempts, res_wav.status, hz_wav)
+        assert not list(root.glob(".audiosearch_tmp_*"))
+        if not undo:
+            assert store.get_canonical_metadata(wav_id)["description"] == (
+                "wav-tag-only",
+                "user",
+                True,
+            )
+
+        # MP3 retry race: external editor overwrites MPEG frames on first sharing conflict.
+        mp3_attempts: list[int | None] = []
+        with mp3.open("r+b") as editor:
+
+            def _replace_mp3(source: Path, target: Path) -> None:
+                try:
+                    return real_replace(source, target)
+                except PermissionError as exc:
+                    if target == mp3 and not editor.closed:
+                        mp3_attempts.append(exc.winerror)
+                        editor.seek(0)
+                        raw = editor.read()
+                        off = raw.index(b"\xff\xfb\x90\x00")
+                        editor.seek(off)
+                        editor.write(mp3_b)
+                        editor.close()
+                    raise
+
+            with monkeypatch.context() as mp:
+                mp.setattr(
+                    writer_mod,
+                    "os",
+                    SimpleNamespace(**{**vars(os), "replace": _replace_mp3}),
+                )
+                res_mp3 = (
+                    undo_write_batch(store, written_mp3.batch_id)
+                    if undo
+                    else execute_write_back(store, [mp3_id])
+                )
+        assert mp3_attempts
+        assert len(res_mp3.failed) == 1
+        ext_mp3_ref = tmp_path / "ref_b.mp3"
+        ext_mp3_ref.write_bytes(mp3_b)
+        assert compute_audio_hash(mp3, "mp3") == compute_audio_hash(ext_mp3_ref, "mp3")
+        assert not list(root.glob(".audiosearch_tmp_*"))
+
+        # FLAC retry race: external editor replaces with 880 Hz FLAC on first sharing conflict.
+        flac_880_ref = tmp_path / "ref_880.flac"
+        sf.write(str(flac_880_ref), samples_880, sr)
+        flac_880_bytes = flac_880_ref.read_bytes()
+        flac_attempts: list[int | None] = []
+        with flac.open("r+b") as editor:
+
+            def _replace_flac(source: Path, target: Path) -> None:
+                try:
+                    return real_replace(source, target)
+                except PermissionError as exc:
+                    if target == flac and not editor.closed:
+                        flac_attempts.append(exc.winerror)
+                        editor.seek(0)
+                        editor.truncate(0)
+                        editor.write(flac_880_bytes)
+                        editor.close()
+                    raise
+
+            with monkeypatch.context() as mp:
+                mp.setattr(
+                    writer_mod,
+                    "os",
+                    SimpleNamespace(**{**vars(os), "replace": _replace_flac}),
+                )
+                res_flac = (
+                    undo_write_batch(store, written_flac.batch_id)
+                    if undo
+                    else execute_write_back(store, [flac_id])
+                )
+        assert flac_attempts
+        assert len(res_flac.failed) == 1
+        assert compute_audio_hash(flac, "flac") == compute_audio_hash(flac_880_ref, "flac")
+        assert not list(root.glob(".audiosearch_tmp_*"))
+    finally:
+        store.close()
+
+
+def test_r4_p0_replace_atomic_pre_check_retries_lock_and_aborts_immediately_on_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    src = tmp_path / "new.tmp"
+    dst = tmp_path / "target.wav"
+    src.write_bytes(b"new-payload")
+    dst.write_bytes(b"old-payload")
+
+    # 1. Transient PermissionError inside pre_replace_check retries and succeeds once released.
+    check_calls = {"n": 0}
+
+    def _transient_locked_check() -> None:
+        check_calls["n"] += 1
+        if check_calls["n"] <= 2:
+            raise PermissionError(13, "exclusive lock held")
+
+    monkeypatch.setattr(writer_mod.time, "sleep", lambda _s: None)
+    if os.name == "nt":
+        writer_mod._replace_file_atomic(src, dst, pre_replace_check=_transient_locked_check)
+        assert check_calls["n"] == 3
+        assert dst.read_bytes() == b"new-payload"
+    else:
+        writer_mod._replace_file_atomic(src, dst)
+
+    # 2. Non-PermissionError (AudioIntegrityError) aborts on the spot with zero retries.
+    src2 = tmp_path / "new2.tmp"
+    dst2 = tmp_path / "target2.wav"
+    src2.write_bytes(b"stale-tmp")
+    dst2.write_bytes(b"fresh-external")
+    abort_calls = {"n": 0}
+
+    def _detect_change() -> None:
+        abort_calls["n"] += 1
+        raise writer_mod.AudioIntegrityError("external modification detected")
+
+    with pytest.raises(writer_mod.AudioIntegrityError, match="external modification"):
+        writer_mod._replace_file_atomic(src2, dst2, pre_replace_check=_detect_change)
+    assert abort_calls["n"] == 1
+    assert dst2.read_bytes() == b"fresh-external"
+
+
+# --- R4 Track A #2 [P1]: Truncated progress.jsonl tail never swallows later undo records ---
+
+
+def test_r4_p1_progress_log_truncated_tail_and_interrupted_undo_preserves_newer_batch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root, store, _rid, scan = _init_library(tmp_path)
+    try:
+        for i in range(12):
+            _tone(root / f"clip_{i:02d}.wav", freq=440.0 + i)
+        _rep, rows = scan()
+        rows_sorted = sorted(rows, key=lambda r: r.filename)
+        ids = [r.id for r in rows_sorted]
+        first_path = rows_sorted[0].full_path
+        for fid in ids:
+            store.update_file_metadata(fid, {"description": "initial"})
+
+        real_append = writer_mod._append_progress_record
+
+        def _truncate_12th(progress: Path, obj: dict) -> None:
+            if obj.get("op") == "written" and obj["entry"]["file_id"] == ids[-1]:
+                with progress.open("ab") as fh:
+                    fh.write(b'{"op":"written","ent')
+                raise OSError(errno.ENOSPC, "simulated short write")
+            return real_append(progress, obj)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(writer_mod, "_append_progress_record", _truncate_12th)
+            with pytest.raises(OSError):
+                execute_write_back(store, ids)
+
+        interrupted = store.list_write_batches()[0]
+        assert interrupted.status == "pending"
+
+        # First recovery restores file #1 then crashes during file #2.
+        def _crash_on_second(idx: int, _total: int, _name: str) -> None:
+            if idx == 2:
+                raise RuntimeError("interrupted during recovery")
+
+        with pytest.raises(RuntimeError, match="interrupted during recovery"):
+            undo_write_batch(store, interrupted.batch_id, on_progress=_crash_on_second)
+
+        # Independent newer batch updates file #1.
+        store.update_file_metadata(ids[0], {"description": "new description"})
+        later = execute_write_back(store, [ids[0]])
+        assert len(later.succeeded) == 1
+        saved_first = first_path.read_bytes()
+
+        # Retrying undo MUST NOT re-revert file #1!
+        res = undo_write_batch(store, interrupted.batch_id)
+        assert res.status == "reverted"
+        assert first_path.read_bytes() == saved_first
+        assert ids[0] not in {r.file_id for r in res.restored}
+        assert len(res.restored) == 11
+
+        # Direct low-level guardrail: _append_progress_record never glues onto an
+        # unterminated corrupt tail, and _sanitize_progress_log strips corrupt middle lines.
+        prog = tmp_path / "direct_progress.jsonl"
+        prog.write_bytes(b'{"batch_id":"b1","op":"written","file_id":1}\n{"op":"written","ent')
+        writer_mod._append_progress_record(
+            prog, {"batch_id": "b1", "op": "reverted", "file_id": 1}
+        )
+        recs, exists = writer_mod._read_progress_journal(prog, "b1")
+        assert exists is True
+        assert [r["op"] for r in recs] == ["written", "reverted"]
+        writer_mod._sanitize_progress_log(prog)
+        assert prog.read_bytes().endswith(b"\n")
+        recs_clean, _ = writer_mod._read_progress_journal(prog, "b1")
+        assert [r["op"] for r in recs_clean] == ["written", "reverted"]
+    finally:
+        store.close()
+
+
+# --- R4 Track A #3 [P1]: Interrupted cleared field never overwrites later batch ---
+
+
+def test_r4_p1_recover_deleted_field_does_not_overwrite_later_batch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root, store, _rid, scan = _init_library(tmp_path)
+    try:
+        # Subcase A: single LIST/INFO cleared (1 -> 0) -> interrupted -> later batch writes ->
+        # undo pending batch MUST refuse overwrite and leave single later INAM intact.
+        for i in range(12):
+            _tone(root / f"clip_{i:02d}.wav", freq=440.0 + i)
+        _rep, rows = scan()
+        rows_sorted = sorted(rows, key=lambda r: r.filename)
+        ids = [r.id for r in rows_sorted]
+        first_path = rows_sorted[0].full_path
+
+        store.update_file_metadata(ids[0], {"fx_name": "original"})
+        assert len(execute_write_back(store, [ids[0]]).succeeded) == 1
+        assert first_path.read_bytes().count(b"INAM") == 1
+
+        for fid in ids[1:]:
+            store.update_file_metadata(fid, {"description": "initial"})
+        store.update_file_metadata(ids[0], {"fx_name": ""})
+
+        def _disk_full(*_args) -> None:
+            raise OSError(errno.ENOSPC, "simulated full volume")
+
+        with monkeypatch.context() as mp:
+            mp.setattr(writer_mod, "_append_progress_record", _disk_full)
+            with pytest.raises(OSError):
+                execute_write_back(store, ids)
+
+        pending = store.list_write_batches()[0]
+        assert pending.status == "pending"
+        assert b"INAM" not in first_path.read_bytes()
+
+        store.update_file_metadata(ids[0], {"fx_name": "later batch"})
+        assert len(execute_write_back(store, [ids[0]]).succeeded) == 1
+        saved_after_later = first_path.read_bytes()
+
+        res_a = undo_write_batch(store, pending.batch_id)
+        assert first_path.read_bytes() == saved_after_later
+        assert first_path.read_bytes().count(b"INAM") == 1
+        assert ids[0] in {f.file_id for f in res_a.failed}
+
+        # Subcase B & C: 2 LIST/INFO chunks ([INAM, ISFT]) cleared (2 -> 1) -> interrupted:
+        # B) when a later batch edits the surviving chunk, recovery refuses overwrite;
+        # C) when untouched since interruption, recovery restores exact original bytes!
+        fmt = struct.pack("<HHIIHH", 1, 1, 16000, 32000, 2, 16)
+        inam = _chunk(b"LIST", b"INFO" + _chunk(b"INAM", b"OrigTwin\x00"))
+        isft = _chunk(b"LIST", b"INFO" + _chunk(b"ISFT", b"Recorder ABC\x00"))
+        two_body = b"WAVE" + _chunk(b"fmt ", fmt) + _chunk(b"data", b"\x00" * 2000) + inam + isft
+        two_orig = _chunk(b"RIFF", two_body)
+
+        wav_conflict = root / "two_conflict.wav"
+        wav_clean = root / "two_clean.wav"
+        wav_conflict.write_bytes(two_orig)
+        wav_clean.write_bytes(two_orig)
+        _rep2, rows2 = scan()
+        by_name = {r.filename: r.id for r in rows2}
+        fid_conf = by_name["two_conflict.wav"]
+        fid_clean = by_name["two_clean.wav"]
+
+        # B) Clear first INFO -> manifest ENOSPC -> later batch writes fx_name="later2".
+        store.update_file_metadata(fid_conf, {"fx_name": ""})
+        real_write_json = writer_mod._write_json_atomic
+
+        def _fail_manifest(target: Path, data: dict) -> None:
+            if target.name == "manifest.json":
+                raise OSError(errno.ENOSPC, "manifest full")
+            real_write_json(target, data)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(writer_mod, "_write_json_atomic", _fail_manifest)
+            with pytest.raises(OSError):
+                execute_write_back(store, [fid_conf])
+        pend_conf = store.list_write_batches()[0]
+        assert b"INAM" not in wav_conflict.read_bytes() and isft in wav_conflict.read_bytes()
+
+        store.update_file_metadata(fid_conf, {"fx_name": "later2"})
+        assert len(execute_write_back(store, [fid_conf]).succeeded) == 1
+        saved_conf = wav_conflict.read_bytes()
+        u_conf = undo_write_batch(store, pend_conf.batch_id)
+        assert wav_conflict.read_bytes() == saved_conf
+        assert fid_conf in {f.file_id for f in u_conf.failed}
+
+        # C) Clear first INFO -> manifest ENOSPC -> NO later batch -> clean recovery!
+        store.update_file_metadata(fid_clean, {"fx_name": ""})
+        with monkeypatch.context() as mp:
+            mp.setattr(writer_mod, "_write_json_atomic", _fail_manifest)
+            with pytest.raises(OSError):
+                execute_write_back(store, [fid_clean])
+        pend_clean = store.list_write_batches()[0]
+        u_clean = undo_write_batch(store, pend_clean.batch_id)
+        assert u_clean.status == "reverted", [f.message for f in u_clean.failed]
+        assert wav_clean.read_bytes() == two_orig
+    finally:
+        store.close()
+
+
+# --- R4 Track A #4 [P1]: Legacy 092a95a bext WAV backup undo & conflict guard ---
+
+
+def test_r4_p1_legacy_092a95a_bext_wav_backup_undo_and_conflict_guard(
+    tmp_path: Path,
+) -> None:
+    root, store, _rid, scan = _init_library(tmp_path)
+    try:
+        fmt = struct.pack("<HHIIHH", 1, 1, 16000, 32000, 2, 16)
+        old_bext = b"head".ljust(602, b"\x00")
+        orig_with_bext = _chunk(
+            b"RIFF",
+            b"WAVE"
+            + _chunk(b"fmt ", fmt)
+            + _chunk(b"bext", old_bext)
+            + _chunk(b"data", b"\x00" * 2000),
+        )
+        orig_no_bext = _chunk(
+            b"RIFF",
+            b"WAVE" + _chunk(b"fmt ", fmt) + _chunk(b"data", b"\x01" * 2000),
+        )
+        wav_with_bext = root / "legacy_bext.wav"
+        wav_no_bext = root / "legacy_nobext.wav"
+        wav_tampered = root / "legacy_bext_tampered.wav"
+        wav_with_bext.write_bytes(orig_with_bext)
+        wav_no_bext.write_bytes(orig_no_bext)
+        wav_tampered.write_bytes(orig_with_bext)
+
+        _rep, rows = scan()
+        by_name = {r.filename: r.id for r in rows}
+        fid_b = by_name["legacy_bext.wav"]
+        fid_nb = by_name["legacy_nobext.wav"]
+        fid_t = by_name["legacy_bext_tampered.wav"]
+
+        def _simulate_092a95a_write(
+            path: Path, fid: int, old_b: bytes | None, after_canon: dict[str, str]
+        ) -> str:
+            sha = writer_mod.hash_wav_data_chunk(path)
+            bdir = tmp_path / "metadata-backups" / f"legacy_{fid}"
+            bdir.mkdir(parents=True, exist_ok=True)
+            # Exact 092a95a backup schema: no dirty_updates, no chunk_ops.
+            brec = {
+                "file_id": fid,
+                "path": str(path),
+                "ext": "wav",
+                "audio_sha256": sha,
+                "before_canonical": {"description": "head"} if old_b else {},
+                "after_canonical": dict(after_canon),
+                "payload": {
+                    "format": "wav",
+                    "bext_b64": (
+                        None if old_b is None else base64.b64encode(old_b).decode("ascii")
+                    ),
+                    "info_b64": None,
+                    "ixml_b64": None,
+                },
+            }
+            (bdir / f"{fid}.json").write_text(
+                json.dumps(brec, ensure_ascii=False), encoding="utf-8"
+            )
+            (bdir / "manifest.json").write_text(
+                json.dumps(
+                    {
+                        "batch_id": f"legacy_{fid}",
+                        "created_at": time.time(),
+                        "entries": [
+                            {
+                                "file_id": fid,
+                                "filename": path.name,
+                                "path": str(path),
+                                "backup_file": f"{fid}.json",
+                            }
+                        ],
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            store.create_write_batch(
+                f"legacy_{fid}", file_count=1, backup_dir=str(bdir), status="committed"
+            )
+            # Apply exact 092a95a WAV chunks (bext backfills Originator from library).
+            new_bext = writer_mod._build_bext_body_legacy_v1(old_b, after_canon)
+            new_info = writer_mod._build_list_info_body(None, after_canon)
+            new_ixml = writer_mod._build_ixml_body(None, after_canon)
+            writer_mod._write_wav_chunks_atomic(
+                path,
+                new_bext=new_bext,
+                new_info=new_info,
+                new_ixml=new_ixml,
+                drop_absent_managed=True,
+                verify_embedded=False,
+            )
+            return f"legacy_{fid}"
+
+        # Case A: existing bext where 092a95a backfilled empty Originator with library="sfx".
+        bid_b = _simulate_092a95a_write(
+            wav_with_bext,
+            fid_b,
+            old_bext,
+            {"description": "head", "fx_name": "Changed", "library": "sfx"},
+        )
+        assert b"sfx" in wav_with_bext.read_bytes()
+        u_b = undo_write_batch(store, bid_b)
+        assert u_b.status == "reverted", [f.message for f in u_b.failed]
+        assert wav_with_bext.read_bytes() == orig_with_bext
+
+        # Case B: no original bext where 092a95a inserted a 602-byte bext using fx_name/library.
+        bid_nb = _simulate_092a95a_write(
+            wav_no_bext,
+            fid_nb,
+            None,
+            {"fx_name": "Changed", "library": "sfx"},
+        )
+        assert b"bext" in wav_no_bext.read_bytes()
+        u_nb = undo_write_batch(store, bid_nb)
+        assert u_nb.status == "reverted", [f.message for f in u_nb.failed]
+        assert wav_no_bext.read_bytes() == orig_no_bext
+
+        # Case C: foreign external edit to bext MUST still be rejected as conflict.
+        bid_t = _simulate_092a95a_write(
+            wav_tampered,
+            fid_t,
+            old_bext,
+            {"description": "head", "fx_name": "Changed", "library": "sfx"},
+        )
+        foreign_bext = bytearray(602)
+        foreign_bext[0:7] = b"foreign"
+        foreign_bext[256:266] = b"OtherTool!"
+        writer_mod._write_wav_chunks_atomic(
+            wav_tampered,
+            new_bext=bytes(foreign_bext),
+            new_info=None,
+            new_ixml=None,
+            drop_absent_managed=False,
+            verify_embedded=False,
+        )
+        saved_t = wav_tampered.read_bytes()
+        u_t = undo_write_batch(store, bid_t)
+        assert u_t.status == "committed" and len(u_t.failed) == 1
+        assert "冲突" in u_t.failed[0].message
+        assert wav_tampered.read_bytes() == saved_t
+    finally:
+        store.close()
+
+
+# --- R4 Track A #5 [P2]: 3 LIST/INFO (first two identical) undo restores all 3 idempotently ---
+
+
+def test_r4_p2_three_list_info_first_two_identical_undo_and_idempotent_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root, store, _rid, scan = _init_library(tmp_path)
+    try:
+        fmt = struct.pack("<HHIIHH", 1, 1, 16000, 32000, 2, 16)
+        name_chunk = _chunk(b"LIST", b"INFO" + _chunk(b"INAM", b"Original\x00"))
+        rec_chunk = _chunk(b"LIST", b"INFO" + _chunk(b"ISFT", b"Recorder ABC\x00"))
+        orig_bytes = _chunk(
+            b"RIFF",
+            b"WAVE"
+            + _chunk(b"fmt ", fmt)
+            + _chunk(b"data", b"\x00" * 2000)
+            + name_chunk
+            + name_chunk
+            + rec_chunk,
+        )
+        wav = root / "three_info.wav"
+        wav.write_bytes(orig_bytes)
+
+        fid = scan()[1][0].id
+        store.update_file_metadata(fid, {"fx_name": ""})
+        written = execute_write_back(store, [fid])
+        assert written.status == "committed" and len(written.succeeded) == 1
+        assert wav.read_bytes().count(b"LIST") == 2
+
+        # Verify chunk_ops recorded exact orig_count=3 and post_count=2.
+        brec = json.loads(
+            (Path(written.backup_dir) / f"{fid}.json").read_text(encoding="utf-8")
+        )
+        assert brec["payload"]["chunk_ops"]["info"]["orig_count"] == 3
+        assert brec["payload"]["chunk_ops"]["info"]["post_count"] == 2
+
+        # First undo hits manifest ENOSPC right after disk restore -> disk MUST already have 3.
+        real_write_json = writer_mod._write_json_atomic
+
+        def _enospc_manifest(target: Path, data: dict) -> None:
+            if target.name == "manifest.json":
+                raise OSError(errno.ENOSPC, "manifest volume full")
+            real_write_json(target, data)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(writer_mod, "_write_json_atomic", _enospc_manifest)
+            u_part = undo_write_batch(store, written.batch_id)
+        assert u_part.status == "committed"
+        assert wav.read_bytes().count(b"LIST") == 3
+        assert wav.read_bytes() == orig_bytes
+
+        # Retry undo succeeds idempotently: stays 3 LIST/INFO (never duplicates to 4)!
+        u_ok = undo_write_batch(store, written.batch_id)
+        assert u_ok.status == "reverted"
+        assert wav.read_bytes().count(b"LIST") == 3
+        assert wav.read_bytes() == orig_bytes
+    finally:
+        store.close()
+
+
+# --- R4 Track A #6 [P2]: Known untouched failures/skips never trap recovery in partial_reverted ---
+
+
+def test_r4_p2_mixed_failure_and_db_status_failure_reverts_cleanly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root, store, _rid, scan = _init_library(tmp_path)
+    try:
+        for i in range(12):
+            _tone(root / f"clip_{i:02d}.wav", freq=440.0 + i)
+        _rep, rows = scan()
+        rows_sorted = sorted(rows, key=lambda r: r.filename)
+        ids = [r.id for r in rows_sorted]
+        paths = [r.full_path for r in rows_sorted]
+        real_wav_write = writer_mod._write_wav_chunks_atomic
+
+        # Case A: 12-file batch, #1 locked before replace, #2..#12 succeed, DB status update fails.
+        for fid in ids:
+            store.update_file_metadata(fid, {"description": "batch-a"})
+
+        def _lock_first(src: Path, **kwargs) -> None:
+            if src == paths[0]:
+                raise PermissionError("locked")
+            return real_wav_write(src, **kwargs)
+
+        def _db_unavailable(*_args, **_kwargs) -> None:
+            raise RuntimeError("database unavailable")
+
+        with monkeypatch.context() as mp:
+            mp.setattr(writer_mod, "_write_wav_chunks_atomic", _lock_first)
+            mp.setattr(store, "update_write_batch_status", _db_unavailable)
+            with pytest.raises(RuntimeError, match="database unavailable"):
+                execute_write_back(store, ids)
+
+        pending_a = store.list_write_batches()[0]
+        assert pending_a.status == "pending"
+        store.update_file_metadata(ids[0], {"description": "later-a"})
+        assert len(execute_write_back(store, [ids[0]]).succeeded) == 1
+        saved_0 = paths[0].read_bytes()
+
+        res_a = undo_write_batch(store, pending_a.batch_id)
+        assert res_a.status == "reverted", [(f.filename, f.message) for f in res_a.failed]
+        assert len(res_a.restored) == 11
+        assert paths[0].read_bytes() == saved_0
+        assert store.get_write_batch(pending_a.batch_id).status == "reverted"
+
+        # Case B: 12-file batch, #1 locked, #2 skipped (dirty cleared mid-batch), #3..#8 succeed,
+        # #9 hits ENOSPC on progress.jsonl (no manifest.json!). Later batch updates #1 and #2.
+        for fid in ids:
+            store.update_file_metadata(fid, {"description": "batch-b"})
+        real_append = writer_mod._append_progress_record
+        written_count = {"n": 0}
+
+        def _enospc_on_7th_written(progress: Path, obj: dict) -> None:
+            if obj.get("op") == "written":
+                written_count["n"] += 1
+                if written_count["n"] >= 7:
+                    raise OSError(errno.ENOSPC, "progress disk full")
+            return real_append(progress, obj)
+
+        def _clear_second_before_write(idx: int, _total: int, _name: str) -> None:
+            if idx == 2:
+                store.discard_dirty_metadata([ids[1]])
+
+        with monkeypatch.context() as mp:
+            mp.setattr(writer_mod, "_write_wav_chunks_atomic", _lock_first)
+            mp.setattr(writer_mod, "_append_progress_record", _enospc_on_7th_written)
+            with pytest.raises(OSError):
+                execute_write_back(store, ids, on_progress=_clear_second_before_write)
+
+        pending_b = store.list_write_batches()[0]
+        assert pending_b.status == "pending"
+        assert not (Path(pending_b.backup_dir) / "manifest.json").exists()
+        store.update_file_metadata(ids[0], {"description": "later-b0"})
+        store.update_file_metadata(ids[1], {"description": "later-b1"})
+        assert len(execute_write_back(store, ids[:2]).succeeded) == 2
+        saved_b0, saved_b1 = paths[0].read_bytes(), paths[1].read_bytes()
+
+        res_b = undo_write_batch(store, pending_b.batch_id)
+        assert res_b.status == "reverted", [(f.filename, f.message) for f in res_b.failed]
+        assert paths[0].read_bytes() == saved_b0
+        assert paths[1].read_bytes() == saved_b1
+        assert len(res_b.restored) == 7
+
+        # Case C: small batch (<= 10 files) where LAST file fails pre-replace + DB status fails.
+        sub_ids = ids[:3]
+        for fid in sub_ids:
+            store.update_file_metadata(fid, {"description": "batch-c"})
+
+        def _lock_third(src: Path, **kwargs) -> None:
+            if src == paths[2]:
+                raise PermissionError("locked-last")
+            return real_wav_write(src, **kwargs)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(writer_mod, "_write_wav_chunks_atomic", _lock_third)
+            mp.setattr(store, "update_write_batch_status", _db_unavailable)
+            with pytest.raises(RuntimeError, match="database unavailable"):
+                execute_write_back(store, sub_ids)
+
+        pending_c = store.list_write_batches()[0]
+        assert pending_c.status == "pending"
+        store.update_file_metadata(sub_ids[2], {"description": "later-c2"})
+        assert len(execute_write_back(store, [sub_ids[2]]).succeeded) == 1
+        saved_c2 = paths[2].read_bytes()
+
+        res_c = undo_write_batch(store, pending_c.batch_id)
+        assert res_c.status == "reverted", [(f.filename, f.message) for f in res_c.failed]
+        assert len(res_c.restored) == 2
+        assert paths[2].read_bytes() == saved_c2
+
+        # Case D: small batch (<= 10 files) where #1 succeeds, #2 fails pre-replace,
+        # and #3 crashes mid-batch during on_progress (before loop end!).
+        # Later batch writes #2; recovering pending batch D must revert cleanly to "reverted".
+        for fid in sub_ids:
+            store.update_file_metadata(fid, {"description": "batch-d"})
+
+        def _lock_second(src: Path, **kwargs) -> None:
+            if src == paths[1]:
+                raise PermissionError("locked-second")
+            return real_wav_write(src, **kwargs)
+
+        def _crash_on_third(idx: int, _total: int, _name: str) -> None:
+            if idx == 3:
+                raise RuntimeError("interrupted on third file")
+
+        with monkeypatch.context() as mp:
+            mp.setattr(writer_mod, "_write_wav_chunks_atomic", _lock_second)
+            with pytest.raises(RuntimeError, match="interrupted on third file"):
+                execute_write_back(store, sub_ids, on_progress=_crash_on_third)
+
+        pending_d = store.list_write_batches()[0]
+        assert pending_d.status == "pending"
+        m_d = json.loads(
+            (Path(pending_d.backup_dir) / "manifest.json").read_text(encoding="utf-8")
+        )
+        assert sub_ids[1] in m_d.get("untouched_file_ids", [])
+        assert "completed" not in m_d
+        store.update_file_metadata(sub_ids[1], {"description": "later-d1"})
+        assert len(execute_write_back(store, [sub_ids[1]]).succeeded) == 1
+        saved_d1 = paths[1].read_bytes()
+
+        res_d = undo_write_batch(store, pending_d.batch_id)
+        assert res_d.status == "reverted", [(f.filename, f.message) for f in res_d.failed]
+        assert [r.file_id for r in res_d.restored] == [sub_ids[0]]
+        assert paths[1].read_bytes() == saved_d1
     finally:
         store.close()

@@ -11,10 +11,12 @@ import statistics
 import threading
 import time
 import wave
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from fractions import Fraction
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import av
 import numpy as np
@@ -25,7 +27,11 @@ from PySide6.QtGui import QKeyEvent
 from PySide6.QtWidgets import QApplication
 
 from audiosearch.agent.search_service import WhistleAgentService
-from audiosearch.ai.indexer import VectorIndexer, _needs_video_audio_reindex
+from audiosearch.ai.indexer import (
+    VectorIndexer,
+    _load_video_probe_versions,
+    _needs_video_audio_reindex,
+)
 from audiosearch.ai.query_rules import analyze_ai_query
 from audiosearch.ai.vector_store import (
     CURRENT_VIDEO_AUDIO_DECODE_VERSION,
@@ -41,9 +47,14 @@ from audiosearch.browser.main_window import BrowserWindow, create_app
 from audiosearch.browser.metadata_dialogs import WriteBackDialog
 from audiosearch.browser.metadata_tools_dialogs import BatchRenameDialog
 from audiosearch.browser.video_preview import VideoFrameWorker
+from audiosearch.library import schema as schema_mod
 from audiosearch.library.batch_rename import execute_batch_rename, undo_rename_batch
 from audiosearch.library.scanner import LibraryScanner, _ParentScopedCaseIndex
-from audiosearch.library.schema import SCHEMA_USER_VERSION, VIDEO_CACHE_MIGRATION_KEY
+from audiosearch.library.schema import (
+    SCHEMA_USER_VERSION,
+    VIDEO_CACHE_MIGRATION_KEY,
+    VIDEO_PROBE_VERSION,
+)
 from audiosearch.library.store import LibraryStore
 from audiosearch.retrieval.query.interpret import interpret
 
@@ -1578,3 +1589,466 @@ def test_recheck_perf_parent_scoped_case_index_24k_sibling_add_is_linear() -> No
     small.move_many([("\u1c90/y.wav", "\u1c90/Y.WAV"), ("\u1c90/x.wav", "other/x.wav")])
     assert small._by_parent["\u1c90"] == "\u1c90/Y.WAV"
     assert small._by_parent["other"] == "other/x.wav"
+
+
+# ---------------------------------------------------------------------------
+# R4 Track B #7: Read-only vector index refuses immutable=1 on lock/non-empty WAL
+# ---------------------------------------------------------------------------
+
+
+def test_r4_p2_7_readonly_vector_index_exclusive_wal_lock_and_static_ro_compat(
+    tmp_path: Path,
+) -> None:
+    vec_dir = tmp_path / "vectors"
+    vec = np.zeros(512, dtype=np.float32)
+    vec[0] = 1.0
+
+    idx = LibraryVectorIndex(vec_dir, profile="small")
+    try:
+        idx.append_audio_batch([(1, 100)], [(1, 100, 0.0, 1.0)], vec[None, :])
+        idx._conn().execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+    finally:
+        idx.close()
+
+    db_file = vec_dir / "index.sqlite3"
+
+    # (a) Normal locking_mode WAL update (uncheckpointed): read_only=True sees WAL active=0.
+    normal_writer = sqlite3.connect(db_file)
+    normal_reader: LibraryVectorIndex | None = None
+    try:
+        normal_writer.execute("PRAGMA journal_mode=WAL")
+        with normal_writer:
+            normal_writer.execute("UPDATE audio_rows SET active = 0 WHERE file_id = 1")
+        assert Path(f"{db_file}-wal").stat().st_size > 0
+        normal_reader = LibraryVectorIndex(vec_dir, profile="small", read_only=True)
+        assert normal_reader.search_audio(vec, min_score=0.1) == []
+        normal_reader.close()
+        normal_reader = None
+        with normal_writer:
+            normal_writer.execute("UPDATE audio_rows SET active = 1 WHERE file_id = 1")
+        normal_writer.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+    finally:
+        if normal_reader is not None:
+            normal_reader.close()
+        normal_writer.close()
+
+    # (b) Exclusive WAL lock + non-empty -wal: MUST raise OperationalError, never immutable=1.
+    excl_writer = sqlite3.connect(db_file)
+    try:
+        excl_writer.execute("PRAGMA locking_mode=EXCLUSIVE")
+        excl_writer.execute("PRAGMA journal_mode=WAL")
+        with excl_writer:
+            excl_writer.execute("UPDATE audio_rows SET active = 0 WHERE file_id = 1")
+        assert Path(f"{db_file}-wal").stat().st_size > 0
+
+        with pytest.raises(sqlite3.OperationalError) as exc_info:
+            LibraryVectorIndex(vec_dir, profile="small", read_only=True)
+        err_msg = str(exc_info.value).lower()
+        assert "locked" in err_msg or "busy" in err_msg
+
+        with excl_writer:
+            excl_writer.execute("UPDATE audio_rows SET active = 1 WHERE file_id = 1")
+        excl_writer.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+    finally:
+        excl_writer.close()
+
+    # (c) Static RO media where -shm cannot be created: refuse immutable=1 if -wal > 0,
+    #     allow immutable=1 once -wal is absent or 0 bytes.
+    shm_blocker = Path(f"{db_file}-shm")
+    wal_path = Path(f"{db_file}-wal")
+    if shm_blocker.exists():
+        shm_blocker.unlink()
+    shm_blocker.mkdir()
+    try:
+        wal_path.write_bytes(b"pending-wal-frame-bytes")
+        with pytest.raises(sqlite3.OperationalError):
+            LibraryVectorIndex(vec_dir, profile="small", read_only=True)
+
+        wal_path.write_bytes(b"")
+        ro_static = LibraryVectorIndex(vec_dir, profile="small", read_only=True)
+        try:
+            hits = ro_static.search_audio(vec, min_score=0.1)
+            assert [h.file_id for h in hits] == [1]
+        finally:
+            ro_static.close()
+
+        wal_path.unlink()
+        ro_static_no_wal = LibraryVectorIndex(vec_dir, profile="small", read_only=True)
+        try:
+            hits2 = ro_static_no_wal.search_audio(vec, min_score=0.1)
+            assert [h.file_id for h in hits2] == [1]
+        finally:
+            ro_static_no_wal.close()
+    finally:
+        if wal_path.exists():
+            wal_path.unlink()
+        if shm_blocker.is_dir():
+            shm_blocker.rmdir()
+
+
+# ---------------------------------------------------------------------------
+# R4 Track B #8: Removing a root still refreshes GUI when vector index is RO/locked
+# ---------------------------------------------------------------------------
+
+
+def test_r4_p2_8_remove_root_refreshes_ui_when_vector_index_readonly_or_locked(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    create_app([])
+    root_a = tmp_path / "root_a"
+    root_b = tmp_path / "root_b"
+    _write_tone_wav(root_a / "alpha.wav", freq=440.0)
+    _write_tone_wav(root_b / "beta.wav", freq=660.0)
+
+    db_path = tmp_path / "remove_ro.sqlite3"
+    vec_dir = tmp_path / "vectors"
+    store = LibraryStore(db_path)
+    rid_a = store.add_root(root_a).id
+    rid_b = store.add_root(root_b).id
+    LibraryScanner(db_path).scan_root(rid_a)
+    LibraryScanner(db_path).scan_root(rid_b)
+    recs = {r.filename: r for r in store.query_page(offset=0, limit=10)}
+    store.close()
+
+    vec = np.zeros(512, dtype=np.float32)
+    vec[0] = 1.0
+    rw_idx = LibraryVectorIndex(vec_dir, profile="small")
+    try:
+        rw_idx.append_audio_batch(
+            [(recs["alpha.wav"].id, recs["alpha.wav"].mtime_ns)],
+            [(recs["alpha.wav"].id, recs["alpha.wav"].mtime_ns, 0.0, 1.0)],
+            vec[None, :],
+        )
+    finally:
+        rw_idx.close()
+
+    ro_idx = LibraryVectorIndex(vec_dir, profile="small", read_only=True)
+    ctrl = AuditionController(rate=48000)
+    fake_sink = _FakeSink()
+    ctrl._sink = fake_sink
+    ctrl._player._sink = fake_sink
+    spot_stub = SimpleNamespace(
+        status=lambda: SimpleNamespace(
+            connected=False,
+            track_name="",
+            project_name="",
+            cursor_sec=0.0,
+            copy_imported_media=None,
+            project_miscopts=None,
+        )
+    )
+    win = BrowserWindow(
+        db_path,
+        ai_index=ro_idx,
+        audition=ctrl,
+        spot_client=spot_stub,
+        enable_agent_ipc=False,
+    )
+    try:
+        _pump_qt(lambda: win.table_model.rowCount() == 2)
+        with caplog.at_level(logging.WARNING, logger="audiosearch.browser.main_window"):
+            win._remove_root(rid_a)
+        _pump_qt(lambda: win.table_model.rowCount() == 1)
+
+        assert win.store.get_root(rid_a) is None
+        assert win.store.get_root(rid_b) is not None
+        assert [r.id for r in win.store.list_roots()] == [rid_b]
+        assert win.table_model.record_at(0).filename == "beta.wav"
+        assert any("Failed to deactivate" in rec.message for rec in caplog.records)
+        status_msg = win.statusBar().currentMessage()
+        assert "只读" in status_msg and "待" in status_msg
+
+        # (b) Locked vector index raising sqlite3.OperationalError also preserves UI refresh.
+        class _LockedVectorIndex:
+            read_only = False
+
+            def deactivate_file_ids(self, _ids):
+                raise sqlite3.OperationalError("database is locked")
+
+            def coverage(self, _total):
+                raise sqlite3.OperationalError("database is locked")
+
+        view = Mock()
+        view._current_file = None
+        view._active_sidebar = None
+        view._location.root_id = None
+        view._cancel_scan_for_root.return_value = True
+        view._ensure_ai_index.return_value = _LockedVectorIndex()
+        view._ai_mode = False
+        view.store = win.store
+        view._closing = False
+        view._refresh_ai_coverage.side_effect = lambda: BrowserWindow._refresh_ai_coverage(view)
+        BrowserWindow._remove_root(view, rid_b)
+        assert win.store.get_root(rid_b) is None
+        view.folder_tree.reload.assert_called_once()
+        view._refresh_active_view.assert_called_once()
+        view.statusBar.return_value.showMessage.assert_called_once()
+
+        # (c) _schedule_ai_warmup safely returns False when idx.coverage raises RO/lock errors.
+        for err in (
+            PermissionError("readonly vector index"),
+            sqlite3.OperationalError("database is locked"),
+        ):
+            warmup_view = Mock()
+            warmup_view._closing = False
+            warmup_view._ai_warmup_on_startup = True
+            warmup_view._ai_warmup_started = False
+            warmup_view._ai_index_thread = None
+            warmup_view._ai_coverage_initialized = False
+            warmup_view._last_ai_coverage = None
+            warmup_view.store = win.store
+            bad_idx = Mock()
+            bad_idx.coverage.side_effect = err
+            warmup_view._ensure_ai_index.return_value = bad_idx
+            with caplog.at_level(logging.WARNING, logger="audiosearch.browser.main_window"):
+                assert BrowserWindow._schedule_ai_warmup(warmup_view) is False
+    finally:
+        win.close()
+        ro_idx.close()
+
+
+# ---------------------------------------------------------------------------
+# R4 Track B #9: Concurrent legacy schema migration re-checks under write lock
+# ---------------------------------------------------------------------------
+
+
+def test_r4_p2_9_concurrent_schema_migration_rechecks_under_write_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "media"
+    _write_tone_wav(root / "keep.wav")
+    _make_video(root / "clip.mp4", video_sec=1.0, audio_sec=1.0)
+    db_path = tmp_path / "concurrent_old.sqlite3"
+
+    store = LibraryStore(db_path)
+    rid = store.add_root(root).id
+    LibraryScanner(db_path).scan_root(rid)
+    by_name = {r.filename: r for r in store.query_page(offset=0, limit=10)}
+    vid_rec = by_name["clip.mp4"]
+    wav_rec = by_name["keep.wav"]
+    with store._conn() as conn:
+        for rec in (vid_rec, wav_rec):
+            conn.execute(
+                "INSERT INTO waveform_cache VALUES (?, ?, ?, 64)",
+                (rec.id, rec.mtime_ns, b"stale-peak"),
+            )
+            conn.execute(
+                "INSERT INTO waveform_thumbs VALUES (?, ?, ?, NULL)",
+                (rec.id, rec.mtime_ns, b"stale-thumb"),
+            )
+        conn.execute("ALTER TABLE files DROP COLUMN probe_version")
+        conn.execute("DELETE FROM schema_migrations")
+    store.close()
+
+    barrier = threading.Barrier(2)
+    real_migrate = schema_mod._migrate_video_cache_atomic
+
+    def _synchronized_migrate(*args, **kwargs):
+        barrier.wait(timeout=10.0)
+        return real_migrate(*args, **kwargs)
+
+    monkeypatch.setattr(schema_mod, "_migrate_video_cache_atomic", _synchronized_migrate)
+
+    def _opener(_i: int) -> None:
+        s = LibraryStore(db_path)
+        s.close()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        list(pool.map(_opener, [0, 1]))
+
+    # Verify schema upgraded cleanly, video caches purged, and WAV cache preserved.
+    check = sqlite3.connect(db_path)
+    try:
+        cols = {str(r[1]) for r in check.execute("PRAGMA table_info(files)").fetchall()}
+        assert "probe_version" in cols
+        mig = check.execute(
+            "SELECT value FROM schema_migrations WHERE key = ?",
+            (VIDEO_CACHE_MIGRATION_KEY,),
+        ).fetchone()
+        assert mig is not None and str(mig[0]) == "1"
+        assert check.execute(
+            "SELECT COUNT(*) FROM waveform_cache WHERE file_id = ?", (vid_rec.id,)
+        ).fetchone()[0] == 0
+        assert check.execute(
+            "SELECT COUNT(*) FROM waveform_thumbs WHERE file_id = ?", (vid_rec.id,)
+        ).fetchone()[0] == 0
+        assert check.execute(
+            "SELECT COUNT(*) FROM waveform_cache WHERE file_id = ?", (wav_rec.id,)
+        ).fetchone()[0] == 1
+
+        # Late caller entering with stale has_probe_col=False must NOT wipe fresh v2 caches.
+        with check:
+            check.execute(
+                "INSERT INTO waveform_cache VALUES (?, ?, ?, 64)",
+                (vid_rec.id, vid_rec.mtime_ns, b"fresh-v2-peak"),
+            )
+        real_migrate(check, has_probe_col=False)
+        assert check.execute(
+            "SELECT COUNT(*) FROM waveform_cache WHERE file_id = ?", (vid_rec.id,)
+        ).fetchone()[0] == 1
+    finally:
+        check.close()
+
+
+# ---------------------------------------------------------------------------
+# R4 Track B #10: AI index before first rescan must not skip short audio tail
+# ---------------------------------------------------------------------------
+
+
+def test_r4_p2_10_reindex_before_first_rescan_captures_short_audio_tail_and_reuses(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "media"
+    root.mkdir(parents=True, exist_ok=True)
+    _make_video(root / "tail.mp4", video_sec=1.0, audio_sec=1.2)
+    _write_tone_wav(root / "plain.wav", frames=8000, sr=8000, freq=440.0)
+
+    db_path = tmp_path / "pre_rescan.sqlite3"
+    vec_dir = tmp_path / "vectors"
+
+    store = LibraryStore(db_path)
+    rid = store.add_root(root).id
+    LibraryScanner(db_path).scan_root(rid)
+    by_name = {r.filename: r for r in store.query_page(offset=0, limit=10)}
+    tail_rec = by_name["tail.mp4"]
+    wav_rec = by_name["plain.wav"]
+
+    # Seed pre-upgrade state: tail.mp4 has old 1.0s video-only duration & probe_version=0;
+    # legacy vector index has 1.0s windows and lacks decode_version column.
+    idx = LibraryVectorIndex(vec_dir, profile="small")
+    try:
+        v = np.zeros((2, 512), dtype=np.float32)
+        v[:, 0] = 1.0
+        idx.append_audio_batch(
+            [(tail_rec.id, tail_rec.mtime_ns), (wav_rec.id, wav_rec.mtime_ns)],
+            [
+                (tail_rec.id, tail_rec.mtime_ns, 0.0, 1.0),
+                (wav_rec.id, wav_rec.mtime_ns, 0.0, 1.0),
+            ],
+            v,
+        )
+    finally:
+        idx.close()
+
+    vconn = sqlite3.connect(vec_dir / "index.sqlite3")
+    try:
+        with vconn:
+            vconn.execute("ALTER TABLE audio_rows DROP COLUMN decode_version")
+            vconn.execute("DELETE FROM index_meta WHERE key = 'video_audio_decode_version'")
+    finally:
+        vconn.close()
+
+    with store._conn():
+        store._conn().execute(
+            "UPDATE files SET duration_sec = 1.0, probe_version = 0 WHERE id = ?",
+            (tail_rec.id,),
+        )
+    store.close()
+
+    class _ConstAudioEncoder:
+        def load(self) -> None:
+            return None
+
+        def encode_audio_items(self, items, *, batch_size=None):
+            out = np.zeros((len(items), 512), dtype=np.float32)
+            out[:, 0] = 1.0
+            return out
+
+    def _run_audio_index():
+        return VectorIndexer(
+            db_path,
+            vector_dir=vec_dir,
+            profile="small",
+            audio_encoder=_ConstAudioEncoder(),
+        ).run(audio_only=True, prefetch_workers=1)
+
+    # 1. Index BEFORE rescan: tail.mp4 must NOT be stamped with CURRENT_VIDEO_AUDIO_DECODE_VERSION.
+    rep_before_1 = _run_audio_index()
+    assert rep_before_1.encoded_audio == 1
+    assert rep_before_1.reused_audio == 1
+
+    vconn = sqlite3.connect(vec_dir / "index.sqlite3")
+    try:
+        dv_before = vconn.execute(
+            "SELECT MIN(decode_version), MAX(end_sec) FROM audio_rows "
+            "WHERE active = 1 AND file_id = ?",
+            (tail_rec.id,),
+        ).fetchone()
+        assert int(dv_before[0]) < CURRENT_VIDEO_AUDIO_DECODE_VERSION
+        assert float(dv_before[1]) == pytest.approx(1.0, abs=0.02)
+    finally:
+        vconn.close()
+
+    # Running again before rescan should still reuse (no pointless loop).
+    rep_before_2 = _run_audio_index()
+    assert rep_before_2.encoded_audio == 0
+    assert rep_before_2.reused_audio == 2
+
+    # 2. Rescan updates duration_sec -> 1.2s and probe_version -> VIDEO_PROBE_VERSION (same mtime).
+    LibraryScanner(db_path).scan_root(rid)
+    verify_store = LibraryStore(db_path)
+    try:
+        refreshed_tail = verify_store.get_file(tail_rec.id)
+        assert refreshed_tail is not None
+        assert refreshed_tail.duration_sec == pytest.approx(1.2, abs=0.02)
+        assert refreshed_tail.mtime_ns == tail_rec.mtime_ns
+        pv = verify_store._conn().execute(
+            "SELECT probe_version FROM files WHERE id = ?", (tail_rec.id,)
+        ).fetchone()[0]
+        assert int(pv) == VIDEO_PROBE_VERSION
+    finally:
+        verify_store.close()
+
+    # 3. Index AFTER rescan re-encodes tail.mp4 to 1.2s and reuses plain.wav.
+    rep_after = _run_audio_index()
+    assert rep_after.encoded_audio == 1
+    assert rep_after.reused_audio == 1
+
+    vconn = sqlite3.connect(vec_dir / "index.sqlite3")
+    try:
+        rows = {
+            int(r[0]): (float(r[1]), int(r[2]))
+            for r in vconn.execute(
+                "SELECT file_id, MAX(end_sec), MIN(decode_version) "
+                "FROM audio_rows WHERE active = 1 GROUP BY file_id"
+            ).fetchall()
+        }
+        assert rows[tail_rec.id][0] == pytest.approx(1.2, abs=0.02)
+        assert rows[tail_rec.id][1] == CURRENT_VIDEO_AUDIO_DECODE_VERSION
+        assert rows[wav_rec.id][1] == 0
+    finally:
+        vconn.close()
+
+    # 4. Subsequent index run reuses both files cleanly (zero re-encoding).
+    rep_steady = _run_audio_index()
+    assert rep_steady.encoded_audio == 0
+    assert rep_steady.reused_audio == 2
+
+    # 5. Tightened planned-end tolerance catches short tails (0.05s/0.20s) without looping 10.8s,
+    #    and missing probe_version column falls back to 0.
+    stub_tail = SimpleNamespace(ext="mp4", duration_sec=1.2)
+    assert _needs_video_audio_reindex(
+        stub_tail, 1.0, CURRENT_VIDEO_AUDIO_DECODE_VERSION  # type: ignore[arg-type]
+    ) is True
+    assert _needs_video_audio_reindex(
+        stub_tail, 1.15, CURRENT_VIDEO_AUDIO_DECODE_VERSION  # type: ignore[arg-type]
+    ) is True
+    assert _needs_video_audio_reindex(
+        stub_tail, 1.205, CURRENT_VIDEO_AUDIO_DECODE_VERSION  # type: ignore[arg-type]
+    ) is False
+    stub_10_8 = SimpleNamespace(ext="mp4", duration_sec=10.8)
+    assert _needs_video_audio_reindex(
+        stub_10_8, 10.0, CURRENT_VIDEO_AUDIO_DECODE_VERSION  # type: ignore[arg-type]
+    ) is False
+
+    no_col_conn = sqlite3.connect(":memory:")
+    try:
+        no_col_conn.execute("CREATE TABLE files (id INTEGER PRIMARY KEY)")
+        no_col_conn.execute("INSERT INTO files (id) VALUES (7)")
+        fake_store = SimpleNamespace(_conn=lambda: no_col_conn)
+        fake_rec = SimpleNamespace(id=7, ext="mp4")
+        assert _load_video_probe_versions(
+            fake_store, [fake_rec]  # type: ignore[arg-type]
+        ) == {7: 0}
+    finally:
+        no_col_conn.close()

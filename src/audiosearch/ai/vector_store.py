@@ -379,29 +379,92 @@ class LibraryVectorIndex:
     def _write_file_lock(self, timeout_sec: float = _LOCK_TIMEOUT_SEC):
         return _interprocess_file_lock(self.lock_path, timeout_sec=timeout_sec)
 
+    @staticmethod
+    def _is_sqlite_lock_or_busy(exc: sqlite3.OperationalError) -> bool:
+        code = getattr(exc, "sqlite_errorcode", None)
+        if code is not None and (code & 0xFF) in (
+            getattr(sqlite3, "SQLITE_BUSY", 5),
+            getattr(sqlite3, "SQLITE_LOCKED", 6),
+        ):
+            return True
+        msg = str(exc).lower()
+        return "locked" in msg or "busy" in msg
+
+    @staticmethod
+    def _is_static_readonly_open_error(exc: sqlite3.OperationalError) -> bool:
+        if LibraryVectorIndex._is_sqlite_lock_or_busy(exc):
+            return False
+        code = getattr(exc, "sqlite_errorcode", None)
+        if code is not None:
+            if code in (
+                getattr(sqlite3, "SQLITE_READONLY_RECOVERY", 264),
+                getattr(sqlite3, "SQLITE_READONLY_ROLLBACK", 776),
+            ):
+                return False
+            if code in (
+                getattr(sqlite3, "SQLITE_IOERR_SHMOPEN", 4618),
+                getattr(sqlite3, "SQLITE_IOERR_SHMMAP", 5386),
+            ):
+                return True
+            if (code & 0xFF) in (
+                getattr(sqlite3, "SQLITE_PERM", 3),
+                getattr(sqlite3, "SQLITE_READONLY", 8),
+                getattr(sqlite3, "SQLITE_CANTOPEN", 14),
+            ):
+                return True
+        msg = str(exc).lower()
+        return any(
+            token in msg
+            for token in (
+                "readonly",
+                "read-only",
+                "unable to open",
+                "permission denied",
+                "access is denied",
+            )
+        )
+
+    def _has_pending_journal_sidecar(self) -> bool:
+        for suffix in ("-wal", "-journal"):
+            sidecar = Path(f"{self.db_path}{suffix}")
+            try:
+                if sidecar.stat().st_size > 0:
+                    return True
+            except FileNotFoundError:
+                continue
+            except OSError:
+                return True
+        return False
+
+    def _connect_readonly_uri(self, conn_uri: str) -> sqlite3.Connection:
+        conn = sqlite3.connect(conn_uri, uri=True, check_same_thread=False)
+        try:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA busy_timeout = 5000")
+            conn.execute("PRAGMA cache_size = -65536")
+            conn.execute("PRAGMA temp_store = MEMORY")
+            try:
+                conn.execute("PRAGMA mmap_size = 268435456")
+            except sqlite3.Error:
+                pass
+            conn.execute("PRAGMA user_version").fetchone()
+            return conn
+        except BaseException:
+            conn.close()
+            raise
+
     def _open_readonly_conn(self) -> sqlite3.Connection:
         uri = _sqlite_readonly_uri(self.db_path)
-        for conn_uri in (uri, f"{uri}&immutable=1"):
-            conn = sqlite3.connect(conn_uri, uri=True, check_same_thread=False)
-            try:
-                conn.row_factory = sqlite3.Row
-                conn.execute("PRAGMA busy_timeout = 5000")
-                conn.execute("PRAGMA cache_size = -65536")
-                conn.execute("PRAGMA temp_store = MEMORY")
-                try:
-                    conn.execute("PRAGMA mmap_size = 268435456")
-                except sqlite3.Error:
-                    pass
-                conn.execute("PRAGMA user_version").fetchone()
-                return conn
-            except sqlite3.OperationalError:
-                conn.close()
-                if conn_uri.endswith("&immutable=1"):
-                    raise
-            except BaseException:
-                conn.close()
+        try:
+            return self._connect_readonly_uri(uri)
+        except sqlite3.OperationalError as exc:
+            if (
+                not self.db_path.is_file()
+                or not self._is_static_readonly_open_error(exc)
+                or self._has_pending_journal_sidecar()
+            ):
                 raise
-        raise sqlite3.OperationalError(f"Unable to open {self.db_path} read-only")
+        return self._connect_readonly_uri(f"{uri}&immutable=1")
 
     def _conn(self) -> sqlite3.Connection:
         conn: sqlite3.Connection | None = getattr(self._local, "conn", None)

@@ -346,14 +346,27 @@ def _rebuild_files_fts_atomic(conn: sqlite3.Connection) -> None:
 
 
 def _migrate_video_cache_atomic(
-    conn: sqlite3.Connection, *, has_probe_col: bool
+    conn: sqlite3.Connection, *, has_probe_col: bool = False
 ) -> None:
     """Atomically add ``probe_version``, purge video waveform caches, and mark done."""
+    del has_probe_col  # Always re-check schema & migration flag under BEGIN IMMEDIATE.
     if conn.in_transaction:
         conn.commit()
     conn.execute("BEGIN IMMEDIATE")
     try:
-        if not has_probe_col:
+        mig_row = conn.execute(
+            "SELECT value FROM schema_migrations WHERE key = ?",
+            (VIDEO_CACHE_MIGRATION_KEY,),
+        ).fetchone()
+        video_cache_migrated = mig_row is not None and str(mig_row[0]) == "1"
+        live_cols = {
+            str(r[1]) for r in conn.execute("PRAGMA table_info(files)").fetchall()
+        }
+        has_col = "probe_version" in live_cols
+        if has_col and video_cache_migrated:
+            conn.rollback()
+            return
+        if not has_col:
             conn.execute(
                 "ALTER TABLE files ADD COLUMN probe_version INTEGER NOT NULL DEFAULT 0"
             )
