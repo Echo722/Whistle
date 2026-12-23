@@ -38,6 +38,7 @@ from audiosearch.audioio.video import (
     frame_to_rgb24,
     probe_video,
 )
+from audiosearch.fs_paths import to_fs_path
 
 _MAX_NO_PTS_DECODE_FRAMES = 600
 
@@ -405,7 +406,7 @@ class VideoFrameWorker(QObject):
                         self._emit_safe(self.videoLoaded, req_gen, info)
                         with self._cond:
                             self._container_open = True
-                        container = av.open(str(path), mode="r")
+                        container = av.open(to_fs_path(path), mode="r")
                         if _should_abort(req_gen):
                             _close_local()
                             continue

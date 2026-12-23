@@ -27,6 +27,15 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO
 
+from audiosearch.fs_paths import (
+    safe_is_file,
+    safe_open,
+    safe_scandir,
+    safe_stat,
+    strip_extended_prefix,
+    to_fs_path,
+)
+
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
 # Stems that read as "this file is the cover".
 COVER_KEYWORDS = ("folder", "cover", "front", "album", "artwork", "art", "jacket", "poster")
@@ -84,15 +93,15 @@ def _scan_dir_entries(directory: Path) -> tuple[list[Path], list[Path]]:
     images: list[Path] = []
     subdirs: list[Path] = []
     try:
-        with os.scandir(directory) as it:
+        with safe_scandir(directory) as it:
             for entry in it:
                 try:
                     _, ext = os.path.splitext(entry.name)
                     if ext.lower() in IMAGE_EXTENSIONS and entry.is_file():
-                        images.append(Path(entry.path))
+                        images.append(Path(strip_extended_prefix(entry.path)))
                         continue
                     if entry.is_dir(follow_symlinks=False):
-                        subdirs.append(Path(entry.path))
+                        subdirs.append(Path(strip_extended_prefix(entry.path)))
                 except OSError:
                     continue
     except OSError:
@@ -451,7 +460,7 @@ def _picture_via_mutagen(audio_path: Path) -> tuple[bytes, str] | None:
     try:
         import mutagen
 
-        mf = mutagen.File(str(audio_path))
+        mf = mutagen.File(to_fs_path(audio_path))
         if mf is None or not getattr(mf, "tags", None):
             return None
         tags = mf.tags
@@ -497,7 +506,7 @@ def _picture_via_mutagen(audio_path: Path) -> tuple[bytes, str] | None:
 def embedded_picture(audio_path: Path) -> tuple[bytes, str] | None:
     """The file's own artwork, if it carries any."""
     try:
-        with audio_path.open("rb") as handle:
+        with safe_open(audio_path, "rb") as handle:
             head = handle.read(12)
             if len(head) < 4:
                 return None
@@ -552,11 +561,8 @@ class CoverResolver:
             return None
         for ext in IMAGE_EXTENSIONS:
             cand = directory / f"{audio_stem}{ext}"
-            try:
-                if cand.is_file():
-                    return cand
-            except OSError:
-                continue
+            if safe_is_file(cand):
+                return cand
         return None
 
     def peek_folder_image(self, audio_path: Path) -> tuple[Path | None, bool] | None:
@@ -612,10 +618,11 @@ class CoverResolver:
     @staticmethod
     def _image_file(path: Path, source: str) -> CoverImage | None:
         try:
-            st = path.stat()
+            st = safe_stat(path)
             if st.st_size <= 0 or st.st_size > _MAX_IMAGE_BYTES:
                 return None
-            data = path.read_bytes()
+            with safe_open(path, "rb") as fh:
+                data = fh.read()
         except OSError:
             return None
         if not data or len(data) > _MAX_IMAGE_BYTES:

@@ -1,0 +1,642 @@
+"""Behavioral regression tests for SQLite stat1 health, AI index prepare phase,
+Windows extended-length (>260 char) paths, and persistent scan error management.
+"""
+
+from __future__ import annotations
+
+import csv
+import os
+import shutil
+import sqlite3
+import struct
+import threading
+import time
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from audiosearch.ai.indexer import IndexProgress, VectorIndexer
+from audiosearch.audioio.decode import open_audio_file
+from audiosearch.audioio.wav import read_wav_info
+from audiosearch.catalog.embedded import read_embedded_metadata
+from audiosearch.fs_paths import (
+    EXTENDED_PATH_THRESHOLD,
+    is_extended_path,
+    safe_open,
+    safe_path_exists,
+    strip_extended_prefix,
+    to_fs_path,
+    to_win32_extended_path,
+)
+from audiosearch.library.batch_rename import execute_batch_rename, undo_rename_batch
+from audiosearch.library.metadata_writer import execute_write_back, undo_write_batch
+from audiosearch.library.scanner import LibraryScanner
+from audiosearch.library.schema import (
+    SCHEMA_USER_VERSION,
+    is_natural_sort_indexed,
+    is_sqlite_stat1_truncated,
+    open_connection,
+)
+from audiosearch.library.store import LibraryStore, QueryFilter
+
+
+def _build_wav_bytes(
+    *,
+    sr: int = 48000,
+    nframes: int = 480,
+    bext_description: str | None = None,
+) -> bytes:
+    pcm = b"\x00\x00" * nframes
+    fmt = struct.pack("<HHIIHH", 1, 1, sr, sr * 2, 2, 16)
+    chunks = [b"fmt " + struct.pack("<I", len(fmt)) + fmt]
+    if bext_description is not None:
+        desc_raw = bext_description.encode("ascii", errors="ignore")[:256].ljust(256, b"\x00")
+        bext_body = desc_raw + b"\x00" * (602 - 256)
+        chunks.append(b"bext" + struct.pack("<I", len(bext_body)) + bext_body)
+    chunks.append(b"data" + struct.pack("<I", len(pcm)) + pcm)
+    payload = b"WAVE" + b"".join(chunks)
+    return b"RIFF" + struct.pack("<I", len(payload)) + payload
+
+
+def _write_wav(path: Path, *, bext_description: str | None = None) -> Path:
+    raw = _build_wav_bytes(bext_description=bext_description)
+    if os.name == "nt" and len(str(path)) >= EXTENDED_PATH_THRESHOLD:
+        os.makedirs(to_win32_extended_path(path.parent), exist_ok=True)
+        with safe_open(path, "wb") as fh:
+            fh.write(raw)
+    else:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(raw)
+    return path
+
+
+def _fts_range_delete_plan(conn: sqlite3.Connection) -> str:
+    rows = conn.execute(
+        "EXPLAIN QUERY PLAN DELETE FROM files_fts_data WHERE id >= ? AND id <= ?",
+        (100, 200),
+    ).fetchall()
+    return " | ".join(str(r[3]) for r in rows)
+
+
+# ---------------------------------------------------------------------------
+# 1. SQLite sqlite_stat1 health, FTS5 query plan, and query anti-degradation
+# ---------------------------------------------------------------------------
+def test_empty_db_analyze_never_poisons_fts_plan(tmp_path: Path) -> None:
+    db_path = tmp_path / "empty.sqlite3"
+    store = LibraryStore(db_path)
+    try:
+        assert store.run_analyze_if_needed(force=False) is False
+        assert store.run_analyze_if_needed(force=True) is False
+        conn = store._conn()
+        plan = _fts_range_delete_plan(conn)
+        assert "USING INTEGER PRIMARY KEY" in plan
+        assert "SCAN files_fts_data" not in plan
+    finally:
+        store.close()
+
+
+def test_scanner_repairs_poisoned_fts_stat1_and_refreshes_on_milestones(tmp_path: Path) -> None:
+    db_path = tmp_path / "poisoned_fts.sqlite3"
+    sfx_dir = tmp_path / "sfx_1100"
+    sfx_dir.mkdir()
+
+    # Pre-seed an empty DB and deliberately poison sqlite_stat1 exactly like v0.4.0 did.
+    store = LibraryStore(db_path)
+    root = store.add_root(sfx_dir)
+    conn = store._conn()
+    conn.execute("ANALYZE")
+    conn.commit()
+    poisoned_plan = _fts_range_delete_plan(conn)
+    assert "SCAN files_fts_data" in poisoned_plan
+    store.close()
+
+    # Create 1,100 tiny WAV files to cross the 1,000-row FTS stat refresh milestone.
+    wav_bytes = _build_wav_bytes(nframes=48)
+    for i in range(1100):
+        (sfx_dir / f"sfx_metal_hit_{i:04d}.wav").write_bytes(wav_bytes)
+
+    report = LibraryScanner(db_path).scan_root(root.id)
+    assert report.status == "completed"
+    assert report.added == 1100
+    assert report.errors == 0
+
+    check_conn = open_connection(db_path)
+    try:
+        row = check_conn.execute(
+            "SELECT stat FROM sqlite_stat1 WHERE tbl = 'files_fts_data'"
+        ).fetchone()
+        assert row is not None
+        assert int(str(row[0]).split()[0]) >= 10
+        plan_after = _fts_range_delete_plan(check_conn)
+        assert "USING INTEGER PRIMARY KEY" in plan_after
+        assert "SCAN files_fts_data" not in plan_after
+    finally:
+        check_conn.close()
+
+
+def test_truncated_analysis_limit_stat1_auto_repaired_and_queries_avoid_temp_btree(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "truncated_stat1.sqlite3"
+    root_a = tmp_path / "root_a"
+    root_b = tmp_path / "root_b"
+    root_a.mkdir()
+    root_b.mkdir()
+
+    store = LibraryStore(db_path)
+    try:
+        ra = store.add_root(root_a)
+        rb = store.add_root(root_b)
+        conn = store._conn()
+        with conn:
+            rows = [
+                (
+                    ra.id if i < 520 else rb.id,
+                    None,
+                    f"f_{i:04d}.wav",
+                    f"f_{i:04d}.wav",
+                    f"f_{i:04d}.wav",
+                    f"f_{i:04d}.wav",
+                    "wav",
+                    1024,
+                    i + 1,
+                    1.0,
+                    48000,
+                    2,
+                    16,
+                    "Pack",
+                    "desc",
+                    "",
+                    "{}",
+                    "{}",
+                    1,
+                    1.0,
+                )
+                for i in range(560)
+            ]
+            conn.executemany(
+                """
+                INSERT INTO files(
+                    root_id, folder_id, rel_path, filename, filename_nat, rel_path_nat,
+                    ext, size_bytes, mtime_ns, duration_sec, sample_rate, channels,
+                    bit_depth, package, description, embedded_text, bext_json, ixml_json,
+                    is_available, indexed_at
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                """,
+                rows,
+            )
+            conn.execute("UPDATE roots SET file_count = 520 WHERE id = ?", (ra.id,))
+            conn.execute("UPDATE roots SET file_count = 40 WHERE id = ?", (rb.id,))
+
+        # Run real ANALYZE then inject legacy PRAGMA analysis_limit=1000 poisoned stats.
+        conn.execute("ANALYZE")
+        conn.execute(
+            "UPDATE sqlite_stat1 SET stat = '500000 1001 19' "
+            "WHERE tbl = 'files' AND idx = 'idx_files_root_folder'"
+        )
+        conn.commit()
+        conn.execute("ANALYZE sqlite_master")
+        assert is_sqlite_stat1_truncated(conn) is True
+
+        # Even while sqlite_stat1 is poisoned, iter_files_for_indexing & online_only queries
+        # must NEVER fall back to USE TEMP B-TREE FOR ORDER BY.
+        for online_only in (True, False):
+            batch_ids = [
+                r.id
+                for batch in store.iter_files_for_indexing(
+                    online_only=online_only, batch_size=200
+                )
+                for r in batch
+            ]
+            assert len(batch_ids) == 560
+            assert batch_ids == sorted(batch_ids)
+
+        # Verify single-table keyset plan with +f.root_id = ? avoids temp B-tree
+        plan_idx = conn.execute(
+            "EXPLAIN QUERY PLAN SELECT f.* FROM files f "
+            "WHERE f.id > ? AND f.is_available = 1 AND +f.root_id = ? "
+            "ORDER BY f.id ASC LIMIT ?",
+            (100, ra.id, 500),
+        ).fetchall()
+        plan_idx_txt = " | ".join(str(r[3]) for r in plan_idx)
+        assert "USE TEMP B-TREE FOR ORDER BY" not in plan_idx_txt
+        assert "USING INTEGER PRIMARY KEY" in plan_idx_txt
+
+        # Verify online_only list query (both all-online and partially-offline) avoids temp sort
+        from_where_all, params_all = store._build_id_query_parts(
+            query="",
+            root_id=None,
+            folder_id=None,
+            folder_rel_path=None,
+            include_subfolders=True,
+            sort_column="filename",
+            filters=QueryFilter(online_only=True),
+        )
+        plan_online_all = conn.execute(
+            f"EXPLAIN QUERY PLAN SELECT f.id {from_where_all} "
+            "ORDER BY f.filename_nat ASC, f.id ASC LIMIT 100",
+            params_all,
+        ).fetchall()
+        assert "USE TEMP B-TREE FOR ORDER BY" not in " | ".join(str(r[3]) for r in plan_online_all)
+
+        with conn:
+            conn.execute("UPDATE roots SET is_online = 0 WHERE id = ?", (rb.id,))
+        from_where_part, params_part = store._build_id_query_parts(
+            query="",
+            root_id=None,
+            folder_id=None,
+            folder_rel_path=None,
+            include_subfolders=True,
+            sort_column="filename",
+            filters=QueryFilter(online_only=True),
+        )
+        plan_online_part = conn.execute(
+            f"EXPLAIN QUERY PLAN SELECT f.id {from_where_part} "
+            "ORDER BY f.filename_nat ASC, f.id ASC LIMIT 100",
+            params_part,
+        ).fetchall()
+        assert "USE TEMP B-TREE FOR ORDER BY" not in " | ".join(
+            str(r[3]) for r in plan_online_part
+        )
+
+        # Auto-heal via run_analyze_if_needed(force=False)
+        assert store.run_analyze_if_needed(force=False) is True
+        assert is_sqlite_stat1_truncated(conn) is False
+    finally:
+        store.close()
+
+
+def test_ai_indexer_prepare_phase_emits_progress_and_supports_pause_cancel(tmp_path: Path) -> None:
+    db_path = tmp_path / "ai_prep.sqlite3"
+    sfx_dir = tmp_path / "sfx"
+    for i in range(4):
+        _write_wav(sfx_dir / f"tone_{i}.wav")
+
+    store = LibraryStore(db_path)
+    root = store.add_root(sfx_dir)
+    store.close()
+    assert LibraryScanner(db_path).scan_root(root.id).added == 4
+
+    class _FakeTextEnc:
+        def load(self) -> None:
+            return None
+
+        def encode_documents(self, texts: list[str], batch_size: int = 64) -> np.ndarray:
+            arr = np.ones((len(texts), 512), dtype=np.float32)
+            return arr / np.linalg.norm(arr, axis=1, keepdims=True)
+
+    # 1. Normal run emits prepare progress phases before encoding.
+    phases: list[tuple[str, str, str]] = []
+    indexer = VectorIndexer(db_path, text_encoder=_FakeTextEnc())
+    rep = indexer.run(
+        text_only=True,
+        on_progress=lambda p: phases.append((p.phase, p.status, p.message)),
+    )
+    assert rep.status == "done"
+    assert rep.encoded_text == 4
+    assert any(ph == "prepare" and st == "indexing" for ph, st, _ in phases)
+
+    # 2. Pausing and cancelling during prepare immediately reports paused and exits cleanly.
+    indexer2 = VectorIndexer(db_path, text_encoder=_FakeTextEnc())
+    indexer2.pause()
+    paused_seen = threading.Event()
+    prep_events: list[IndexProgress] = []
+
+    def _on_p(p: IndexProgress) -> None:
+        prep_events.append(p)
+        if p.phase == "prepare" and p.status == "paused":
+            paused_seen.set()
+
+    result_box: list[object] = []
+    t = threading.Thread(
+        target=lambda: result_box.append(indexer2.run(text_only=True, on_progress=_on_p)),
+        daemon=True,
+    )
+    t.start()
+    assert paused_seen.wait(timeout=3.0)
+    indexer2.cancel()
+    t.join(timeout=3.0)
+    assert not t.is_alive()
+    assert result_box and result_box[0].status == "cancelled"
+
+
+# ---------------------------------------------------------------------------
+# 2. Windows extended-length (>260 char) paths end-to-end
+# ---------------------------------------------------------------------------
+def test_fs_paths_normalization_local_unc_and_strip() -> None:
+    if os.name != "nt":
+        pytest.skip("Windows-specific extended path semantics")
+
+    short = r"C:\SFX\hit.wav"
+    assert to_fs_path(short) == short
+    assert to_win32_extended_path(short) == r"\\?\C:\SFX\hit.wav"
+    assert strip_extended_prefix(r"\\?\C:\SFX\hit.wav") == short
+
+    long_local = "C:/SFX/" + "/".join(["Segment_" + "x" * 45 for _ in range(6)]) + "/../hit.wav"
+    ext_local = to_fs_path(long_local)
+    assert is_extended_path(ext_local)
+    assert ext_local.startswith("\\\\?\\C:\\")
+    assert ".." not in ext_local
+    assert "/" not in ext_local
+    assert not strip_extended_prefix(ext_local).startswith("\\\\?\\")
+
+    long_unc = (
+        "\\\\fileserver\\audio_share\\"
+        + "\\".join(["Pack_" + "y" * 45 for _ in range(6)])
+        + "\\clip.wav"
+    )
+    ext_unc = to_fs_path(long_unc)
+    assert ext_unc.startswith("\\\\?\\UNC\\fileserver\\audio_share\\")
+    assert strip_extended_prefix(ext_unc).startswith("\\\\fileserver\\audio_share\\")
+
+
+def test_windows_long_path_end_to_end_scan_decode_metadata_write_and_rename(
+    tmp_path: Path,
+) -> None:
+    if os.name != "nt":
+        pytest.skip("Windows-specific >260 char path test")
+
+    root_dir = tmp_path / "longroot"
+    root_dir.mkdir()
+    deep_dir = root_dir
+    for seg in (
+        "Library_" + "A" * 48,
+        "Category_" + "B" * 48,
+        "Sub_" + "C" * 48,
+        "Deep_" + "D" * 48,
+    ):
+        deep_dir = deep_dir / seg
+    wav_path = deep_dir / ("Long_Filename_Test_" + "E" * 30 + ".wav")
+    assert len(str(wav_path)) > 290
+
+    try:
+        _write_wav(wav_path, bext_description="Initial Long Path Desc")
+        assert safe_path_exists(wav_path)
+
+        db_path = tmp_path / "longpath.sqlite3"
+        store = LibraryStore(db_path)
+        try:
+            root = store.add_root(root_dir)
+            rep = LibraryScanner(db_path).scan_root(root.id)
+            assert rep.status == "completed"
+            assert rep.added == 1
+            assert rep.errors == 0
+            assert store.scan_error_count() == 0
+
+            # DB must store clean human-readable paths (no \\?\ prefix).
+            page = store.query_page(offset=0, limit=10)
+            assert len(page) == 1
+            rec = page[0]
+            assert not rec.root_path.startswith("\\\\?\\")
+            assert not rec.rel_path.startswith("\\\\?\\")
+            assert rec.description == "Initial Long Path Desc"
+            assert rec.sample_rate == 48000
+
+            # Online sync must keep long-path file online.
+            store.refresh_root_folders_online(root_id=root.id)
+            rec_after_sync = store.get_file(rec.id)
+            assert rec_after_sync is not None and rec_after_sync.is_available is True
+
+            # Direct decode, WAV info, and embedded metadata read must work.
+            info = read_wav_info(rec.full_path)
+            assert info.sample_rate_hz == 48000
+            with open_audio_file(rec.full_path) as handle:
+                assert int(handle.samplerate) == 48000
+                frames = handle.read(128, dtype="float32", always_2d=True)
+                assert frames.shape[0] == 128
+            meta = read_embedded_metadata(rec.full_path)
+            assert meta.description == "Initial Long Path Desc"
+
+            # R5 safe metadata write-back + undo on >290-char WAV.
+            store.update_file_metadata(rec.id, {"description": "Updated Long Path Desc"})
+            wb = execute_write_back(store, [rec.id], backup_root=tmp_path / "backups")
+            assert wb.status == "committed"
+            assert len(wb.succeeded) == 1
+            assert read_embedded_metadata(rec.full_path).description == "Updated Long Path Desc"
+
+            ub = undo_write_batch(store, wb.batch_id)
+            assert ub.status == "reverted"
+            assert read_embedded_metadata(rec.full_path).description == "Initial Long Path Desc"
+
+            # R5 batch rename + undo on >290-char WAV.
+            rn = execute_batch_rename(
+                store,
+                [rec.id],
+                "Renamed_{OrigName}",
+                backup_root=tmp_path / "rename_backups",
+            )
+            assert rn.status == "committed"
+            assert len(rn.renamed) == 1
+            renamed_rec = store.get_file(rec.id)
+            assert renamed_rec is not None and renamed_rec.filename.startswith("Renamed_")
+            assert safe_path_exists(renamed_rec.full_path)
+
+            un_rn = undo_rename_batch(store, rn.batch_id)
+            assert un_rn.status == "reverted"
+            restored_rec = store.get_file(rec.id)
+            assert restored_rec is not None and restored_rec.filename == rec.filename
+            assert safe_path_exists(restored_rec.full_path)
+        finally:
+            store.close()
+    finally:
+        shutil.rmtree(to_win32_extended_path(root_dir), ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------
+# 3. Persistent scan errors, classification, targeted retry & UI dialog
+# ---------------------------------------------------------------------------
+def test_schema_v7_to_v8_upgrade_keeps_natural_sort_ready(tmp_path: Path) -> None:
+    db_path = tmp_path / "v7_upgrade.sqlite3"
+    store = LibraryStore(db_path)
+    conn = store._conn()
+    # Downgrade version to 7 (simulating an existing million-row v7 DB).
+    conn.execute("PRAGMA user_version = 7")
+    conn.execute("DROP TABLE scan_errors")
+    conn.commit()
+    store.close()
+
+    upgraded = LibraryStore(db_path)
+    try:
+        uconn = upgraded._conn()
+        assert int(uconn.execute("PRAGMA user_version").fetchone()[0]) == SCHEMA_USER_VERSION
+        assert is_natural_sort_indexed(uconn) is True
+        assert upgraded.is_natural_sort_ready is True
+        assert upgraded.scan_error_count() == 0
+    finally:
+        upgraded.close()
+
+
+def test_scan_errors_persist_classify_retry_ignore_and_auto_reactivate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import audiosearch.library.scanner as scanner_mod
+
+    sfx_dir = tmp_path / "err_root"
+    _write_wav(sfx_dir / "good.wav")
+    empty_wav = sfx_dir / "empty.wav"
+    empty_wav.write_bytes(b"")
+    corrupt_wav = sfx_dir / "corrupt.wav"
+    corrupt_wav.write_bytes(b"RIFF\x10\x00\x00\x00WAVEjunk")
+    rifx_wav = sfx_dir / "big_endian.wav"
+    rifx_wav.write_bytes(b"RIFX\x10\x00\x00\x00WAVEfmt ")
+    locked_dir = sfx_dir / "locked_sub"
+    _write_wav(locked_dir / "inside.wav")
+
+    db_path = tmp_path / "scan_errors.sqlite3"
+    store = LibraryStore(db_path)
+    try:
+        root = store.add_root(sfx_dir)
+
+        real_scandir = scanner_mod.safe_scandir
+        block_locked = {"on": True}
+
+        def _guarded_scandir(p):
+            if block_locked["on"] and Path(p).name == "locked_sub":
+                raise PermissionError("Access is denied")
+            return real_scandir(p)
+
+        monkeypatch.setattr(scanner_mod, "safe_scandir", _guarded_scandir)
+        scanner = LibraryScanner(db_path)
+        rep = scanner.scan_root(root.id)
+        assert rep.status == "completed"
+        assert rep.added == 1
+        assert rep.errors == 4
+
+        assert store.scan_error_count(root_id=root.id) == 4
+        errs = {e.rel_path: e for e in store.list_scan_errors(root_id=root.id)}
+        assert errs["empty.wav"].error_code == "empty_file"
+        assert errs["corrupt.wav"].error_code == "corrupt_header"
+        assert errs["big_endian.wav"].error_code == "unsupported_format"
+        assert errs["locked_sub"].entry_type == "dir"
+        assert errs["locked_sub"].error_code == "permission_denied"
+        assert errs["locked_sub"].raw_error
+
+        # Ignore corrupt.wav -> active count drops to 3, ignored count becomes 1
+        assert store.set_scan_errors_ignored([errs["corrupt.wav"].id], True) == 1
+        assert store.scan_error_count(root_id=root.id) == 3
+        assert store.scan_error_count(root_id=root.id, include_ignored=True) == 4
+        by_code, ign_cnt = store.scan_error_category_counts(root_id=root.id)
+        assert ign_cnt == 1
+        assert "corrupt_header" not in by_code
+
+        # Unchanged rescan preserves ignored=True on corrupt.wav
+        scanner.scan_root(root.id)
+        ign_list = store.list_scan_errors(root_id=root.id, ignored_only=True)
+        assert [e.rel_path for e in ign_list] == ["corrupt.wav"]
+
+        # Modifying corrupt.wav (different bytes/mtime) auto-reactivates it on rescan
+        corrupt_wav.write_bytes(b"RIFF\x20\x00\x00\x00WAVEstill_broken_longer_payload")
+        os.utime(corrupt_wav, (time.time() + 2, time.time() + 2))
+        scanner.scan_root(root.id)
+        assert store.scan_error_count(root_id=root.id) == 4
+        assert store.list_scan_errors(root_id=root.id, ignored_only=True) == []
+
+        # Fix empty.wav, delete big_endian.wav, unlock locked_sub, keep corrupt.wav broken
+        _write_wav(empty_wav)
+        rifx_wav.unlink()
+        block_locked["on"] = False
+
+        retry_rep = scanner.retry_scan_errors(root_id=root.id)
+        assert retry_rep.attempted == 4
+        assert retry_rep.recovered == 2  # empty.wav + locked_sub dir
+        assert retry_rep.cleaned == 1  # big_endian.wav removed from disk
+        assert retry_rep.still_failed == 1  # corrupt.wav still broken
+        assert retry_rep.skipped_offline == 0
+
+        # DB now has good.wav + empty.wav + locked_sub/inside.wav
+        assert store.total_file_count() == 3
+        remaining = store.list_scan_errors(root_id=root.id)
+        assert len(remaining) == 1
+        assert remaining[0].rel_path == "corrupt.wav"
+        assert remaining[0].retry_count == 1
+    finally:
+        store.close()
+
+
+def test_scan_errors_ui_badge_dialog_filter_retry_ignore_and_csv(tmp_path: Path) -> None:
+    pytest.importorskip("PySide6")
+    from PySide6.QtWidgets import QApplication
+
+    from audiosearch.browser.main_window import BrowserWindow
+    from audiosearch.browser.scan_errors_dialog import ScanErrorsDialog
+
+    app = QApplication.instance() or QApplication([])
+    assert app is not None
+
+    sfx_dir = tmp_path / "ui_err_root"
+    _write_wav(sfx_dir / "ok.wav")
+    empty_wav = sfx_dir / "bad_empty.wav"
+    empty_wav.write_bytes(b"")
+    broken_wav = sfx_dir / "bad_broken.wav"
+    broken_wav.write_bytes(b"NOT_A_WAV_HEADER_12345")
+
+    db_path = tmp_path / "ui_err.sqlite3"
+    store = LibraryStore(db_path)
+    root = store.add_root(sfx_dir)
+    store.close()
+    assert LibraryScanner(db_path).scan_root(root.id).errors == 2
+
+    win = BrowserWindow(
+        db_path=db_path,
+        enable_agent_ipc=False,
+    )
+    try:
+        # Startup automatically shows clickable error badge when persisted errors exist.
+        assert win.scan_error_btn.isHidden() is False
+        assert "2" in win.scan_error_btn.text()
+
+        dlg = ScanErrorsDialog(
+            win.store,
+            on_changed=win._on_scan_errors_changed,
+            parent=win,
+        )
+        try:
+            assert dlg.table.rowCount() == 2
+
+            # Filter by empty_file chip
+            dlg._select_chip("empty_file")
+            assert dlg.table.rowCount() == 1
+            assert dlg._records[0].filename == "bad_empty.wav"
+
+            # Export CSV
+            csv_out = tmp_path / "errors.csv"
+            ScanErrorsDialog.export_records_to_csv(csv_out, dlg._records)
+            with csv_out.open("r", encoding="utf-8-sig", newline="") as fh:
+                csv_rows = list(csv.DictReader(fh))
+            assert len(csv_rows) == 1
+            assert csv_rows[0]["error_code"] == "empty_file"
+
+            # Ignore bad_empty.wav -> main window badge updates to 1
+            dlg.table.selectRow(0)
+            dlg._on_toggle_ignore_selected()
+            assert win.store.scan_error_count() == 1
+            assert "1" in win.scan_error_btn.text()
+
+            # Switch to ignored tab and restore it
+            dlg._select_chip("__ignored__")
+            assert dlg.table.rowCount() == 1
+            dlg.table.selectRow(0)
+            dlg._on_toggle_ignore_selected()
+            assert win.store.scan_error_count() == 2
+
+            # Fix both files and run targeted retry via dialog
+            _write_wav(empty_wav)
+            _write_wav(broken_wav)
+            dlg._select_chip("__all__")
+            dlg._on_retry_all()
+            deadline = time.monotonic() + 5.0
+            while dlg._is_retrying() and time.monotonic() < deadline:
+                app.processEvents()
+                time.sleep(0.02)
+            app.processEvents()
+
+            assert win.store.scan_error_count() == 0
+            assert win.store.total_file_count() == 3
+            assert win.scan_error_btn.isHidden() is True
+            assert "成功入库 2" in dlg.banner_label.text()
+        finally:
+            dlg.close()
+    finally:
+        win.close()
+        app.processEvents()

@@ -15,6 +15,8 @@ from typing import BinaryIO
 
 import numpy as np
 
+from audiosearch.fs_paths import safe_is_file, safe_open, safe_stat, to_fs_path
+
 from .errors import AssetOfflineError, DecodeError, SourceRangeError
 from .video import is_video_path, open_video_audio
 from .wav import WavInfo, parse_wav
@@ -188,14 +190,14 @@ class WavReader:
 
 def open_wav(path: Path) -> WavReader:
     """Open a WAVE file for streaming reads; raises typed audio errors."""
-    if not path.is_file():
+    if not safe_is_file(path):
         raise AssetOfflineError(f"audio file is missing: {path.name}")
     try:
-        stream = path.open("rb")
+        stream = safe_open(path, "rb")
     except OSError as exc:
         raise AssetOfflineError(f"audio file cannot be opened: {type(exc).__name__}") from exc
     try:
-        info = parse_wav(stream, file_size=path.stat().st_size)
+        info = parse_wav(stream, file_size=safe_stat(path).st_size)
     except Exception:
         stream.close()
         raise
@@ -357,7 +359,7 @@ def open_pedalboard_audio(path: str | Path) -> _SoundFilePedalboardFallback:
     """Open ``path`` via ``pedalboard.io.AudioFile`` wrapped as a SoundFile-like reader."""
     from pedalboard.io import AudioFile
 
-    return _SoundFilePedalboardFallback(AudioFile(str(Path(path))))
+    return _SoundFilePedalboardFallback(AudioFile(to_fs_path(Path(path))))
 
 
 def open_audio_file(path: str | Path):
@@ -368,7 +370,7 @@ def open_audio_file(path: str | Path):
     if is_video_path(file_path):
         return open_video_audio(file_path)
     try:
-        return sf.SoundFile(str(file_path), "r")
+        return sf.SoundFile(to_fs_path(file_path), "r")
     except Exception as sf_exc:
         if file_path.suffix.lower() == ".wav":
             try:

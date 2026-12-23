@@ -15,6 +15,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from audiosearch.fs_paths import safe_path_exists as _fs_safe_path_exists
+from audiosearch.fs_paths import safe_scandir
 from audiosearch.library.metadata_fields import (
     EDITABLE_FIELD_KEYS,
     FIELD_SPEC_MAP,
@@ -34,10 +36,15 @@ from audiosearch.library.peaks import (
     serialize_peaks,
 )
 from audiosearch.library.schema import (
+    MIN_FILES_FOR_ANALYZE,
+    _has_sqlite_stat1,
+    _probe_table_rows_at_least,
     backfill_natural_sort_columns,
     ensure_schema,
     is_natural_sort_indexed,
+    is_sqlite_stat1_truncated,
     open_connection,
+    repair_fts_stat1_if_poisoned,
 )
 from audiosearch.library.search_syntax import (
     _escape_like,
@@ -68,10 +75,7 @@ def _strip_casefolded_prefix(norm_orig: str, prefix_cf: str) -> str:
 
 def safe_path_exists(path: str | Path) -> bool:
     """Check filesystem existence safely without raising WinError / OSError on offline drives."""
-    try:
-        return Path(path).exists()
-    except OSError:
-        return False
+    return _fs_safe_path_exists(path)
 
 
 SORT_COLUMN_SQL: dict[str, str] = {
@@ -258,6 +262,33 @@ class RenameBatchRecord:
     status: str
 
 
+@dataclass(frozen=True, slots=True)
+class ScanErrorRecord:
+    id: int
+    root_id: int
+    root_path: str
+    root_label: str
+    rel_path: str
+    filename: str
+    entry_type: str
+    stage: str
+    error_code: str
+    error_message: str
+    raw_error: str
+    size_bytes: int
+    mtime_ns: int
+    retry_count: int
+    ignored: bool
+    first_seen_at: float
+    last_seen_at: float
+
+    @property
+    def full_path(self) -> Path:
+        if not self.rel_path:
+            return Path(self.root_path)
+        return Path(self.root_path) / Path(self.rel_path)
+
+
 class LibraryStore:
     """Thread-safe access layer over ``library.sqlite3``."""
 
@@ -417,29 +448,41 @@ class LibraryStore:
                 except sqlite3.Error:
                     pass
 
-    def run_analyze_if_needed(self, *, force: bool = False) -> bool:
-        """Populate ``sqlite_stat1`` once if absent (or when forced) and run ``PRAGMA optimize``."""
+    def run_analyze_if_needed(
+        self,
+        *,
+        force: bool = False,
+        min_rows: int = MIN_FILES_FOR_ANALYZE,
+    ) -> bool:
+        """Maintain healthy ``sqlite_stat1`` without empty-DB poisoning or ``analysis_limit`` truncation.
+
+        - Repairs any poisoned small ``files_fts_data`` stat entry immediately.
+        - Skips full ``ANALYZE`` when ``files`` has fewer than ``min_rows`` rows so a
+          freshly initialized empty/tiny library never locks ``files_fts_data = 2`` into
+          ``sqlite_stat1``.
+        - Automatically re-runs full unthrottled ``ANALYZE`` when legacy
+          ``PRAGMA analysis_limit = 1000`` truncation is detected.
+        """
         conn = self._conn()
-        has_stat1 = (
-            conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sqlite_stat1'"
-            ).fetchone()
-            is not None
-        )
+        repaired_fts = repair_fts_stat1_if_poisoned(conn)
+        has_enough_files = _probe_table_rows_at_least(conn, "files", max(1, int(min_rows)))
         ran_full = False
-        if force or not has_stat1:
-            try:
-                conn.execute("PRAGMA analysis_limit = 1000")
-            except sqlite3.Error:
-                pass
-            conn.execute("ANALYZE")
-            ran_full = True
+        if has_enough_files:
+            has_stat1 = _has_sqlite_stat1(conn)
+            truncated = is_sqlite_stat1_truncated(conn)
+            if force or not has_stat1 or truncated:
+                try:
+                    conn.execute("PRAGMA analysis_limit = 0")
+                except sqlite3.Error:
+                    pass
+                conn.execute("ANALYZE")
+                ran_full = True
         try:
             conn.execute("PRAGMA optimize")
         except sqlite3.Error:
             pass
         conn.commit()
-        return ran_full
+        return ran_full or repaired_fts
 
     def close(
         self,
@@ -716,7 +759,7 @@ class LibraryStore:
     @staticmethod
     def _listdir_names(dir_path: Path) -> set[str] | None:
         try:
-            with os.scandir(dir_path) as it:
+            with safe_scandir(dir_path) as it:
                 return {entry.name.casefold() for entry in it}
         except OSError:
             return None
@@ -1534,8 +1577,22 @@ class LibraryStore:
         else:
             join_fts, where_parts, params = build_where_clause(query, alias="f")
         from_sql = "FROM files f"
-        if filters is not None and filters.online_only:
-            from_sql += " JOIN roots r ON r.id = f.root_id"
+        online_only_requested = bool(filters is not None and filters.online_only)
+        need_roots_cross_join = False
+        online_only_impossible = False
+        if online_only_requested:
+            root_rows = self._conn().execute("SELECT id, is_online FROM roots").fetchall()
+            if not root_rows:
+                online_only_impossible = True
+            else:
+                online_count = sum(1 for r in root_rows if int(r["is_online"]) != 0)
+                if online_count == 0:
+                    online_only_impossible = True
+                elif online_count < len(root_rows):
+                    # Lock ``files`` as outer driving table via CROSS JOIN so SQLite
+                    # never flips into ``SCAN r -> idx_files_root_folder -> TEMP B-TREE``.
+                    from_sql += " CROSS JOIN roots r ON r.id = f.root_id"
+                    need_roots_cross_join = True
 
         need_um_join = filters is not None and filters.favorites_only
         need_um_left = not need_um_join and sort_column == "favorite"
@@ -1565,7 +1622,12 @@ class LibraryStore:
             if filters.favorites_only:
                 where_parts.append("um.favorite = 1")
             if filters.online_only:
-                where_parts.append("f.is_available = 1 AND r.is_online = 1")
+                if online_only_impossible:
+                    where_parts.append("0 = 1")
+                elif need_roots_cross_join:
+                    where_parts.append("f.is_available = 1 AND r.is_online = 1")
+                else:
+                    where_parts.append("f.is_available = 1")
             if filters.ext:
                 ext_norm = filters.ext.strip().lower().lstrip(".")
                 if ext_norm == "__audio__":
@@ -1997,27 +2059,56 @@ class LibraryStore:
         batch_size: int = 500,
     ):
         conn = self._conn()
+        root_rows = conn.execute("SELECT id, path, is_online FROM roots").fetchall()
+        root_info: dict[int, tuple[str, bool]] = {
+            int(r["id"]): (str(r["path"]), bool(r["is_online"])) for r in root_rows
+        }
+        if not root_info:
+            return
+        if root_id is not None:
+            rinfo = root_info.get(int(root_id))
+            if rinfo is None or (online_only and not rinfo[1]):
+                return
+            online_root_ids: list[int] | None = None
+        elif online_only:
+            online_ids = [rid for rid, (_, is_on) in root_info.items() if is_on]
+            if not online_ids:
+                return
+            online_root_ids = online_ids if len(online_ids) < len(root_info) else None
+        else:
+            online_root_ids = None
+
         last_id = 0
         while True:
             where = ["f.id > ?"]
             params: list[Any] = [last_id]
             if online_only:
-                where.append("f.is_available = 1 AND r.is_online = 1")
+                where.append("f.is_available = 1")
             if root_id is not None:
-                where.append("f.root_id = ?")
-                params.append(root_id)
                 if folder_rel_path:
+                    where.append("f.root_id = ?")
+                    params.append(int(root_id))
                     where.append("f.rel_path >= ? AND f.rel_path < ?")
                     params.extend([f"{folder_rel_path}/", f"{folder_rel_path}0"])
-            sql = (
-                "SELECT f.*, r.path AS root_path, r.is_online AS root_online "
-                "FROM files f JOIN roots r ON r.id = f.root_id "
-                f"WHERE {' AND '.join(where)} ORDER BY f.id ASC LIMIT ?"
-            )
-            rows = conn.execute(sql, [*params, batch_size]).fetchall()
+                else:
+                    # Unary ``+`` disables ``idx_files_root_folder`` so SQLite streams
+                    # linearly along ``INTEGER PRIMARY KEY (f.id > ?)`` with zero temp sort.
+                    where.append("+f.root_id = ?")
+                    params.append(int(root_id))
+            elif online_root_ids is not None:
+                ph = ",".join("?" for _ in online_root_ids)
+                where.append(f"+f.root_id IN ({ph})")
+                params.extend(online_root_ids)
+
+            sql = f"SELECT f.* FROM files f WHERE {' AND '.join(where)} ORDER BY f.id ASC LIMIT ?"
+            rows = conn.execute(sql, [*params, int(batch_size)]).fetchall()
             if not rows:
                 break
-            batch = [_row_to_file(r) for r in rows]
+            batch: list[FileRecord] = []
+            for r in rows:
+                rid = int(r["root_id"])
+                rpath, ronline = root_info.get(rid, ("", False))
+                batch.append(_row_to_file(r, root_path=rpath, root_online=ronline))
             last_id = batch[-1].id
             yield batch
 
@@ -4005,6 +4096,172 @@ class LibraryStore:
         )
         return self.hide_files([int(r["file_id"]) for r in rows], reason=f"duplicate:{mode}")
 
+    # -- scan errors -------------------------------------------------------
+    def scan_error_count(
+        self,
+        *,
+        root_id: int | None = None,
+        include_ignored: bool = False,
+    ) -> int:
+        where: list[str] = []
+        params: list[Any] = []
+        if root_id is not None:
+            where.append("root_id = ?")
+            params.append(int(root_id))
+        if not include_ignored:
+            where.append("ignored = 0")
+        clause = f" WHERE {' AND '.join(where)}" if where else ""
+        row = self._conn().execute(f"SELECT COUNT(*) FROM scan_errors{clause}", params).fetchone()
+        return 0 if row is None else int(row[0])
+
+    def scan_error_counts_by_root(self, *, include_ignored: bool = False) -> dict[int, int]:
+        where = "" if include_ignored else " WHERE ignored = 0"
+        rows = (
+            self._conn()
+            .execute(f"SELECT root_id, COUNT(*) AS c FROM scan_errors{where} GROUP BY root_id")
+            .fetchall()
+        )
+        return {int(r["root_id"]): int(r["c"]) for r in rows}
+
+    def scan_error_category_counts(
+        self, *, root_id: int | None = None
+    ) -> tuple[dict[str, int], int]:
+        """Return ``(active_counts_by_error_code, ignored_count)``."""
+        where_parts: list[str] = []
+        params: list[Any] = []
+        if root_id is not None:
+            where_parts.append("root_id = ?")
+            params.append(int(root_id))
+        clause = f" WHERE {' AND '.join(where_parts)}" if where_parts else ""
+        rows = (
+            self._conn()
+            .execute(
+                f"SELECT error_code, ignored, COUNT(*) AS c FROM scan_errors{clause} "
+                "GROUP BY error_code, ignored",
+                params,
+            )
+            .fetchall()
+        )
+        active_by_code: dict[str, int] = {}
+        ignored_total = 0
+        for r in rows:
+            cnt = int(r["c"])
+            if int(r["ignored"]):
+                ignored_total += cnt
+            else:
+                code = str(r["error_code"] or "unknown")
+                active_by_code[code] = active_by_code.get(code, 0) + cnt
+        return active_by_code, ignored_total
+
+    def list_scan_errors(
+        self,
+        *,
+        root_id: int | None = None,
+        error_code: str | None = None,
+        ignored_only: bool = False,
+        include_ignored: bool = False,
+        search: str = "",
+    ) -> list[ScanErrorRecord]:
+        where: list[str] = []
+        params: list[Any] = []
+        if root_id is not None:
+            where.append("se.root_id = ?")
+            params.append(int(root_id))
+        if ignored_only:
+            where.append("se.ignored = 1")
+        elif not include_ignored:
+            where.append("se.ignored = 0")
+        if error_code:
+            where.append("se.error_code = ?")
+            params.append(str(error_code))
+        q = (search or "").strip()
+        if q:
+            esc = f"%{_escape_like(q)}%"
+            where.append(
+                "(se.filename LIKE ? ESCAPE '\\' OR se.rel_path LIKE ? ESCAPE '\\' "
+                "OR se.error_message LIKE ? ESCAPE '\\' OR se.raw_error LIKE ? ESCAPE '\\')"
+            )
+            params.extend([esc, esc, esc, esc])
+        clause = f" WHERE {' AND '.join(where)}" if where else ""
+        rows = (
+            self._conn()
+            .execute(
+                "SELECT se.*, r.path AS root_path, r.label AS root_label "
+                "FROM scan_errors se JOIN roots r ON r.id = se.root_id"
+                f"{clause} ORDER BY se.last_seen_at DESC, se.id DESC",
+                params,
+            )
+            .fetchall()
+        )
+        return [_row_to_scan_error(r) for r in rows]
+
+    def set_scan_errors_ignored(self, error_ids: list[int], ignored: bool) -> int:
+        ids = list(dict.fromkeys(int(x) for x in error_ids))
+        if not ids:
+            return 0
+        flag = 1 if ignored else 0
+        updated = 0
+        with self.transaction() as conn:
+            for i in range(0, len(ids), 500):
+                chunk = ids[i : i + 500]
+                ph = ",".join("?" for _ in chunk)
+                cur = conn.execute(
+                    f"UPDATE scan_errors SET ignored = ? WHERE id IN ({ph})",
+                    [flag, *chunk],
+                )
+                updated += int(cur.rowcount or 0)
+        return updated
+
+    def delete_scan_errors(self, error_ids: list[int]) -> int:
+        ids = list(dict.fromkeys(int(x) for x in error_ids))
+        if not ids:
+            return 0
+        deleted = 0
+        with self.transaction() as conn:
+            for i in range(0, len(ids), 500):
+                chunk = ids[i : i + 500]
+                ph = ",".join("?" for _ in chunk)
+                cur = conn.execute(f"DELETE FROM scan_errors WHERE id IN ({ph})", chunk)
+                deleted += int(cur.rowcount or 0)
+        return deleted
+
+    def clear_scan_errors(
+        self, *, root_id: int | None = None, ignored_only: bool = False
+    ) -> int:
+        where: list[str] = []
+        params: list[Any] = []
+        if root_id is not None:
+            where.append("root_id = ?")
+            params.append(int(root_id))
+        if ignored_only:
+            where.append("ignored = 1")
+        clause = f" WHERE {' AND '.join(where)}" if where else ""
+        with self.transaction() as conn:
+            cur = conn.execute(f"DELETE FROM scan_errors{clause}", params)
+            return int(cur.rowcount or 0)
+
+
+def _row_to_scan_error(row: sqlite3.Row) -> ScanErrorRecord:
+    return ScanErrorRecord(
+        id=int(row["id"]),
+        root_id=int(row["root_id"]),
+        root_path=str(row["root_path"]),
+        root_label=str(row["root_label"]),
+        rel_path=str(row["rel_path"]),
+        filename=str(row["filename"]),
+        entry_type=str(row["entry_type"]),
+        stage=str(row["stage"]),
+        error_code=str(row["error_code"]),
+        error_message=str(row["error_message"]),
+        raw_error=str(row["raw_error"]),
+        size_bytes=int(row["size_bytes"]),
+        mtime_ns=int(row["mtime_ns"]),
+        retry_count=int(row["retry_count"]),
+        ignored=bool(row["ignored"]),
+        first_seen_at=float(row["first_seen_at"]),
+        last_seen_at=float(row["last_seen_at"]),
+    )
+
 
 def _row_to_root(row: sqlite3.Row) -> RootRecord:
     keys = row.keys()
@@ -4038,14 +4295,18 @@ def _row_to_file(
     *,
     thumb_blob: bytes | None = None,
     spectral_thumb_blob: bytes | None = None,
+    root_path: str | None = None,
+    root_online: bool | None = None,
 ) -> FileRecord:
-    available = bool(row["is_available"]) and bool(row["root_online"])
+    eff_root_online = bool(row["root_online"]) if root_online is None else bool(root_online)
+    eff_root_path = str(row["root_path"]) if root_path is None else str(root_path)
+    available = bool(row["is_available"]) and eff_root_online
     keys = row.keys()
     return FileRecord(
         id=int(row["id"]),
         root_id=int(row["root_id"]),
         folder_id=None if row["folder_id"] is None else int(row["folder_id"]),
-        root_path=str(row["root_path"]),
+        root_path=eff_root_path,
         rel_path=str(row["rel_path"]),
         filename=str(row["filename"]),
         ext=str(row["ext"]),

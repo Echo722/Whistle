@@ -1907,7 +1907,7 @@ class BrowserWindow(QMainWindow):
         self._analyze_timer = QTimer(self)
         self._analyze_timer.setSingleShot(True)
         self._analyze_timer.setInterval(3000)
-        self._analyze_timer.timeout.connect(lambda: self._db_worker.enqueue_analyze(force=False))
+        self._analyze_timer.timeout.connect(self._on_analyze_timer)
 
         self._save_settings_timer = QTimer(self)
         self._save_settings_timer.setSingleShot(True)
@@ -1956,6 +1956,7 @@ class BrowserWindow(QMainWindow):
         else:
             self.status_ai.setText("AI 索引: 检测中…")
         self._refresh_dirty_status()
+        self._refresh_scan_error_badge()
         self._reaper_timer.start()
         self._online_timer.start()
         self._analyze_timer.start()
@@ -2144,6 +2145,12 @@ class BrowserWindow(QMainWindow):
 
         self.scan_label = QLabel("")
         self.scan_label.setProperty("role", "muted")
+        self.scan_error_btn = QPushButton("")
+        self.scan_error_btn.setProperty("variant", "statusLink")
+        self.scan_error_btn.setProperty("statusState", "error")
+        self.scan_error_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.scan_error_btn.setToolTip("查看扫描异常明细、原因分类并定向重试")
+        self.scan_error_btn.setVisible(False)
         self.scan_pause_btn = QPushButton("暂停扫描")
         self.scan_pause_btn.setProperty("variant", "ghost")
         self.scan_pause_btn.setProperty("compact", True)
@@ -2153,6 +2160,7 @@ class BrowserWindow(QMainWindow):
         nav_right.addWidget(self.scope_btn)
         nav_right.addWidget(self.add_folder_btn)
         nav_right.addWidget(self.scan_label)
+        nav_right.addWidget(self.scan_error_btn)
         nav_right.addWidget(self.scan_pause_btn)
         nav_right.addWidget(self.inspector_btn)
 
@@ -2915,6 +2923,7 @@ class BrowserWindow(QMainWindow):
         self.scope_btn.toggled.connect(self._on_scope_toggled)
         self.inspector_btn.toggled.connect(self.inspector.setVisible)
         self.scan_pause_btn.clicked.connect(self._toggle_scan_pause)
+        self.scan_error_btn.clicked.connect(lambda: self.open_scan_errors_dialog())
 
         self.play_btn.clicked.connect(self._on_play_button)
         self.stop_btn.clicked.connect(self._on_stop_clicked)
@@ -2980,6 +2989,9 @@ class BrowserWindow(QMainWindow):
 
         self.folder_tree.locationSelected.connect(self._on_tree_location_selected)
         self.folder_tree.rescanRootRequested.connect(self.start_scan_root)
+        self.folder_tree.viewScanErrorsRequested.connect(
+            lambda rid: self.open_scan_errors_dialog(root_id=rid)
+        )
         self.folder_tree.removeRootRequested.connect(self._remove_root)
         self.folder_tree.relocateRootRequested.connect(self._on_relocate_root)
         self.folder_tree.relocateFolderRequested.connect(self._on_relocate_folder)
@@ -5398,6 +5410,7 @@ class BrowserWindow(QMainWindow):
         self._update_nav_buttons()
         self.folder_tree.reload(keep_location=self._location, keep_target=self._active_sidebar)
         self._refresh_dirty_status()
+        self._refresh_scan_error_badge()
         self._refresh_ai_coverage()
         if self._ai_mode and self._similar_request is None and not self.search_input.text().strip():
             self._update_ai_banner_idle()
@@ -5432,10 +5445,12 @@ class BrowserWindow(QMainWindow):
             if p.status == "scanning" and elapsed >= 1.0 and p.scanned > 0
             else ""
         )
-        err_str = f" · 异常 {p.errors:,}" if p.errors > 0 else ""
         self.scan_label.setText(
-            f"{state_zh}：已扫 {p.scanned:,} · 新增 {p.added:,} · 跳过 {p.skipped:,}{rate_str}{err_str}"
+            f"{state_zh}：已扫 {p.scanned:,} · 新增 {p.added:,} · 跳过 {p.skipped:,}{rate_str}"
         )
+        if p.errors > 0:
+            self.scan_error_btn.setText(f"⚠ 异常 {p.errors:,} ▸")
+            self.scan_error_btn.setVisible(True)
 
     @Slot(object, int)
     def _on_scan_done(
@@ -5447,20 +5462,60 @@ class BrowserWindow(QMainWindow):
             return
         self._scan_root_id = None
         self.scan_pause_btn.setVisible(False)
-        err_str = f" · 异常 {report.errors:,}" if report.errors > 0 else ""
         self.scan_label.setText(
-            f"扫描完成：新增 {report.added:,} · 更新 {report.updated:,} · 跳过 {report.skipped:,}{err_str}"
+            f"扫描完成：新增 {report.added:,} · 更新 {report.updated:,} · 跳过 {report.skipped:,}"
         )
         self.store.bump_index_version()
         self.table_model.invalidate_id_cache()
         self.folder_tree.reload(keep_location=self._location, keep_target=self._active_sidebar)
         self._refresh_dirty_status()
+        self._refresh_scan_error_badge()
         if report.removed > 0:
             self._schedule_ai_orphan_prune()
         if (report.added + report.updated + report.removed) > 0:
             self._db_worker.enqueue_analyze(force=True)
         self._refresh_ai_coverage()
         self._refresh_active_view()
+
+    def _refresh_scan_error_badge(self) -> None:
+        try:
+            count = self.store.scan_error_count()
+        except Exception:
+            count = 0
+        if count > 0:
+            self.scan_error_btn.setText(f"⚠ 异常 {count:,} ▸")
+            self.scan_error_btn.setVisible(True)
+        else:
+            self.scan_error_btn.setText("")
+            self.scan_error_btn.setVisible(False)
+
+    def open_scan_errors_dialog(self, *, root_id: int | None = None) -> None:
+        if self._closing:
+            return
+        from audiosearch.browser.scan_errors_dialog import ScanErrorsDialog
+
+        dlg = ScanErrorsDialog(
+            self.store,
+            initial_root_id=root_id,
+            include_videos=self._index_video_files,
+            on_changed=self._on_scan_errors_changed,
+            parent=self,
+        )
+        dlg.exec()
+
+    def _on_scan_errors_changed(self, recovered_files: bool) -> None:
+        if self._closing:
+            return
+        self._refresh_scan_error_badge()
+        if recovered_files:
+            self.store.bump_index_version()
+            self.table_model.invalidate_id_cache()
+            self.folder_tree.reload(
+                keep_location=self._location, keep_target=self._active_sidebar
+            )
+            self._refresh_dirty_status()
+            self._refresh_ai_coverage()
+            self._refresh_active_view()
 
     @Slot(str, int)
     def _on_scan_failed(
@@ -7464,6 +7519,14 @@ class BrowserWindow(QMainWindow):
         self._ai_index_thread = threading.Thread(target=run_index, daemon=True)
         self._ai_index_thread.start()
 
+    @Slot()
+    def _on_analyze_timer(self) -> None:
+        if self._closing:
+            return
+        if self._scan_thread is not None and self._scan_thread.is_alive():
+            return
+        self._db_worker.enqueue_analyze(force=False)
+
     @Slot(object, int)
     def _on_ai_index_progress(
         self, p: Any, run_token: int | None = None
@@ -7471,6 +7534,12 @@ class BrowserWindow(QMainWindow):
         if self._closing:
             return
         if run_token is not None and run_token != self._ai_index_run_token:
+            return
+        if p.phase == "prepare":
+            if p.status == "paused":
+                self.status_ai.setText(p.message or "AI 建库已暂停（准备阶段）")
+            else:
+                self.status_ai.setText(p.message or "AI 建库准备中…")
             return
         total = max(1, 2 * int(p.total_files))
         pct = min(100, int(round(((p.text_done + p.audio_done) / total) * 100.0)))

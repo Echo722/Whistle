@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
+from audiosearch.fs_paths import safe_open
 from audiosearch.library.store import FileRecord, LibraryStore
 
 DuplicateMode = Literal["exact", "name_duration"]
@@ -53,7 +54,7 @@ class DuplicateRowRecord:
 
 def _fast_sample_hash(path: Path, size_bytes: int) -> str:
     hasher = hashlib.sha256()
-    with path.open("rb") as fh:
+    with safe_open(path, "rb") as fh:
         if size_bytes <= _SAMPLE_BYTES * 3:
             while chunk := fh.read(_STREAM_CHUNK):
                 hasher.update(chunk)
@@ -69,7 +70,7 @@ def _fast_sample_hash(path: Path, size_bytes: int) -> str:
 
 def _full_sha256(path: Path) -> str:
     hasher = hashlib.sha256()
-    with path.open("rb") as fh:
+    with safe_open(path, "rb") as fh:
         while chunk := fh.read(_STREAM_CHUNK):
             hasher.update(chunk)
     return hasher.hexdigest()

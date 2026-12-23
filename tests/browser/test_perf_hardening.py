@@ -24,7 +24,7 @@ from audiosearch.browser.main_window import BrowserWindow, create_app
 from audiosearch.browser.waveform_widget import WaveformWidget
 from audiosearch.library.peaks import PeakCancelledError, PeakData, compute_file_peaks
 from audiosearch.library.scanner import LibraryScanner
-from audiosearch.library.schema import ensure_schema
+from audiosearch.library.schema import SCHEMA_USER_VERSION, ensure_schema
 from audiosearch.library.store import LibraryStore, QueryFilter
 
 
@@ -125,7 +125,7 @@ def test_schema_v6_migration_indexes_and_fts_trigger(tmp_path: Path) -> None:
             """
         )
         ensure_schema(conn)
-        assert int(conn.execute("PRAGMA user_version").fetchone()[0]) == 7
+        assert int(conn.execute("PRAGMA user_version").fetchone()[0]) == SCHEMA_USER_VERSION
 
         indexes = {
             r["name"]

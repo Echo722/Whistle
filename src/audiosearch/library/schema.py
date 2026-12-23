@@ -14,11 +14,14 @@ from audiosearch.library.natural_sort import (
     natural_sort_key,
 )
 
-SCHEMA_USER_VERSION = 7
+NAT_SORT_SCHEMA_VERSION = 7
+SCHEMA_USER_VERSION = 8
 VIDEO_PROBE_VERSION = 2
 VIDEO_CACHE_MIGRATION_KEY = "video_cache_migrated_v2"
 _VIDEO_EXT_NAMES: tuple[str, ...] = ("mp4", "mov", "mkv", "webm", "avi", "m4v")
 SYNC_NAT_BACKFILL_MAX_ROWS = 50_000
+MIN_FILES_FOR_ANALYZE = 500
+FTS_STAT1_POISON_THRESHOLD = 50
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS roots (
@@ -216,6 +219,25 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
     value TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS scan_errors (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    root_id INTEGER NOT NULL REFERENCES roots(id) ON DELETE CASCADE,
+    rel_path TEXT NOT NULL,
+    filename TEXT NOT NULL DEFAULT '',
+    entry_type TEXT NOT NULL DEFAULT 'file',
+    stage TEXT NOT NULL DEFAULT '',
+    error_code TEXT NOT NULL DEFAULT 'unknown',
+    error_message TEXT NOT NULL DEFAULT '',
+    raw_error TEXT NOT NULL DEFAULT '',
+    size_bytes INTEGER NOT NULL DEFAULT 0,
+    mtime_ns INTEGER NOT NULL DEFAULT 0,
+    retry_count INTEGER NOT NULL DEFAULT 0,
+    ignored INTEGER NOT NULL DEFAULT 0,
+    first_seen_at REAL NOT NULL DEFAULT 0.0,
+    last_seen_at REAL NOT NULL DEFAULT 0.0,
+    UNIQUE(root_id, rel_path)
+);
+
 CREATE INDEX IF NOT EXISTS idx_folders_root_parent ON folders(root_id, parent_id);
 CREATE INDEX IF NOT EXISTS idx_folders_parent ON folders(parent_id);
 CREATE INDEX IF NOT EXISTS idx_files_root_folder ON files(root_id, folder_id);
@@ -237,6 +259,8 @@ CREATE INDEX IF NOT EXISTS idx_coll_folders_folder ON collection_folders(folder_
 CREATE INDEX IF NOT EXISTS idx_dup_groups_mode ON duplicate_groups(mode);
 CREATE INDEX IF NOT EXISTS idx_dup_members_file ON duplicate_members(file_id);
 CREATE INDEX IF NOT EXISTS idx_metadata_fields_dirty ON metadata_fields(file_id) WHERE dirty = 1;
+CREATE INDEX IF NOT EXISTS idx_scan_errors_root_ignored ON scan_errors(root_id, ignored);
+CREATE INDEX IF NOT EXISTS idx_scan_errors_code ON scan_errors(error_code);
 """
 
 
@@ -551,7 +575,7 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
         """
     )
 
-    if user_version < SCHEMA_USER_VERSION:
+    if user_version < NAT_SORT_SCHEMA_VERSION:
         est_row = conn.execute(
             "SELECT COALESCE(SUM(file_count), 0) FROM roots"
         ).fetchone()
@@ -576,6 +600,8 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
         ).fetchone()
         if missing is not None:
             backfill_natural_sort_columns(conn)
+        elif user_version < SCHEMA_USER_VERSION:
+            conn.execute(f"PRAGMA user_version = {SCHEMA_USER_VERSION}")
 
     conn.commit()
 
@@ -583,7 +609,7 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
 def is_natural_sort_indexed(conn: sqlite3.Connection) -> bool:
     """Return True when v7 natural sort columns are fully populated and indexed."""
     ver = int(conn.execute("PRAGMA user_version").fetchone()[0])
-    if ver < SCHEMA_USER_VERSION:
+    if ver < NAT_SORT_SCHEMA_VERSION:
         return False
     rows = conn.execute(
         "SELECT name FROM sqlite_master WHERE type = 'index' "
@@ -645,3 +671,107 @@ def backfill_natural_sort_columns(
     conn.execute(f"PRAGMA user_version = {SCHEMA_USER_VERSION}")
     conn.commit()
     return True
+
+
+def _has_sqlite_stat1(conn: sqlite3.Connection) -> bool:
+    return (
+        conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sqlite_stat1'"
+        ).fetchone()
+        is not None
+    )
+
+
+def _probe_table_rows_at_least(
+    conn: sqlite3.Connection, table_name: str, threshold: int
+) -> bool:
+    """Fast O(threshold) check whether ``table_name`` has at least ``threshold`` rows."""
+    if threshold <= 0:
+        return True
+    row = conn.execute(
+        f"SELECT COUNT(*) FROM (SELECT 1 FROM {table_name} LIMIT {int(threshold)})"
+    ).fetchone()
+    return row is not None and int(row[0]) >= int(threshold)
+
+
+def _parse_stat1_ints(stat_text: object) -> list[int]:
+    parts: list[int] = []
+    for tok in str(stat_text or "").split():
+        try:
+            parts.append(int(tok))
+        except ValueError:
+            break
+    return parts
+
+
+def refresh_fts_stats(conn: sqlite3.Connection) -> bool:
+    """Refresh FTS5 shadow-table statistics without ``analysis_limit`` truncation.
+
+    Skips tiny/empty FTS tables (< 10 rows) so ``sqlite_stat1`` is never poisoned
+    with ``files_fts_data = 2`` (which forces SQLite to degrade FTS5 internal range
+    deletes from ``INTEGER PRIMARY KEY`` search to full-table ``SCAN``).
+    """
+    if not _probe_table_rows_at_least(conn, "files_fts_data", 10):
+        return False
+    try:
+        conn.execute("PRAGMA analysis_limit = 0")
+    except sqlite3.Error:
+        pass
+    conn.execute("ANALYZE files_fts_data")
+    conn.execute("ANALYZE files_fts_docsize")
+    conn.commit()
+    return True
+
+
+def repair_fts_stat1_if_poisoned(conn: sqlite3.Connection) -> bool:
+    """Detect and repair a poisoned small ``files_fts_data`` entry in ``sqlite_stat1``.
+
+    Returns ``True`` if a poisoned entry was refreshed or cleared.
+    """
+    if not _has_sqlite_stat1(conn):
+        return False
+    row = conn.execute(
+        "SELECT stat FROM sqlite_stat1 WHERE tbl = 'files_fts_data' ORDER BY idx IS NOT NULL LIMIT 1"
+    ).fetchone()
+    if row is None:
+        return False
+    nums = _parse_stat1_ints(row[0])
+    if not nums or nums[0] >= FTS_STAT1_POISON_THRESHOLD:
+        return False
+    if _probe_table_rows_at_least(conn, "files_fts_data", 10):
+        return refresh_fts_stats(conn)
+    # Table is still empty/tiny but already carries a poisoned stat1 value (e.g. '2')
+    # written by an older release; clear it so subsequent connections do not full-scan.
+    conn.execute("DELETE FROM sqlite_stat1 WHERE tbl = 'files_fts_data'")
+    conn.commit()
+    return True
+
+
+def is_sqlite_stat1_truncated(conn: sqlite3.Connection) -> bool:
+    """Return True if ``sqlite_stat1`` shows low-cardinality truncation from ``analysis_limit=1000``."""
+    if not _has_sqlite_stat1(conn):
+        return False
+    root_row = conn.execute("SELECT COUNT(*) FROM roots").fetchone()
+    root_count = max(1, int(root_row[0]) if root_row is not None else 1)
+
+    rf_row = conn.execute(
+        "SELECT stat FROM sqlite_stat1 WHERE tbl = 'files' AND idx = 'idx_files_root_folder'"
+    ).fetchone()
+    if rf_row is not None:
+        nums = _parse_stat1_ints(rf_row[0])
+        if len(nums) >= 2:
+            total_est, per_root_est = nums[0], nums[1]
+            if total_est >= 20_000 and per_root_est <= 1_500 and (total_est / root_count) >= 5_000:
+                return True
+
+    ch_row = conn.execute(
+        "SELECT stat FROM sqlite_stat1 WHERE tbl = 'files' AND idx = 'idx_files_channels'"
+    ).fetchone()
+    if ch_row is not None:
+        nums = _parse_stat1_ints(ch_row[0])
+        if len(nums) >= 2:
+            total_est, per_ch_est = nums[0], nums[1]
+            if total_est >= 50_000 and per_ch_est <= 1_500 and (total_est / 16.0) >= 3_000:
+                return True
+
+    return False

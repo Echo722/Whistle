@@ -1,5 +1,12 @@
 """Local SQLite + FTS5 audio library, incremental scanner, and peak cache."""
 
+from audiosearch.library.duplicates import (
+    DuplicateMode,
+    DuplicateProgress,
+    DuplicateRowRecord,
+    DuplicateScanner,
+    DuplicateScanReport,
+)
 from audiosearch.library.peaks import (
     THUMBNAIL_POINTS,
     PeakData,
@@ -16,14 +23,13 @@ from audiosearch.library.peaks import (
     spectral_fft_size,
     thumbnail_width_fraction,
 )
-from audiosearch.library.duplicates import (
-    DuplicateMode,
-    DuplicateProgress,
-    DuplicateRowRecord,
-    DuplicateScanReport,
-    DuplicateScanner,
+from audiosearch.library.scanner import (
+    SCAN_ERROR_CATEGORIES,
+    LibraryScanner,
+    RetryErrorsReport,
+    ScanProgress,
+    ScanReport,
 )
-from audiosearch.library.scanner import LibraryScanner, ScanProgress, ScanReport
 from audiosearch.library.search_syntax import ParsedQuery, build_where_clause, parse_me_query
 from audiosearch.library.store import (
     CollectionFolderRecord,
@@ -33,6 +39,7 @@ from audiosearch.library.store import (
     LibraryStore,
     QueryFilter,
     RootRecord,
+    ScanErrorRecord,
     SearchHistoryRecord,
 )
 
@@ -51,7 +58,10 @@ __all__ = [
     "ParsedQuery",
     "PeakData",
     "QueryFilter",
+    "RetryErrorsReport",
     "RootRecord",
+    "SCAN_ERROR_CATEGORIES",
+    "ScanErrorRecord",
     "ScanProgress",
     "ScanReport",
     "SearchHistoryRecord",

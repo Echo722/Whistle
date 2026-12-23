@@ -28,6 +28,15 @@ from audiosearch.agent.acoustic import (
 )
 from audiosearch.audioio.decode import open_audio_file
 from audiosearch.audioio.resample import resample as polyphase_resample
+from audiosearch.fs_paths import (
+    safe_is_dir as _fs_safe_is_dir,
+)
+from audiosearch.fs_paths import (
+    safe_is_file as _fs_safe_is_file,
+)
+from audiosearch.fs_paths import (
+    safe_stat,
+)
 
 PREVIEW_SUBDIR = Path("renders") / "cli_previews"
 PREVIEW_GUARD_SUFFIX = "__PREVIEW_24K_DO_NOT_INSERT.wav"
@@ -53,17 +62,11 @@ def _lin_to_db(val: float) -> float:
 
 
 def _safe_is_file(path: Path) -> bool:
-    try:
-        return path.is_file()
-    except OSError:
-        return False
+    return _fs_safe_is_file(path)
 
 
 def _safe_is_dir(path: Path) -> bool:
-    try:
-        return path.is_dir()
-    except OSError:
-        return False
+    return _fs_safe_is_dir(path)
 
 
 def _sanitize_audio(arr: np.ndarray) -> np.ndarray:
@@ -506,7 +509,7 @@ def render_single_preview(
     if not _safe_is_file(source_path):
         raise FileNotFoundError(f"Source audio offline or missing: {source_path}")
 
-    stat = source_path.stat()
+    stat = safe_stat(source_path)
     with open_audio_file(source_path) as handle:
         orig_sr = int(handle.samplerate)
         total_frames = int(len(handle))
@@ -1070,7 +1073,7 @@ def render_audition_strip(
             )
 
             # Complete all filesystem stat/resolve calls BEFORE mutating strip audio/entries!
-            st_mtime = src_path.stat().st_mtime_ns
+            st_mtime = safe_stat(src_path).st_mtime_ns
             resolved_src = src_path.resolve()
 
             if audio_parts:

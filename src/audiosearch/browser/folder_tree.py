@@ -47,6 +47,7 @@ from audiosearch.browser.collections_tree import (
     SidebarViewTarget,
 )
 from audiosearch.browser.file_drag import FILE_IDS_MIME
+from audiosearch.fs_paths import to_win32_short_path
 from audiosearch.library.store import FolderRecord, LibraryStore, RootRecord, safe_path_exists
 
 _KIND_ROLE = Qt.ItemDataRole.UserRole
@@ -370,6 +371,7 @@ class FolderTree(QTreeWidget):
     locationSelected = Signal(object)  # TreeLocation
     viewSelected = Signal(object)  # SidebarViewTarget
     rescanRootRequested = Signal(int)  # root_id
+    viewScanErrorsRequested = Signal(int)  # root_id
     removeRootRequested = Signal(int)  # root_id
     relocateRootRequested = Signal(int)  # root_id
     relocateFolderRequested = Signal(int, int)  # (root_id, folder_id)
@@ -1920,8 +1922,13 @@ class FolderTree(QTreeWidget):
     def _open_in_explorer(full_path: str) -> None:
         if not full_path or not safe_path_exists(full_path):
             return
+        target = full_path
+        if os.name == "nt" and len(target) >= 248:
+            short = to_win32_short_path(target)
+            if short:
+                target = short
         try:
-            os.startfile(full_path)  # noqa: S606
+            os.startfile(target)  # noqa: S606
         except OSError:
             pass
 
@@ -2033,6 +2040,14 @@ class FolderTree(QTreeWidget):
                 lambda _c=False, rid=root_id: self.rescanRootRequested.emit(rid)
             )
             menu.addAction(rescan_act)
+
+            err_cnt = self._store.scan_error_count(root_id=root_id)
+            if err_cnt > 0:
+                err_act = QAction(f"查看扫描异常 ({err_cnt:,})…", menu)
+                err_act.triggered.connect(
+                    lambda _c=False, rid=root_id: self.viewScanErrorsRequested.emit(rid)
+                )
+                menu.addAction(err_act)
 
             remove_act = QAction("从库中移除", menu)
             remove_act.triggered.connect(
