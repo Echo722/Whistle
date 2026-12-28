@@ -47,8 +47,9 @@ def main(argv: list[str] | None = None) -> int:
         root = store.add_root(args.root)
         scanner = LibraryScanner(args.db)
         report = scanner.scan_root(root.id)
-        if (report.added + report.updated + report.removed) > 0:
-            store.run_analyze_if_needed(force=True)
+        changed_total = report.added + report.updated + report.removed
+        if changed_total > 0:
+            store.run_analyze_if_needed(force=False, changed_rows=changed_total)
         store.close()
         print(
             f"scanned={report.scanned} added={report.added} "

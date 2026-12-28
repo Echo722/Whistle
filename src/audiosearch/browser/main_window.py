@@ -1003,6 +1003,7 @@ class _DbMaintenanceWorker:
         self._nat_backfill_pending = False
         self._analyze_pending = False
         self._analyze_force = False
+        self._analyze_changed_rows = 0
         self._stop = False
         self._thread: threading.Thread | None = None
 
@@ -1071,13 +1072,15 @@ class _DbMaintenanceWorker:
             self._ensure_thread_locked()
             self._cond.notify()
 
-    def enqueue_analyze(self, *, force: bool = False) -> None:
+    def enqueue_analyze(self, *, force: bool = False, changed_rows: int = 0) -> None:
         with self._cond:
             if self._stop:
                 return
             self._analyze_pending = True
             if force:
                 self._analyze_force = True
+            if changed_rows > 0:
+                self._analyze_changed_rows += int(changed_rows)
             self._ensure_thread_locked()
             self._cond.notify()
 
@@ -1089,6 +1092,8 @@ class _DbMaintenanceWorker:
             self._offline_targets.clear()
             self._nat_backfill_pending = False
             self._analyze_pending = False
+            self._analyze_force = False
+            self._analyze_changed_rows = 0
             th = self._thread
             self._cond.notify_all()
         return th
@@ -1127,6 +1132,7 @@ class _DbMaintenanceWorker:
                 do_nat_backfill = False
                 do_analyze = False
                 analyze_force = False
+                analyze_changed = 0
 
                 with self._cond:
                     while (
@@ -1162,6 +1168,8 @@ class _DbMaintenanceWorker:
                         self._analyze_pending = False
                         analyze_force = self._analyze_force
                         self._analyze_force = False
+                        analyze_changed = self._analyze_changed_rows
+                        self._analyze_changed_rows = 0
                         do_analyze = True
 
                 if recent_id is not None:
@@ -1255,7 +1263,10 @@ class _DbMaintenanceWorker:
 
                 if do_analyze:
                     try:
-                        self._store.run_analyze_if_needed(force=analyze_force)
+                        self._store.run_analyze_if_needed(
+                            force=analyze_force,
+                            changed_rows=analyze_changed or None,
+                        )
                     except Exception:
                         pass
             self._flush_light_writes()
@@ -1816,6 +1827,8 @@ class BrowserWindow(QMainWindow):
 
         self._scanner: LibraryScanner | None = None
         self._scan_thread: threading.Thread | None = None
+        self._error_retry_thread: threading.Thread | None = None
+        self._error_retry_scanner: LibraryScanner | None = None
         self._scan_run_token = 0
         self._scan_root_id: int | None = None
         self._scan_started_at: float = 0.0
@@ -5306,6 +5319,9 @@ class BrowserWindow(QMainWindow):
         if self._scan_thread is not None and self._scan_thread.is_alive():
             self.scan_label.setText("已有扫描在进行中")
             return
+        if self._error_retry_thread is not None and self._error_retry_thread.is_alive():
+            self.scan_label.setText("异常重试正在收尾，请稍候再启动扫描")
+            return
         self._scan_run_token += 1
         token = self._scan_run_token
         self._scan_root_id = int(root_id)
@@ -5472,8 +5488,9 @@ class BrowserWindow(QMainWindow):
         self._refresh_scan_error_badge()
         if report.removed > 0:
             self._schedule_ai_orphan_prune()
-        if (report.added + report.updated + report.removed) > 0:
-            self._db_worker.enqueue_analyze(force=True)
+        changed_total = report.added + report.updated + report.removed
+        if changed_total > 0:
+            self._db_worker.enqueue_analyze(force=False, changed_rows=changed_total)
         self._refresh_ai_coverage()
         self._refresh_active_view()
 
@@ -5489,6 +5506,14 @@ class BrowserWindow(QMainWindow):
             self.scan_error_btn.setText("")
             self.scan_error_btn.setVisible(False)
 
+    def _set_error_retry_task(
+        self,
+        thread: threading.Thread | None,
+        scanner: LibraryScanner | None,
+    ) -> None:
+        self._error_retry_thread = thread
+        self._error_retry_scanner = scanner
+
     def open_scan_errors_dialog(self, *, root_id: int | None = None) -> None:
         if self._closing:
             return
@@ -5499,6 +5524,8 @@ class BrowserWindow(QMainWindow):
             initial_root_id=root_id,
             include_videos=self._index_video_files,
             on_changed=self._on_scan_errors_changed,
+            is_scan_busy=lambda: self._scan_thread is not None and self._scan_thread.is_alive(),
+            on_retry_lifecycle=self._set_error_retry_task,
             parent=self,
         )
         dlg.exec()
@@ -7679,6 +7706,9 @@ class BrowserWindow(QMainWindow):
         # Phase 1: broadcast non-blocking cancellation to every background subsystem.
         if self._scanner is not None:
             self._scanner.cancel()
+        err_retry_scanner = self._error_retry_scanner
+        if err_retry_scanner is not None:
+            err_retry_scanner.cancel()
         if self._dup_scanner is not None:
             self._dup_scanner.cancel()
         if self._ai_indexer is not None:

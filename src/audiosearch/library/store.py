@@ -452,6 +452,7 @@ class LibraryStore:
         self,
         *,
         force: bool = False,
+        changed_rows: int | None = None,
         min_rows: int = MIN_FILES_FOR_ANALYZE,
     ) -> bool:
         """Maintain healthy ``sqlite_stat1`` without empty-DB poisoning or ``analysis_limit`` truncation.
@@ -461,16 +462,22 @@ class LibraryStore:
           freshly initialized empty/tiny library never locks ``files_fts_data = 2`` into
           ``sqlite_stat1``.
         - Automatically re-runs full unthrottled ``ANALYZE`` when legacy
-          ``PRAGMA analysis_limit = 1000`` truncation is detected.
+          ``PRAGMA analysis_limit = 1000`` truncation is detected or when
+          ``changed_rows`` represents a major delta (``>= max(5_000, total_est // 10)``).
         """
         conn = self._conn()
         repaired_fts = repair_fts_stat1_if_poisoned(conn)
         has_enough_files = _probe_table_rows_at_least(conn, "files", max(1, int(min_rows)))
+        major_delta = False
+        if changed_rows is not None and int(changed_rows) > 0:
+            est_row = conn.execute("SELECT COALESCE(SUM(file_count), 0) FROM roots").fetchone()
+            total_est = int(est_row[0] or 0) if est_row is not None else 0
+            major_delta = int(changed_rows) >= max(5_000, total_est // 10)
         ran_full = False
         if has_enough_files:
             has_stat1 = _has_sqlite_stat1(conn)
             truncated = is_sqlite_stat1_truncated(conn)
-            if force or not has_stat1 or truncated:
+            if force or major_delta or not has_stat1 or truncated:
                 try:
                     conn.execute("PRAGMA analysis_limit = 0")
                 except sqlite3.Error:
@@ -478,6 +485,7 @@ class LibraryStore:
                 conn.execute("ANALYZE")
                 ran_full = True
         try:
+            conn.execute("PRAGMA analysis_limit = 0")
             conn.execute("PRAGMA optimize")
         except sqlite3.Error:
             pass
@@ -4161,6 +4169,7 @@ class LibraryStore:
         ignored_only: bool = False,
         include_ignored: bool = False,
         search: str = "",
+        limit: int | None = None,
     ) -> list[ScanErrorRecord]:
         where: list[str] = []
         params: list[Any] = []
@@ -4183,12 +4192,16 @@ class LibraryStore:
             )
             params.extend([esc, esc, esc, esc])
         clause = f" WHERE {' AND '.join(where)}" if where else ""
+        limit_sql = ""
+        if limit is not None and int(limit) > 0:
+            limit_sql = " LIMIT ?"
+            params.append(int(limit))
         rows = (
             self._conn()
             .execute(
                 "SELECT se.*, r.path AS root_path, r.label AS root_label "
                 "FROM scan_errors se JOIN roots r ON r.id = se.root_id"
-                f"{clause} ORDER BY se.last_seen_at DESC, se.id DESC",
+                f"{clause} ORDER BY se.last_seen_at DESC, se.id DESC{limit_sql}",
                 params,
             )
             .fetchall()

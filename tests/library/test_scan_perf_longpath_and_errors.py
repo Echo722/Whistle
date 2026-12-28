@@ -9,6 +9,7 @@ import os
 import shutil
 import sqlite3
 import struct
+import subprocess
 import threading
 import time
 from pathlib import Path
@@ -640,3 +641,278 @@ def test_scan_errors_ui_badge_dialog_filter_retry_ignore_and_csv(tmp_path: Path)
     finally:
         win.close()
         app.processEvents()
+
+
+def test_junction_loop_retry_never_duplicates_and_recovers_when_replaced(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import audiosearch.library.scanner as scanner_mod
+
+    sfx_dir = tmp_path / "loop_root"
+    _write_wav(sfx_dir / "a" / "one.wav")
+    _write_wav(sfx_dir / "a" / "b" / "two.wav")
+    locked_dir = sfx_dir / "a" / "locked"
+    _write_wav(locked_dir / "inside.wav")
+    link_dir = sfx_dir / "a" / "b" / "link"
+    back_link = locked_dir / "back_to_a"
+
+    def _make_dir_link(dst: Path, target: Path) -> None:
+        if os.name == "nt":
+            subprocess.run(
+                ["cmd", "/c", "mklink", "/J", str(dst), str(target)],
+                check=True,
+                capture_output=True,
+            )
+        else:
+            os.symlink(target, dst, target_is_directory=True)
+
+    def _remove_dir_link(dst: Path) -> None:
+        if not os.path.lexists(dst):
+            return
+        if os.name == "nt":
+            if os.path.isjunction(dst) or os.path.islink(dst):
+                os.rmdir(dst)
+        elif dst.is_symlink():
+            dst.unlink()
+
+    _make_dir_link(link_dir, sfx_dir / "a")
+    _make_dir_link(back_link, sfx_dir / "a")
+    try:
+        db_path = tmp_path / "loop_retry.sqlite3"
+        store = LibraryStore(db_path)
+        try:
+            root = store.add_root(sfx_dir)
+            real_scandir = scanner_mod.safe_scandir
+            block_locked = {"on": True}
+
+            def _guarded_scandir(p):
+                if block_locked["on"] and Path(p).name == "locked":
+                    raise PermissionError("Access is denied")
+                return real_scandir(p)
+
+            monkeypatch.setattr(scanner_mod, "safe_scandir", _guarded_scandir)
+            scanner = LibraryScanner(db_path)
+            rep1 = scanner.scan_root(root.id)
+            assert rep1.status == "completed"
+            assert store.total_file_count() == 2
+            errs1 = {e.rel_path: e for e in store.list_scan_errors(root_id=root.id)}
+            assert errs1["a/b/link"].error_code == "dir_skipped"
+            assert errs1["a/locked"].error_code == "permission_denied"
+
+            # Unblock locked and retry both entries: loop must stay blocked, locked must not loop.
+            block_locked["on"] = False
+            retry1 = scanner.retry_scan_errors(root_id=root.id)
+            assert retry1.recovered == 1
+            assert retry1.still_failed == 1
+            assert retry1.files_indexed == 1
+            assert store.total_file_count() == 3
+            conn = store._conn()
+            dup_rows = conn.execute(
+                "SELECT rel_path FROM files WHERE rel_path LIKE 'a/b/link/%' "
+                "OR rel_path LIKE 'a/locked/back_to_a/%'"
+            ).fetchall()
+            assert dup_rows == []
+            errs_after = store.list_scan_errors(root_id=root.id)
+            assert len(errs_after) == 1
+            assert errs_after[0].rel_path == "a/b/link"
+            assert errs_after[0].retry_count == 1
+
+            # Rescan remains stable with zero duplicates added or removed.
+            rep2 = scanner.scan_root(root.id)
+            assert rep2.added == 0
+            assert rep2.removed == 0
+            assert store.total_file_count() == 3
+
+            # Replace junctions with a real directory at a/b/link -> retry recovers cleanly.
+            _remove_dir_link(link_dir)
+            _remove_dir_link(back_link)
+            _write_wav(link_dir / "three.wav")
+            retry2 = scanner.retry_scan_errors(root_id=root.id)
+            assert retry2.recovered == 1
+            assert retry2.still_failed == 0
+            assert retry2.files_indexed == 1
+            assert store.total_file_count() == 4
+            assert store.scan_error_count(root_id=root.id) == 0
+        finally:
+            store.close()
+    finally:
+        _remove_dir_link(link_dir)
+        _remove_dir_link(back_link)
+
+
+def test_retry_respects_video_toggle_and_subtree_cancellation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import audiosearch.library.scanner as scanner_mod
+
+    sfx_dir = tmp_path / "video_and_cancel"
+    sfx_dir.mkdir()
+    (sfx_dir / "clip.mp4").write_bytes(b"not_an_mp4")
+    batch_dir = sfx_dir / "batch_dir"
+    for i in range(8):
+        _write_wav(batch_dir / f"tone_{i:02d}.wav")
+
+    db_path = tmp_path / "video_cancel.sqlite3"
+    store = LibraryStore(db_path)
+    try:
+        root = store.add_root(sfx_dir)
+        real_scandir = scanner_mod.safe_scandir
+        block_batch = {"on": True}
+
+        def _guarded_scandir(p):
+            if block_batch["on"] and Path(p).name == "batch_dir":
+                raise PermissionError("Access is denied")
+            return real_scandir(p)
+
+        monkeypatch.setattr(scanner_mod, "safe_scandir", _guarded_scandir)
+        scan_rep = LibraryScanner(db_path, include_videos=True).scan_root(root.id)
+        assert scan_rep.status == "completed"
+        errs = {e.rel_path: e for e in store.list_scan_errors(root_id=root.id)}
+        assert errs["clip.mp4"].error_code == "video_probe_failed"
+        assert errs["batch_dir"].error_code == "permission_denied"
+
+        # With include_videos=False, retrying clip.mp4 cleans it without indexing.
+        vid_retry = LibraryScanner(db_path, include_videos=False).retry_scan_errors(
+            error_ids=[errs["clip.mp4"].id]
+        )
+        assert vid_retry.cleaned == 1
+        assert vid_retry.recovered == 0
+        assert store.total_file_count() == 0
+        assert store.scan_error_count(root_id=root.id) == 1
+
+        # Cancel mid-subtree retry after 2 files -> keeps directory error row for next retry.
+        block_batch["on"] = False
+        retry_scanner = LibraryScanner(db_path, include_videos=False)
+        real_inspect = scanner_mod._inspect_audio_file_detailed
+        seen = {"n": 0}
+
+        def _cancel_after_two(*args, **kwargs):
+            res = real_inspect(*args, **kwargs)
+            seen["n"] += 1
+            if seen["n"] >= 2:
+                retry_scanner.cancel()
+            return res
+
+        with monkeypatch.context() as mp:
+            mp.setattr(scanner_mod, "_inspect_audio_file_detailed", _cancel_after_two)
+            cancel_rep = retry_scanner.retry_scan_errors(error_ids=[errs["batch_dir"].id])
+        assert seen["n"] == 2
+        assert cancel_rep.files_indexed == 2
+        assert cancel_rep.recovered == 0
+        assert store.scan_error_count(root_id=root.id) == 1
+        assert store.total_file_count() == 2
+
+        # Retry again without cancellation -> finishes remaining 6 files and clears error.
+        finish_rep = LibraryScanner(db_path, include_videos=False).retry_scan_errors(
+            error_ids=[errs["batch_dir"].id]
+        )
+        assert finish_rep.recovered == 1
+        assert finish_rep.files_indexed == 6
+        assert store.total_file_count() == 8
+        assert store.scan_error_count(root_id=root.id) == 0
+    finally:
+        store.close()
+
+
+def test_minor_delta_analyze_threshold_error_classification_and_dialog_mutex(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import audiosearch.library.scanner as scanner_mod
+    from audiosearch.audioio.errors import UnsupportedFormatError
+
+    # 1. Thresholded ANALYZE on a 600-row DB.
+    db_path = tmp_path / "threshold_analyze.sqlite3"
+    store = LibraryStore(db_path)
+    try:
+        r_dir = tmp_path / "r600"
+        r_dir.mkdir()
+        root = store.add_root(r_dir)
+        conn = store._conn()
+        with conn:
+            conn.executemany(
+                "INSERT INTO files(root_id, folder_id, rel_path, filename, ext, size_bytes, "
+                "mtime_ns, duration_sec, sample_rate, channels, bit_depth, package, description, "
+                "embedded_text, bext_json, ixml_json, is_available, indexed_at) "
+                "VALUES (?, NULL, ?, ?, 'wav', 100, 1, 1.0, 48000, 1, 16, '', ?, ?, '{}', '{}', 1, 1.0)",
+                [
+                    (
+                        root.id,
+                        f"f_{i:04d}.wav",
+                        f"f_{i:04d}.wav",
+                        f"sfx impact foley metal hit texture layer_{i:04d}",
+                        " ".join(f"tok_{i}_{j}_alpha_beta_gamma" for j in range(18)),
+                    )
+                    for i in range(600)
+                ],
+            )
+            conn.execute("UPDATE roots SET file_count = 600 WHERE id = ?", (root.id,))
+        assert store.run_analyze_if_needed(force=False) is True
+        assert store.run_analyze_if_needed(force=False, changed_rows=10) is False
+        assert store.run_analyze_if_needed(force=False, changed_rows=6_000) is True
+
+        # 2. Refined error classification.
+        def _deny_open(*_a, **_kw):
+            raise PermissionError(13, "Access is denied")
+
+        with monkeypatch.context() as mp:
+            mp.setattr(scanner_mod, "safe_open", _deny_open)
+            code, _msg, _raw = scanner_mod._classify_scan_exception(
+                RuntimeError("Error opening 'locked.flac': System error."),
+                stage="inspect_audio",
+                path=tmp_path / "locked.flac",
+                size_bytes=1024,
+            )
+            assert code == "permission_denied"
+
+        code_fmt, _m2, _r2 = scanner_mod._classify_scan_exception(
+            RuntimeError("Error opening 'bad.flac': Format not recognised."),
+            stage="inspect_audio",
+            path=tmp_path / "bad.flac",
+            size_bytes=1024,
+        )
+        assert code_fmt == "corrupt_header"
+
+        code_rifx, _m3, _r3 = scanner_mod._classify_scan_exception(
+            UnsupportedFormatError("big-endian RIFX is not supported"),
+            stage="inspect_audio",
+            path=tmp_path / "big.wav",
+            size_bytes=1024,
+        )
+        assert code_rifx == "unsupported_format"
+
+        # 3. list_scan_errors limit + ScanErrorsDialog mutual exclusion with background scan.
+        with conn:
+            conn.executemany(
+                "INSERT INTO scan_errors(root_id, rel_path, filename, entry_type, stage, "
+                "error_code, error_message, raw_error, size_bytes, mtime_ns, retry_count, "
+                "ignored, first_seen_at, last_seen_at) "
+                "VALUES (?, ?, ?, 'file', 'inspect_audio', 'corrupt_header', 'err', 'raw', "
+                "100, 1, 0, 0, 1.0, ?)",
+                [(root.id, f"bad_{i}.wav", f"bad_{i}.wav", float(i + 1)) for i in range(4)],
+            )
+        assert len(store.list_scan_errors(root_id=root.id, limit=2)) == 2
+        assert len(store.list_scan_errors(root_id=root.id)) == 4
+
+        pytest.importorskip("PySide6")
+        from PySide6.QtWidgets import QApplication
+
+        from audiosearch.browser.scan_errors_dialog import ScanErrorsDialog
+
+        app = QApplication.instance() or QApplication([])
+        assert app is not None
+        busy = {"on": True}
+        dlg = ScanErrorsDialog(store, is_scan_busy=lambda: busy["on"])
+        try:
+            assert dlg.retry_all_btn.isEnabled() is False
+            assert dlg.retry_sel_btn.isEnabled() is False
+            dlg._start_retry([r.id for r in dlg._records])
+            assert dlg._is_retrying() is False
+
+            busy["on"] = False
+            dlg.reload()
+            assert dlg.retry_all_btn.isEnabled() is True
+            assert dlg.retry_sel_btn.isEnabled() is True
+        finally:
+            dlg.close()
+    finally:
+        store.close()
