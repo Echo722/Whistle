@@ -1883,3 +1883,175 @@ def test_recheck_35ab316_cancel_incremental_fold_nested_reconcile_and_banner(
             app.processEvents()
     finally:
         s_b.close()
+
+
+def test_recheck_8cb65b0_scoped_cache_exact_unicode_and_error_migration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from audiosearch.library import scanner as scanner_mod
+
+    wav_raw = _build_wav_bytes(nframes=32)
+    real_scandir = scanner_mod.safe_scandir
+
+    def _deny_exact(blocked: set[str]):
+        def _wrap(path: Path | str):
+            if str(path) in blocked:
+                raise PermissionError("simulated")
+            return real_scandir(path)
+
+        return _wrap
+
+    # 1. Folder case rename updates only matching folder_ci_cache entry.
+    if os.name == "nt":
+        c_root = tmp_path / "scoped_cache"
+        c_root.mkdir()
+        for i in range(4):
+            sub = c_root / f"A{i:02d}"
+            sub.mkdir()
+            (sub / "bad.wav").write_bytes(b"")
+            (sub / "ok.wav").write_bytes(wav_raw)
+        pack = c_root / "ZZPack"
+        pack.mkdir()
+        for i in range(8):
+            (pack / f"t_{i:02d}.wav").write_bytes(wav_raw)
+        (pack / "bad.wav").write_bytes(b"")
+        db_c = tmp_path / "scoped_cache.sqlite3"
+        s_c = LibraryStore(db_c)
+        try:
+            r_c = s_c.add_root(c_root)
+            sc_c = LibraryScanner(db_c)
+            assert sc_c.scan_root(r_c.id).errors == 5
+            rows = sorted(s_c.list_scan_errors(), key=lambda e: e.id)
+            pack.rename(c_root / "tmp_mid").rename(c_root / "zzpack")
+            orig_move = scanner_mod._ParentScopedCaseIndex.move_many
+            leaked: list[str] = []
+
+            def _spy_move(self, pairs):
+                moves = list(pairs)
+                owned = set(self._by_parent)
+                orig_move(self, moves)
+                if "ZZPack" not in owned and "zzpack" not in owned:
+                    leaked.extend(
+                        n for _, n in moves if n.startswith("zzpack/")
+                    )
+
+            with monkeypatch.context() as mp:
+                mp.setattr(
+                    scanner_mod._ParentScopedCaseIndex, "move_many", _spy_move
+                )
+                res = sc_c.retry_scan_errors(error_ids=[e.id for e in rows])
+            assert res.still_failed == 5
+            assert leaked == []
+        finally:
+            s_c.close()
+
+    # 2. Exact sibling keys preserve unreadable U+1C90 when U+10D0 is readable.
+    if os.name == "nt":
+        u_root = tmp_path / "unicode_sibs"
+        u_par = u_root / "parent"
+        blocked_d = u_par / "\u1c90"
+        readable_d = u_par / "\u10d0"
+        blocked_d.mkdir(parents=True)
+        if not readable_d.exists():
+            readable_d.mkdir(parents=True)
+            (blocked_d / "blocked.wav").write_bytes(wav_raw)
+            db_u = tmp_path / "unicode_sibs.sqlite3"
+            s_u = LibraryStore(db_u)
+            try:
+                r_u = s_u.add_root(u_root)
+                sc_u = LibraryScanner(db_u)
+                with monkeypatch.context() as mp:
+                    mp.setattr(
+                        scanner_mod, "safe_scandir", _deny_exact({str(blocked_d)})
+                    )
+                    assert sc_u.scan_root(r_u.id).errors == 1
+                with monkeypatch.context() as mp:
+                    mp.setattr(
+                        scanner_mod, "safe_scandir", _deny_exact({str(u_par)})
+                    )
+                    assert sc_u.scan_root(r_u.id).errors == 1
+                (readable_d / "ok.wav").write_bytes(wav_raw)
+                p_eid = next(
+                    e.id for e in s_u.list_scan_errors() if e.rel_path == "parent"
+                )
+                with monkeypatch.context() as mp:
+                    mp.setattr(
+                        scanner_mod, "safe_scandir", _deny_exact({str(blocked_d)})
+                    )
+                    rep_u = sc_u.retry_scan_errors(error_ids=[p_eid])
+                    assert rep_u.files_indexed == 1
+                    assert [e.rel_path for e in s_u.list_scan_errors()] == [
+                        "parent/\u1c90"
+                    ]
+                    assert sc_u.scan_root(r_u.id).errors == 1
+                    assert [e.rel_path for e in s_u.list_scan_errors()] == [
+                        "parent/\u1c90"
+                    ]
+            finally:
+                s_u.close()
+
+    # 3. Case-renamed denied child dir stays singular & ignored file keeps flag.
+    if os.name == "nt":
+        m_root = tmp_path / "migrate_case"
+        m_par = m_root / "Pack"
+        m_sub = m_par / "Sub"
+        m_sub.mkdir(parents=True)
+        bad_f = m_par / "bad.wav"
+        bad_f.write_bytes(b"")
+        db_m = tmp_path / "migrate_case.sqlite3"
+        s_m = LibraryStore(db_m)
+        try:
+            r_m = s_m.add_root(m_root)
+            sc_m = LibraryScanner(db_m)
+            with monkeypatch.context() as mp:
+                mp.setattr(scanner_mod, "safe_scandir", _deny_exact({str(m_sub)}))
+                assert sc_m.scan_root(r_m.id).errors == 2
+            file_err = next(
+                e for e in s_m.list_scan_errors() if e.rel_path == "Pack/bad.wav"
+            )
+            s_m.set_scan_errors_ignored([file_err.id], True)
+            with monkeypatch.context() as mp:
+                mp.setattr(scanner_mod, "safe_scandir", _deny_exact({str(m_par)}))
+                assert sc_m.scan_root(r_m.id).errors == 1
+            m_sub = m_sub.rename(m_par / "tmp_sub").rename(m_par / "sub")
+            bad_f = bad_f.rename(m_par / "tmp_bad.wav").rename(m_par / "BAD.wav")
+            p_id = next(
+                e.id for e in s_m.list_scan_errors() if e.rel_path == "Pack"
+            )
+            with monkeypatch.context() as mp:
+                mp.setattr(scanner_mod, "safe_scandir", _deny_exact({str(m_sub)}))
+                sc_m.retry_scan_errors(error_ids=[p_id])
+                assert sc_m.scan_root(r_m.id).errors == 2
+            assert [e.rel_path for e in s_m.list_scan_errors()] == ["Pack/sub"]
+            ign_rows = s_m.list_scan_errors(ignored_only=True)
+            assert [e.rel_path for e in ign_rows] == ["Pack/BAD.wav"]
+        finally:
+            s_m.close()
+
+    # 4. Moved parent and replaced child directory clean stale descendant errors.
+    for mode in ("moved_parent", "replaced_child"):
+        rm_root = tmp_path / f"rm_{mode}"
+        rm_par = rm_root / "Pack"
+        rm_sub = rm_par / "Sub"
+        rm_sub.mkdir(parents=True)
+        (rm_sub / "bad.wav").write_bytes(b"")
+        db_rm = tmp_path / f"rm_{mode}.sqlite3"
+        s_rm = LibraryStore(db_rm)
+        try:
+            r_rm = s_rm.add_root(rm_root)
+            sc_rm = LibraryScanner(db_rm)
+            assert sc_rm.scan_root(r_rm.id).errors == 1
+            with monkeypatch.context() as mp:
+                mp.setattr(scanner_mod, "safe_scandir", _deny_exact({str(rm_par)}))
+                assert sc_rm.scan_root(r_rm.id).errors == 1
+            p_id = next(
+                e.id for e in s_rm.list_scan_errors() if e.rel_path == "Pack"
+            )
+            target = rm_par if mode == "moved_parent" else rm_sub
+            target.rename(tmp_path / f"out_{mode}")
+            if mode == "replaced_child":
+                rm_sub.write_bytes(b"regular file")
+            sc_rm.retry_scan_errors(error_ids=[p_id])
+            assert s_rm.list_scan_errors() == []
+        finally:
+            s_rm.close()
