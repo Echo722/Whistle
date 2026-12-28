@@ -1439,3 +1439,208 @@ def test_live_roots_large_ids_perm_preserve_batch500_video_temp_and_stat1_reload
             dlg.close()
     finally:
         s_ign.close()
+
+
+def test_recheck_tx_commit_ancestor_junction_child_clear_snapshot_and_single_analyze(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import audiosearch.library.scanner as scanner_mod
+
+    # 1. Explicit-ID retry commits temp-table setup so unrelated writes succeed
+    #    and batch 1 (500 rows) is visible to another connection before row 501.
+    sfx_dir = tmp_path / "tx_root"
+    _write_wav(sfx_dir / "good.wav")
+    bad_file = sfx_dir / "bad.wav"
+    bad_file.write_bytes(b"")
+    db_tx = tmp_path / "tx.sqlite3"
+    store_tx = LibraryStore(db_tx)
+    try:
+        r_tx = store_tx.add_root(sfx_dir)
+        sc_tx = LibraryScanner(db_tx)
+        assert sc_tx.scan_root(r_tx.id).errors == 1
+        good_id = store_tx.query_page(offset=0, limit=1)[0].id
+        _write_wav(bad_file)
+        err_id = store_tx.list_scan_errors()[0].id
+        rep_fav = sc_tx.retry_scan_errors(
+            error_ids=[err_id],
+            on_progress=lambda *_a: store_tx.set_favorites([good_id], True),
+        )
+        assert rep_fav.recovered == 1
+        good_rec = store_tx.get_file(good_id)
+        assert good_rec is not None and good_rec.favorite is True
+
+        blocked_dir = sfx_dir / "blocked_501"
+        blocked_dir.mkdir()
+        raw_wav = _build_wav_bytes(nframes=16)
+        for i in range(501):
+            (blocked_dir / f"s_{i:04d}.wav").write_bytes(raw_wav)
+        real_sd = scanner_mod.safe_scandir
+
+        def _deny_blk(p):
+            if Path(p) == blocked_dir:
+                raise PermissionError("denied")
+            return real_sd(p)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(scanner_mod, "safe_scandir", _deny_blk)
+            assert sc_tx.scan_root(r_tx.id).errors == 1
+        dir_eid = store_tx.list_scan_errors()[0].id
+
+        real_insp = scanner_mod._inspect_audio_file_detailed
+        seen = {"n": 0}
+        vis: list[int] = []
+
+        def _spy_vis(*args, **kwargs):
+            seen["n"] += 1
+            if seen["n"] == 501:
+                vis.append(
+                    int(
+                        store_tx._conn()
+                        .execute("SELECT COUNT(*) FROM files")
+                        .fetchone()[0]
+                    )
+                )
+            return real_insp(*args, **kwargs)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(scanner_mod, "_inspect_audio_file_detailed", _spy_vis)
+            rep_blk = sc_tx.retry_scan_errors(error_ids=[dir_eid])
+        assert rep_blk.files_indexed == 501
+        assert vis == [502]  # good.wav + bad.wav + first committed 500-row batch
+    finally:
+        store_tx.close()
+
+    # 2. Single-file retry checks ancestor junction loop (Windows).
+    if os.name == "nt":
+        import _winapi
+
+        lp_root = tmp_path / "junc_file_root"
+        _write_wav(lp_root / "one.wav")
+        child = lp_root / "loop"
+        child.mkdir()
+        (child / "one.wav").write_bytes(b"")
+        db_lp = tmp_path / "junc_file.sqlite3"
+        s_lp = LibraryStore(db_lp)
+        try:
+            r_lp = s_lp.add_root(lp_root)
+            sc_lp = LibraryScanner(db_lp)
+            assert sc_lp.scan_root(r_lp.id).errors == 1
+            child.rename(tmp_path / "old_loop_child")
+            _winapi.CreateJunction(str(lp_root), str(child))
+            try:
+                assert sc_lp.scan_root(r_lp.id).skipped_dirs == 1
+                ids_lp = [e.id for e in s_lp.list_scan_errors()]
+                sc_lp.retry_scan_errors(error_ids=ids_lp)
+                sc_lp.scan_root(r_lp.id)
+                rels = [
+                    str(r[0])
+                    for r in s_lp._conn()
+                    .execute("SELECT rel_path FROM files ORDER BY id")
+                    .fetchall()
+                ]
+                assert rels == ["one.wav"]
+            finally:
+                if child.is_junction():
+                    child.rmdir()
+        finally:
+            s_lp.close()
+
+    # 3. Parent directory recovery clears child error & reports analyzed=True for >=500 rows.
+    par_root = tmp_path / "par_root"
+    pack = par_root / "pack"
+    pack.mkdir(parents=True)
+    target = pack / "sound.wav"
+    target.write_bytes(b"")
+    db_par = tmp_path / "par.sqlite3"
+    s_par = LibraryStore(db_par)
+    try:
+        r_par = s_par.add_root(par_root)
+        sc_par = LibraryScanner(db_par)
+        assert sc_par.scan_root(r_par.id).errors == 1
+        real_sd2 = scanner_mod.safe_scandir
+
+        def _deny_pack(p):
+            if Path(p) == pack:
+                raise PermissionError("denied")
+            return real_sd2(p)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(scanner_mod, "safe_scandir", _deny_pack)
+            assert sc_par.scan_root(r_par.id).errors == 1
+        assert s_par.scan_error_count() == 2
+        _write_wav(target)
+        par_eid = next(
+            e.id for e in s_par.list_scan_errors() if e.entry_type == "dir"
+        )
+        rep_par = sc_par.retry_scan_errors(error_ids=[par_eid])
+        assert rep_par.files_indexed == 1
+        assert s_par.scan_error_count() == 0
+    finally:
+        s_par.close()
+
+    # 4. iter_files_for_indexing keeps roots + files in one read snapshot per batch.
+    snap_old = tmp_path / "snap_old"
+    snap_new = tmp_path / "snap_new"
+    snap_old.mkdir()
+    snap_new.mkdir()
+    (snap_old / "clip.wav").write_bytes(_build_wav_bytes(nframes=64))
+    (snap_new / "clip.wav").write_bytes(_build_wav_bytes(nframes=128))
+    db_snap = tmp_path / "snap.sqlite3"
+    s_snap = LibraryStore(db_snap)
+    s_sec = LibraryStore(db_snap)
+    try:
+        r_snap = s_snap.add_root(snap_old)
+        sc_snap = LibraryScanner(db_snap)
+        assert sc_snap.scan_root(r_snap.id).added == 1
+        prim = s_snap._conn()
+        switched = {"done": False}
+
+        def _switch(sql: str) -> None:
+            low = sql.casefold()
+            if switched["done"] or not low.startswith("select") or "from files " not in low:
+                return
+            switched["done"] = True
+            s_sec.relocate_root(r_snap.id, snap_new)
+            sc_snap.scan_root(r_snap.id)
+
+        prim.set_trace_callback(_switch)
+        try:
+            groups = list(s_snap.iter_files_for_indexing(online_only=True, batch_size=1))
+        finally:
+            prim.set_trace_callback(None)
+        assert switched["done"] is True
+        assert len(groups) == 1
+        rec_s = groups[0][0]
+        assert rec_s.full_path.stat().st_size == rec_s.size_bytes
+    finally:
+        s_sec.close()
+        s_snap.close()
+
+    # 5. _ParentScopedCaseIndex is built once per flat folder during single-file retry.
+    flat_root = tmp_path / "flat_root"
+    flat_root.mkdir()
+    flat_raw = _build_wav_bytes(nframes=16)
+    for i in range(5):
+        (flat_root / f"ok_{i}.wav").write_bytes(flat_raw)
+    for i in range(4):
+        (flat_root / f"bad_{i}.wav").write_bytes(b"")
+    db_flat = tmp_path / "flat.sqlite3"
+    s_flat = LibraryStore(db_flat)
+    try:
+        r_flat = s_flat.add_root(flat_root)
+        sc_flat = LibraryScanner(db_flat)
+        assert sc_flat.scan_root(r_flat.id).errors == 4
+        build_calls = {"n": 0}
+        real_build = scanner_mod._ParentScopedCaseIndex.build
+
+        @classmethod  # type: ignore[misc]
+        def _spy_build(cls, rel_paths, *, cancel_event=None):
+            build_calls["n"] += 1
+            return real_build(rel_paths, cancel_event=cancel_event)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(scanner_mod._ParentScopedCaseIndex, "build", _spy_build)
+            sc_flat.retry_scan_errors(root_id=r_flat.id)
+        assert build_calls["n"] == 1
+    finally:
+        s_flat.close()

@@ -2069,67 +2069,76 @@ class LibraryStore:
         conn = self._conn()
         last_id = 0
         while True:
-            root_rows = conn.execute(
-                "SELECT id, path, is_online, file_count FROM roots"
-            ).fetchall()
-            root_info: dict[int, tuple[str, bool, int]] = {
-                int(r["id"]): (
-                    str(r["path"]),
-                    bool(r["is_online"]),
-                    int(r["file_count"] or 0),
-                )
-                for r in root_rows
-            }
-            if not root_info:
-                return
-            if root_id is not None:
-                rinfo = root_info.get(int(root_id))
-                if rinfo is None or not rinfo[0] or (online_only and not rinfo[1]):
+            started_read_tx = not conn.in_transaction
+            if started_read_tx:
+                conn.execute("BEGIN DEFERRED")
+            try:
+                root_rows = conn.execute(
+                    "SELECT id, path, is_online, file_count FROM roots"
+                ).fetchall()
+                root_info: dict[int, tuple[str, bool, int]] = {
+                    int(r["id"]): (
+                        str(r["path"]),
+                        bool(r["is_online"]),
+                        int(r["file_count"] or 0),
+                    )
+                    for r in root_rows
+                }
+                if not root_info:
                     return
-                small_single_root = 0 < rinfo[2] <= 5_000
-                online_root_ids: list[int] | None = None
-            elif online_only:
-                online_ids = [
-                    rid for rid, (rpath, is_on, _) in root_info.items() if rpath and is_on
-                ]
-                if not online_ids:
-                    return
-                online_root_ids = (
-                    online_ids if len(online_ids) < len(root_info) else None
-                )
-                small_single_root = False
-            else:
-                online_root_ids = None
-                small_single_root = False
-
-            where = ["f.id > ?"]
-            params: list[Any] = [last_id]
-            if online_only:
-                where.append("f.is_available = 1")
-            if root_id is not None:
-                if folder_rel_path:
-                    where.append("f.root_id = ?")
-                    params.append(int(root_id))
-                    where.append("f.rel_path >= ? AND f.rel_path < ?")
-                    params.extend([f"{folder_rel_path}/", f"{folder_rel_path}0"])
-                elif small_single_root:
-                    where.append("f.root_id = ?")
-                    params.append(int(root_id))
+                if root_id is not None:
+                    rinfo = root_info.get(int(root_id))
+                    if rinfo is None or not rinfo[0] or (online_only and not rinfo[1]):
+                        return
+                    small_single_root = 0 < rinfo[2] <= 5_000
+                    online_root_ids: list[int] | None = None
+                elif online_only:
+                    online_ids = [
+                        rid
+                        for rid, (rpath, is_on, _) in root_info.items()
+                        if rpath and is_on
+                    ]
+                    if not online_ids:
+                        return
+                    online_root_ids = (
+                        online_ids if len(online_ids) < len(root_info) else None
+                    )
+                    small_single_root = False
                 else:
-                    # Unary ``+`` disables ``idx_files_root_folder`` on large roots so SQLite
-                    # streams linearly along ``INTEGER PRIMARY KEY (f.id > ?)``.
-                    where.append("+f.root_id = ?")
-                    params.append(int(root_id))
-            elif online_root_ids is not None:
-                ph = ",".join("?" for _ in online_root_ids)
-                where.append(f"+f.root_id IN ({ph})")
-                params.extend(online_root_ids)
+                    online_root_ids = None
+                    small_single_root = False
 
-            sql = (
-                f"SELECT f.* FROM files f WHERE {' AND '.join(where)} "
-                "ORDER BY f.id ASC LIMIT ?"
-            )
-            rows = conn.execute(sql, [*params, int(batch_size)]).fetchall()
+                where = ["f.id > ?"]
+                params: list[Any] = [last_id]
+                if online_only:
+                    where.append("f.is_available = 1")
+                if root_id is not None:
+                    if folder_rel_path:
+                        where.append("f.root_id = ?")
+                        params.append(int(root_id))
+                        where.append("f.rel_path >= ? AND f.rel_path < ?")
+                        params.extend([f"{folder_rel_path}/", f"{folder_rel_path}0"])
+                    elif small_single_root:
+                        where.append("f.root_id = ?")
+                        params.append(int(root_id))
+                    else:
+                        # Unary ``+`` disables ``idx_files_root_folder`` on large roots so SQLite
+                        # streams linearly along ``INTEGER PRIMARY KEY (f.id > ?)``.
+                        where.append("+f.root_id = ?")
+                        params.append(int(root_id))
+                elif online_root_ids is not None:
+                    ph = ",".join("?" for _ in online_root_ids)
+                    where.append(f"+f.root_id IN ({ph})")
+                    params.extend(online_root_ids)
+
+                sql = (
+                    f"SELECT f.* FROM files f WHERE {' AND '.join(where)} "
+                    "ORDER BY f.id ASC LIMIT ?"
+                )
+                rows = conn.execute(sql, [*params, int(batch_size)]).fetchall()
+            finally:
+                if started_read_tx and conn.in_transaction:
+                    conn.commit()
             if not rows:
                 break
             last_id = int(rows[-1]["id"])
