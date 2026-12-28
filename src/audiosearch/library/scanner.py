@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import sqlite3
+import sys
 import threading
 import time
 from collections import deque
@@ -32,8 +33,10 @@ from audiosearch.fs_paths import (
 from audiosearch.library.metadata_fields import EDITABLE_FIELD_KEYS, FIELD_SPEC_MAP
 from audiosearch.library.natural_sort import natural_path_sort_key_with_leaf, natural_sort_key
 from audiosearch.library.schema import (
+    FTS_STAT1_POISON_THRESHOLD,
     VIDEO_PROBE_VERSION,
     ensure_schema,
+    fts_stat1_row_estimate,
     open_connection,
     refresh_fts_stats,
     repair_fts_stat1_if_poisoned,
@@ -49,9 +52,12 @@ _MAX_SKIP_REASONS = 100
 _logger = logging.getLogger(__name__)
 _FTS_ANALYZE_MILESTONES: tuple[int, ...] = (1_000, 5_000, 20_000)
 _FTS_ANALYZE_REPEAT_STEP = 50_000
+_FTS_HEALTHY_STAT_CAP = 500
 
 
-def _next_fts_analyze_target(written: int) -> int:
+def _next_fts_analyze_target(written: int, *, fts_stat_est: int = 0) -> int:
+    if fts_stat_est >= _FTS_HEALTHY_STAT_CAP:
+        return sys.maxsize
     for m in _FTS_ANALYZE_MILESTONES:
         if written < m:
             return m
@@ -288,6 +294,52 @@ def _canonical_dir_identity(
     return real_key, inode_key
 
 
+def _collect_ancestor_dir_identities(
+    root_path: Path,
+    dir_rel: str,
+    *,
+    case_insensitive: bool,
+) -> tuple[frozenset[str], frozenset[tuple[int, int]], bool, str]:
+    """Walk ``root_path`` and every prefix of ``dir_rel`` to detect symlink/junction loops.
+
+    Returns ``(anc_reals, anc_inodes, is_loop_or_symlink, loop_target_desc)`` where
+    ``anc_reals`` / ``anc_inodes`` include ``root_path``, all intermediate parents,
+    and ``target_dir`` itself when ``is_loop_or_symlink`` is ``False``.
+    """
+    reals: set[str] = set()
+    inodes: set[tuple[int, int]] = set()
+    r_real, r_inode = _canonical_dir_identity(root_path, case_insensitive=case_insensitive)
+    if r_real is not None:
+        reals.add(r_real)
+    if r_inode is not None:
+        inodes.add(r_inode)
+
+    parts = [p for p in dir_rel.strip("/").split("/") if p]
+    cur = root_path
+    for part in parts:
+        cur = cur / part
+        try:
+            if os.path.islink(to_fs_path(cur)):
+                return frozenset(reals), frozenset(inodes), True, "symlink"
+        except OSError:
+            pass
+        c_real, c_inode = _canonical_dir_identity(cur, case_insensitive=case_insensitive)
+        if (c_real is not None and c_real in reals) or (
+            c_inode is not None and c_inode in inodes
+        ):
+            return (
+                frozenset(reals),
+                frozenset(inodes),
+                True,
+                str(c_real or c_inode),
+            )
+        if c_real is not None:
+            reals.add(c_real)
+        if c_inode is not None:
+            inodes.add(c_inode)
+    return frozenset(reals), frozenset(inodes), False, ""
+
+
 @dataclass(frozen=True, slots=True)
 class _FailureProtectionIndex:
     """Pre-indexed O(depth) matcher for failure-protected file and folder paths."""
@@ -452,6 +504,7 @@ class RetryErrorsReport:
     cleaned: int
     still_failed: int
     skipped_offline: int
+    files_indexed: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -499,6 +552,36 @@ def _classify_scan_exception(
             raw,
         )
 
+    if stage in ("inspect_audio", "inspect_video") and not isinstance(exc, OSError):
+        low_msg = str(exc).lower()
+        if any(
+            kw in low_msg
+            for kw in (
+                "system error",
+                "permission denied",
+                "access is denied",
+                "sharing violation",
+            )
+        ):
+            try:
+                with safe_open(path, "rb"):
+                    pass
+            except OSError as probe_exc:
+                p_winerr = getattr(probe_exc, "winerror", None)
+                p_errno = getattr(probe_exc, "errno", None)
+                if isinstance(probe_exc, PermissionError) or p_winerr in (5, 32, 33):
+                    return (
+                        "permission_denied",
+                        "文件或目录无读取权限，或正被其他程序占用锁定",
+                        f"{raw} [{_format_raw_error(probe_exc)}]",
+                    )
+                if p_winerr == 206 or p_errno == errno.ENAMETOOLONG:
+                    return (
+                        "path_too_long",
+                        f"完整路径过长（{len(str(path))} 字符），系统拒绝访问",
+                        raw,
+                    )
+
     if stage == "scandir":
         return "dir_read_failed", f"无法打开或枚举目录：{exc}", raw
     if stage in ("entry", "stat"):
@@ -507,25 +590,41 @@ def _classify_scan_exception(
         return "video_probe_failed", f"视频容器或音轨解析失败：{exc}", raw
     if stage == "inspect_audio":
         low = str(exc).lower()
-        if isinstance(exc, DecodeError) or any(
-            kw in low
-            for kw in (
-                "has no fmt",
-                "has no data",
-                "shorter than",
-                "truncated",
-                "corrupt",
-                "not a riff",
-                "not wave",
-                "inconsistent with the format",
-                "zero channels",
-                "invalid sample rate",
+        known_audio_ext = path.suffix.lower() in AUDIO_EXTENSIONS
+        if (
+            isinstance(exc, DecodeError)
+            or any(
+                kw in low
+                for kw in (
+                    "has no fmt",
+                    "has no data",
+                    "shorter than",
+                    "truncated",
+                    "corrupt",
+                    "not a riff",
+                    "not wave",
+                    "inconsistent with the format",
+                    "zero channels",
+                    "invalid sample rate",
+                )
+            )
+            or (
+                known_audio_ext
+                and not isinstance(exc, UnsupportedFormatError)
+                and any(
+                    kw in low
+                    for kw in (
+                        "format not recognised",
+                        "file contains data in an unknown format",
+                    )
+                )
             )
         ):
             return "corrupt_header", f"音频文件头损坏、截断或缺少数据块：{exc}", raw
-        if isinstance(exc, UnsupportedFormatError) or any(
-            kw in low
-            for kw in (
+        unsupported_kws = (
+            ("unsupported", "not supported", "unknown subformat", "rifx")
+            if known_audio_ext
+            else (
                 "unsupported",
                 "not supported",
                 "format not recognised",
@@ -533,7 +632,8 @@ def _classify_scan_exception(
                 "unknown subformat",
                 "rifx",
             )
-        ):
+        )
+        if isinstance(exc, UnsupportedFormatError) or any(kw in low for kw in unsupported_kws):
             return "unsupported_format", f"音频编码或容器格式暂不支持：{exc}", raw
         return "corrupt_header", f"无法解析音频文件头或内容已损坏：{exc}", raw
 
@@ -599,6 +699,7 @@ class LibraryScanner:
             )
             conn.commit()
             repair_fts_stat1_if_poisoned(conn)
+            fts_stat_est = fts_stat1_row_estimate(conn)
 
             case_insensitive = _is_case_insensitive_fs()
             existing = _load_existing_files(conn, root_id)
@@ -661,7 +762,7 @@ class LibraryScanner:
             scanned = added = updated = skipped = errors = 0
             written_flushed = 0
             last_fts_analyze_written = 0
-            next_fts_analyze_at = _next_fts_analyze_target(0)
+            next_fts_analyze_at = _next_fts_analyze_target(0, fts_stat_est=fts_stat_est)
             root_went_offline = False
             last_progress_at = 0.0
             root_real, root_inode = _canonical_dir_identity(
@@ -1086,7 +1187,10 @@ class LibraryScanner:
                         if written_flushed >= next_fts_analyze_at:
                             if refresh_fts_stats(conn):
                                 last_fts_analyze_written = written_flushed
-                            next_fts_analyze_at = _next_fts_analyze_target(written_flushed)
+                                fts_stat_est = fts_stat1_row_estimate(conn)
+                            next_fts_analyze_at = _next_fts_analyze_target(
+                                written_flushed, fts_stat_est=fts_stat_est
+                            )
                         emit_progress(str(cur_dir))
                     elif scanned == 1 or (on_progress is not None and scanned % 500 == 0):
                         emit_progress(str(cur_dir), force=(scanned == 1))
@@ -1109,9 +1213,13 @@ class LibraryScanner:
             if pending_errors:
                 _flush_scan_errors(conn, pending_errors)
                 pending_errors.clear()
-            if written_flushed > last_fts_analyze_written and written_flushed >= 500:
-                refresh_fts_stats(conn)
-                last_fts_analyze_written = written_flushed
+            if written_flushed > last_fts_analyze_written and (
+                (fts_stat_est < FTS_STAT1_POISON_THRESHOLD and written_flushed >= 500)
+                or written_flushed >= max(5_000, len(existing) // 10)
+            ):
+                if refresh_fts_stats(conn):
+                    last_fts_analyze_written = written_flushed
+                    fts_stat_est = fts_stat1_row_estimate(conn)
 
             if root_went_offline:
                 if resolved_ok_rels:
@@ -1300,6 +1408,7 @@ class LibraryScanner:
 
             total = len(rows)
             attempted = recovered = cleaned = still_failed = skipped_offline = 0
+            files_indexed = 0
             affected_roots: set[int] = set()
             roots_online_cache: dict[int, bool] = {}
             folders_cache: dict[int, dict[str, int]] = {}
@@ -1319,7 +1428,6 @@ class LibraryScanner:
                 rel_path = str(r["rel_path"] or "")
                 filename = str(r["filename"] or Path(rel_path).name or root_label)
                 entry_type = str(r["entry_type"] or "file")
-                stage = str(r["stage"] or "")
                 if on_progress is not None:
                     on_progress(idx, total, filename)
 
@@ -1353,19 +1461,43 @@ class LibraryScanner:
                 )
 
                 if entry_type == "dir":
-                    if stage == "skip_dir":
-                        # Check if depth/loop condition still applies.
-                        depth_parts = [p for p in rel_path.split("/") if p]
-                        if len(depth_parts) > MAX_SCAN_DEPTH:
-                            with conn:
-                                conn.execute(
-                                    "UPDATE scan_errors SET retry_count = retry_count + 1, "
-                                    "last_seen_at = ? WHERE id = ?",
-                                    (time.time(), err_id),
-                                )
-                            still_failed += 1
-                            continue
-                    ok_dir, sub_added, sub_err = _retry_directory_subtree(
+                    depth_parts = [p for p in rel_path.split("/") if p]
+                    if len(depth_parts) > MAX_SCAN_DEPTH:
+                        with conn:
+                            conn.execute(
+                                "UPDATE scan_errors SET stage = 'skip_dir', "
+                                "error_code = 'dir_skipped', error_message = ?, raw_error = ?, "
+                                "retry_count = retry_count + 1, last_seen_at = ? WHERE id = ?",
+                                (
+                                    f"超过最大扫描深度（{MAX_SCAN_DEPTH} 层），已跳过此目录",
+                                    f"depth={len(depth_parts)} > MAX_SCAN_DEPTH={MAX_SCAN_DEPTH}",
+                                    time.time(),
+                                    err_id,
+                                ),
+                            )
+                        still_failed += 1
+                        continue
+                    anc_reals, anc_inodes, is_loop, loop_target = (
+                        _collect_ancestor_dir_identities(
+                            root_path, rel_path, case_insensitive=case_insensitive
+                        )
+                    )
+                    if is_loop:
+                        msg = (
+                            "目录为符号链接，默认跳过不索引"
+                            if loop_target == "symlink"
+                            else "检测到目录环路（符号链接/联接点循环引用），已跳过"
+                        )
+                        with conn:
+                            conn.execute(
+                                "UPDATE scan_errors SET stage = 'skip_dir', "
+                                "error_code = 'dir_skipped', error_message = ?, raw_error = ?, "
+                                "retry_count = retry_count + 1, last_seen_at = ? WHERE id = ?",
+                                (msg, f"loop_target={loop_target}", time.time(), err_id),
+                            )
+                        still_failed += 1
+                        continue
+                    ok_dir, sub_added, sub_cancelled, sub_err = _retry_directory_subtree(
                         conn,
                         root_id=rid,
                         root_path=root_path,
@@ -1376,13 +1508,20 @@ class LibraryScanner:
                         existing_files=existing_files,
                         allowed_exts=allowed_exts,
                         case_insensitive=case_insensitive,
+                        init_anc_reals=anc_reals,
+                        init_anc_inodes=anc_inodes,
+                        cancel_event=self._cancel,
                     )
+                    if sub_added > 0:
+                        files_indexed += sub_added
+                        affected_roots.add(rid)
+                    if sub_cancelled:
+                        attempted -= 1
+                        break
                     if ok_dir:
                         with conn:
                             conn.execute("DELETE FROM scan_errors WHERE id = ?", (err_id,))
                         recovered += 1
-                        if sub_added > 0:
-                            affected_roots.add(rid)
                     else:
                         code, msg, raw_err = sub_err or (
                             "dir_read_failed",
@@ -1399,7 +1538,14 @@ class LibraryScanner:
                         still_failed += 1
                     continue
 
-                # File entry retry
+                # File entry retry: drop entries whose extension is outside current scan scope
+                ext = (Path(filename).suffix or Path(rel_path).suffix).lower()
+                if ext not in allowed_exts:
+                    with conn:
+                        conn.execute("DELETE FROM scan_errors WHERE id = ?", (err_id,))
+                    cleaned += 1
+                    continue
+
                 try:
                     st = safe_stat(target_path, follow_symlinks=False)
                 except OSError as exc:
@@ -1440,9 +1586,27 @@ class LibraryScanner:
                 )
                 if record is not None:
                     _flush_batch(conn, [record])
+                    rec_id = record.existing_id
+                    if rec_id is None:
+                        id_row = conn.execute(
+                            "SELECT id FROM files WHERE root_id = ? AND rel_path = ?",
+                            (rid, rel_path),
+                        ).fetchone()
+                        if id_row is not None:
+                            rec_id = int(id_row["id"])
+                    if rec_id is not None:
+                        existing_files[rel_path] = (
+                            rec_id,
+                            int(record.size_bytes),
+                            int(record.mtime_ns),
+                            1,
+                            record.folder_id,
+                            int(record.probe_version),
+                        )
                     with conn:
                         conn.execute("DELETE FROM scan_errors WHERE id = ?", (err_id,))
                     recovered += 1
+                    files_indexed += 1
                     affected_roots.add(rid)
                 else:
                     stage_name, code, msg, raw_err = err_detail or (
@@ -1471,7 +1635,7 @@ class LibraryScanner:
 
             for rid in affected_roots:
                 _recompute_counts(conn, rid, prune_empty=False)
-            if recovered >= 500:
+            if files_indexed >= 500:
                 refresh_fts_stats(conn)
             conn.commit()
             return RetryErrorsReport(
@@ -1480,6 +1644,7 @@ class LibraryScanner:
                 cleaned=cleaned,
                 still_failed=still_failed,
                 skipped_offline=skipped_offline,
+                files_indexed=files_indexed,
             )
         finally:
             conn.close()
@@ -1657,22 +1822,35 @@ def _retry_directory_subtree(
     existing_files: dict[str, tuple[int, int, int, int, int | None, int]],
     allowed_exts: frozenset[str],
     case_insensitive: bool,
-) -> tuple[bool, int, tuple[str, str, str] | None]:
+    init_anc_reals: frozenset[str] | None = None,
+    init_anc_inodes: frozenset[tuple[int, int]] | None = None,
+    cancel_event: threading.Event | None = None,
+) -> tuple[bool, int, bool, tuple[str, str, str] | None]:
     """Attempt to enumerate and index a previously failed directory subtree."""
+    if cancel_event is not None and cancel_event.is_set():
+        return False, 0, True, None
     try:
         with safe_scandir(dir_path) as it:
             initial_entries = list(it)
     except OSError as exc:
-        return False, 0, _classify_scan_exception(exc, stage="scandir", path=dir_path)
+        return False, 0, False, _classify_scan_exception(exc, stage="scandir", path=dir_path)
 
-    root_real, root_inode = _canonical_dir_identity(
-        root_path, case_insensitive=case_insensitive
-    )
-    dir_real, dir_inode = _canonical_dir_identity(
-        dir_path, case_insensitive=case_insensitive
-    )
-    init_reals = frozenset(x for x in (root_real, dir_real) if x is not None)
-    init_inodes = frozenset(x for x in (root_inode, dir_inode) if x is not None)
+    if init_anc_reals is None or init_anc_inodes is None:
+        comp_reals, comp_inodes, is_loop, loop_target = _collect_ancestor_dir_identities(
+            root_path, dir_rel, case_insensitive=case_insensitive
+        )
+        if is_loop:
+            msg = (
+                "目录为符号链接，默认跳过不索引"
+                if loop_target == "symlink"
+                else "检测到目录环路（符号链接/联接点循环引用），已跳过"
+            )
+            return False, 0, False, ("dir_skipped", msg, f"loop_target={loop_target}")
+        init_reals = comp_reals
+        init_inodes = comp_inodes
+    else:
+        init_reals = init_anc_reals
+        init_inodes = init_anc_inodes
     base_depth = len([p for p in dir_rel.split("/") if p])
     dir_fid = _ensure_folder_chain(conn, root_id, dir_rel, folders_by_rel) if dir_rel else None
 
@@ -1690,8 +1868,45 @@ def _retry_directory_subtree(
     pending_rows: list[_ScannedFile] = []
     pending_errors: list[_PendingScanError] = []
     added_count = 0
+    cancelled = False
+
+    def _flush_and_refresh_existing(rows_batch: list[_ScannedFile]) -> None:
+        _flush_batch(conn, rows_batch)
+        missing_rels: list[str] = []
+        for item in rows_batch:
+            if item.existing_id is not None:
+                existing_files[item.rel_path] = (
+                    item.existing_id,
+                    int(item.size_bytes),
+                    int(item.mtime_ns),
+                    1,
+                    item.folder_id,
+                    int(item.probe_version),
+                )
+            else:
+                missing_rels.append(item.rel_path)
+        for i in range(0, len(missing_rels), 500):
+            chunk = missing_rels[i : i + 500]
+            ph = ",".join("?" for _ in chunk)
+            fetched = conn.execute(
+                "SELECT id, rel_path, size_bytes, mtime_ns, is_available, folder_id, probe_version "
+                f"FROM files WHERE root_id = ? AND rel_path IN ({ph})",
+                [int(root_id), *chunk],
+            ).fetchall()
+            for fr in fetched:
+                existing_files[str(fr["rel_path"])] = (
+                    int(fr["id"]),
+                    int(fr["size_bytes"]),
+                    int(fr["mtime_ns"]),
+                    int(fr["is_available"]),
+                    None if fr["folder_id"] is None else int(fr["folder_id"]),
+                    int(fr["probe_version"] or 0),
+                )
 
     while queue:
+        if cancel_event is not None and cancel_event.is_set():
+            cancelled = True
+            break
         cur_dir, cur_rel, cur_fid, depth, anc_reals, anc_inodes, pre_entries = queue.popleft()
         if pre_entries is not None:
             entries = pre_entries
@@ -1719,6 +1934,9 @@ def _retry_directory_subtree(
                 continue
 
         for entry in entries:
+            if cancel_event is not None and cancel_event.is_set():
+                cancelled = True
+                break
             entry_rel = f"{cur_rel}/{entry.name}" if cur_rel else entry.name
             try:
                 if entry.is_symlink() or entry.name.startswith("._"):
@@ -1811,17 +2029,21 @@ def _retry_directory_subtree(
                 )
 
         if len(pending_rows) >= BATCH_SIZE:
-            _flush_batch(conn, pending_rows)
+            _flush_and_refresh_existing(pending_rows)
             pending_rows.clear()
         if len(pending_errors) >= _ERROR_FLUSH_BATCH_SIZE:
             _flush_scan_errors(conn, pending_errors)
             pending_errors.clear()
+        if cancelled:
+            break
 
     if pending_rows:
-        _flush_batch(conn, pending_rows)
+        _flush_and_refresh_existing(pending_rows)
     if pending_errors:
         _flush_scan_errors(conn, pending_errors)
-    return True, added_count, None
+    if cancelled:
+        return False, added_count, True, None
+    return True, added_count, False, None
 
 
 def _insert_folder(

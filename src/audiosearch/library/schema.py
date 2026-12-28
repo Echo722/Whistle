@@ -723,6 +723,19 @@ def refresh_fts_stats(conn: sqlite3.Connection) -> bool:
     return True
 
 
+def fts_stat1_row_estimate(conn: sqlite3.Connection) -> int:
+    """Return the leading row-count estimate for ``files_fts_data`` in ``sqlite_stat1`` (0 if absent)."""
+    if not _has_sqlite_stat1(conn):
+        return 0
+    row = conn.execute(
+        "SELECT stat FROM sqlite_stat1 WHERE tbl = 'files_fts_data' ORDER BY idx IS NOT NULL LIMIT 1"
+    ).fetchone()
+    if row is None:
+        return 0
+    nums = _parse_stat1_ints(row[0])
+    return int(nums[0]) if nums else 0
+
+
 def repair_fts_stat1_if_poisoned(conn: sqlite3.Connection) -> bool:
     """Detect and repair a poisoned small ``files_fts_data`` entry in ``sqlite_stat1``.
 
