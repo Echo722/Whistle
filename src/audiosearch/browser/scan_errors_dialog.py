@@ -520,9 +520,11 @@ class ScanErrorsDialog(QDialog):
     @staticmethod
     def _change_payload(report: RetryErrorsReport) -> bool | int:
         files_idx = int(getattr(report, "files_indexed", 0) or 0)
-        if files_idx > 0:
-            return files_idx
-        return bool(report.recovered > 0)
+        if report.recovered == 0 and files_idx == 0:
+            return False
+        if bool(getattr(report, "analyzed", False)) or files_idx == 0:
+            return True
+        return files_idx
 
     @Slot()
     def _on_retry_all(self) -> None:
@@ -660,8 +662,13 @@ class ScanErrorsDialog(QDialog):
             self._notified_report = True
         self._retry_scanner = None
         self.progress_bar.setVisible(False)
+        files_idx = int(getattr(report, "files_indexed", 0) or 0)
+        if files_idx > report.recovered:
+            ok_part = f"成功入库 {files_idx:,} 个文件（恢复 {report.recovered:,} 项）"
+        else:
+            ok_part = f"成功入库 {report.recovered:,}"
         parts = [
-            f"成功入库 {report.recovered:,}",
+            ok_part,
             f"已不存在并清理 {report.cleaned:,}",
             f"仍异常 {report.still_failed:,}",
         ]

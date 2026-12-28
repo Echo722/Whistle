@@ -5547,9 +5547,13 @@ class BrowserWindow(QMainWindow):
         if self._closing:
             return
         files_idx = int(getattr(report, "files_indexed", 0) or 0)
-        payload: bool | int = (
-            files_idx if files_idx > 0 else bool(getattr(report, "recovered", 0) > 0)
-        )
+        rec_cnt = int(getattr(report, "recovered", 0) or 0)
+        if rec_cnt == 0 and files_idx == 0:
+            payload: bool | int = False
+        elif bool(getattr(report, "analyzed", False)) or files_idx == 0:
+            payload = True
+        else:
+            payload = files_idx
         self._on_scan_errors_changed(payload)
 
     def open_scan_errors_dialog(self, *, root_id: int | None = None) -> None:
@@ -5590,10 +5594,10 @@ class BrowserWindow(QMainWindow):
             return
         self._refresh_scan_error_badge()
         if recovered_files:
-            changed_n = (
-                1 if isinstance(recovered_files, bool) else max(1, int(recovered_files))
-            )
-            self._db_worker.enqueue_analyze(force=False, changed_rows=changed_n)
+            if not isinstance(recovered_files, bool) and int(recovered_files) > 0:
+                self._db_worker.enqueue_analyze(
+                    force=False, changed_rows=int(recovered_files)
+                )
             self.store.bump_index_version()
             self.table_model.invalidate_id_cache()
             self.folder_tree.reload(
