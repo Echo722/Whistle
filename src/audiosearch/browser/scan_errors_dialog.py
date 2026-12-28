@@ -573,7 +573,7 @@ class ScanErrorsDialog(QDialog):
             finally:
                 if self._on_retry_lifecycle is not None:
                     try:
-                        self._on_retry_lifecycle(None, None)
+                        self._on_retry_lifecycle(threading.current_thread(), None)
                     except Exception:
                         pass
 

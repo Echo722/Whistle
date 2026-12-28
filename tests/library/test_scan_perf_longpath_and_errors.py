@@ -916,3 +916,89 @@ def test_minor_delta_analyze_threshold_error_classification_and_dialog_mutex(
             dlg.close()
     finally:
         store.close()
+
+
+def test_first_small_scan_3000_files_gets_untruncated_stats_and_retry_lifecycle_guard(
+    tmp_path: Path,
+) -> None:
+    from audiosearch.library.schema import has_files_stat1
+
+    sfx_dir = tmp_path / "fresh_3000"
+    sfx_dir.mkdir()
+    wav_bytes = _build_wav_bytes(nframes=16)
+    for i in range(3000):
+        (sfx_dir / f"tone_{i:04d}.wav").write_bytes(wav_bytes)
+
+    db_path = tmp_path / "fresh_3000.sqlite3"
+    store = LibraryStore(db_path)
+    try:
+        root = store.add_root(sfx_dir)
+        rep = LibraryScanner(db_path).scan_root(root.id)
+        assert rep.status == "completed"
+        assert rep.added == 3000
+
+        conn = store._conn()
+        # Mid-scan FTS milestone created sqlite_stat1 for files_fts_data only.
+        assert (
+            conn.execute(
+                "SELECT 1 FROM sqlite_stat1 WHERE tbl = 'files_fts_data' LIMIT 1"
+            ).fetchone()
+            is not None
+        )
+        assert has_files_stat1(conn) is False
+
+        # Post-scan call must still run full unthrottled ANALYZE on files.
+        assert store.run_analyze_if_needed(force=False, changed_rows=rep.added) is True
+        row = conn.execute(
+            "SELECT stat FROM sqlite_stat1 WHERE tbl = 'files' AND idx = 'idx_files_root_folder'"
+        ).fetchone()
+        assert row is not None
+        assert int(str(row[0]).split()[1]) == 3000
+
+        # Subsequent tiny delta skips full ANALYZE.
+        assert store.run_analyze_if_needed(force=False, changed_rows=5) is False
+
+        # SQLite 3.46+ PRAGMA optimize 2001-row truncation is detected & auto-repaired.
+        for bad_stat in ("75000 2001 667", "3000 2001 667"):
+            conn.execute(
+                "UPDATE sqlite_stat1 SET stat = ? "
+                "WHERE tbl = 'files' AND idx = 'idx_files_root_folder'",
+                (bad_stat,),
+            )
+            conn.commit()
+            assert is_sqlite_stat1_truncated(conn) is True
+
+        assert store.run_analyze_if_needed(force=False, changed_rows=5) is True
+        row_fixed = conn.execute(
+            "SELECT stat FROM sqlite_stat1 WHERE tbl = 'files' AND idx = 'idx_files_root_folder'"
+        ).fetchone()
+        assert row_fixed is not None
+        assert int(str(row_fixed[0]).split()[1]) == 3000
+    finally:
+        store.close()
+
+    # Verify late exit of an old retry thread never clears a newer retry registration.
+    pytest.importorskip("PySide6")
+    from PySide6.QtWidgets import QApplication
+
+    from audiosearch.browser.main_window import BrowserWindow
+
+    app = QApplication.instance() or QApplication([])
+    assert app is not None
+    win = BrowserWindow(db_path=db_path, enable_agent_ipc=False)
+    try:
+        th_old = threading.Thread(target=lambda: None)
+        th_new = threading.Thread(target=lambda: None)
+        sc_old = LibraryScanner(db_path)
+        sc_new = LibraryScanner(db_path)
+        win._set_error_retry_task(th_old, sc_old)
+        win._set_error_retry_task(th_new, sc_new)
+        win._set_error_retry_task(th_old, None)
+        assert win._error_retry_thread is th_new
+        assert win._error_retry_scanner is sc_new
+        win._set_error_retry_task(th_new, None)
+        assert win._error_retry_thread is None
+        assert win._error_retry_scanner is None
+    finally:
+        win.close()
+        app.processEvents()
