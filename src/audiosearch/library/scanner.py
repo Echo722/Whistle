@@ -479,6 +479,7 @@ class _FailureProtectionIndex:
     prefix_set: frozenset[str]
     all_protected: frozenset[str]
     ancestor_set: frozenset[str]
+    visited_exact_dirs: frozenset[str] = frozenset()
 
     @classmethod
     def build(
@@ -487,6 +488,7 @@ class _FailureProtectionIndex:
         failed_rel_paths: Iterable[str] = (),
         *,
         case_insensitive: bool = False,
+        visited_exact_dirs: Iterable[str] = (),
     ) -> _FailureProtectionIndex:
         protect_all_files = False
         protect_all_folders = False
@@ -528,6 +530,9 @@ class _FailureProtectionIndex:
             prefix_set=frozenset(prefix_items),
             all_protected=frozenset(all_items),
             ancestor_set=frozenset(ancestors),
+            visited_exact_dirs=frozenset(
+                p.strip("/") for p in visited_exact_dirs if p.strip("/")
+            ),
         )
 
     def is_file_protected(self, rel_path: str) -> bool:
@@ -539,15 +544,22 @@ class _FailureProtectionIndex:
         if not norm:
             return False
         rp = _case_fold_1to1(norm) if self.case_insensitive else norm
-        if rp in self.exact_set or rp in self.prefix_set:
+        if rp in self.exact_set:
+            return True
+        if norm not in self.visited_exact_dirs and rp in self.prefix_set:
             return True
         if not self.prefix_set:
             return False
-        idx = rp.rfind("/")
+        idx = norm.rfind("/")
         while idx > 0:
-            if rp[:idx] in self.prefix_set:
-                return True
-            idx = rp.rfind("/", 0, idx)
+            exact_anc = norm[:idx]
+            if exact_anc not in self.visited_exact_dirs:
+                anc_key = (
+                    _case_fold_1to1(exact_anc) if self.case_insensitive else exact_anc
+                )
+                if anc_key in self.prefix_set:
+                    return True
+            idx = norm.rfind("/", 0, idx)
         return False
 
     def is_folder_protected(self, rel_path: str) -> bool:
@@ -853,7 +865,11 @@ class LibraryScanner:
             pending_case_renames: list[tuple[int, int | None, str, str]] = []
             pending_errors: list[_PendingScanError] = []
             current_error_rels: set[str] = set()
-            existing_error_rels = _load_existing_scan_error_rels(conn, root_id)
+            scan_err_index = _RootScanErrorIndex.load(
+                conn, root_id, case_insensitive=case_insensitive
+            )
+            existing_error_rels = set(scan_err_index.all_raw_rels())
+            visited_exact_dirs: set[str] = set()
             resolved_ok_rels: set[str] = set()
 
             def record_scan_error(
@@ -869,6 +885,7 @@ class LibraryScanner:
                 mtime_ns: int = 0,
             ) -> None:
                 current_error_rels.add(rel_path_val)
+                scan_err_index.add(rel_path_val, entry_type)
                 pending_errors.append(
                     _PendingScanError(
                         root_id=root_id,
@@ -970,6 +987,7 @@ class LibraryScanner:
                     continue
 
                 allowed_exts = MEDIA_EXTENSIONS if self._include_videos else AUDIO_EXTENSIONS
+                visited_exact_dirs.add(cur_rel.strip("/"))
                 current_entry_rels = {
                     f"{cur_rel}/{entry.name}" if cur_rel else entry.name for entry in entries
                 }
@@ -977,6 +995,8 @@ class LibraryScanner:
                     tuple[os.DirEntry[str], str | None, tuple[int, int] | None]
                 ] = []
                 audio_entries: list[os.DirEntry[str]] = []
+                live_dir_rels: set[str] = set()
+                live_file_rels: set[str] = set()
                 for entry in entries:
                     entry_rel = f"{cur_rel}/{entry.name}" if cur_rel else entry.name
                     try:
@@ -985,6 +1005,7 @@ class LibraryScanner:
                         if _is_ignored_temp_name(entry.name):
                             continue
                         if entry.is_dir(follow_symlinks=False):
+                            live_dir_rels.add(entry_rel)
                             if depth + 1 > MAX_SCAN_DEPTH:
                                 protected_prefixes.add(entry_rel)
                                 skipped_dirs += 1
@@ -1029,10 +1050,12 @@ class LibraryScanner:
                                 continue
                             subdirs.append((entry, sub_real, sub_inode))
                         elif entry.is_file(follow_symlinks=False):
+                            live_file_rels.add(entry_rel)
                             ext = Path(entry.name).suffix.lower()
                             if ext in allowed_exts:
                                 audio_entries.append(entry)
                     except OSError as exc:
+                        live_dir_rels.add(entry_rel)
                         errors += 1
                         failed_rel_paths.add(entry_rel)
                         failed_prefixes.add(entry_rel)
@@ -1056,6 +1079,22 @@ class LibraryScanner:
 
                 if root_went_offline:
                     break
+
+                err_renames = scan_err_index.reconcile_parent_case_renames(
+                    cur_rel,
+                    current_entry_rels=current_entry_rels,
+                    live_dir_rels=live_dir_rels,
+                    live_file_rels=live_file_rels,
+                )
+                if err_renames:
+                    if pending_errors:
+                        _flush_scan_errors(conn, pending_errors)
+                        pending_errors.clear()
+                    with conn:
+                        _apply_scan_error_renames_in_tx(conn, root_id, err_renames)
+                    for old_rp, new_rp, _new_leaf in err_renames:
+                        existing_error_rels.discard(old_rp)
+                        existing_error_rels.add(new_rp)
 
                 subdirs.sort(key=lambda item: natural_sort_key(item[0].name))
                 audio_entries.sort(key=lambda e: natural_sort_key(e.name))
@@ -1389,6 +1428,7 @@ class LibraryScanner:
                 failed_prefixes | protected_prefixes,
                 failed_rel_paths,
                 case_insensitive=case_insensitive,
+                visited_exact_dirs=visited_exact_dirs,
             )
             removed = 0
             if not self._cancel.is_set():
@@ -1673,7 +1713,9 @@ class LibraryScanner:
                 *,
                 orig_rel: str | None = None,
                 extra_rel: str | None = None,
+                extra_rels: Iterable[str] = (),
             ) -> bool:
+                extra_list = list(dict.fromkeys(extra_rels))
                 with _write_tx_if_root_matches(conn, rid_val, exp_path) as ok:
                     if not ok:
                         return False
@@ -1683,11 +1725,15 @@ class LibraryScanner:
                             "DELETE FROM scan_errors WHERE root_id = ? AND rel_path = ?",
                             (rid_val, extra_rel),
                         )
+                    if extra_list:
+                        _delete_scan_errors_rels_in_tx(conn, rid_val, extra_list)
                 if root_err_index is not None:
                     if orig_rel is not None:
                         root_err_index.pop_exact(orig_rel)
                     if extra_rel is not None:
                         root_err_index.pop_exact(extra_rel)
+                    for er in extra_list:
+                        root_err_index.pop_exact(er)
                 return True
 
             def _update_error_guarded(
@@ -1703,6 +1749,8 @@ class LibraryScanner:
                 mtime_val: int | None = None,
                 new_rel_val: str | None = None,
                 new_name_val: str | None = None,
+                orig_rel: str | None = None,
+                entry_type_val: str = "file",
             ) -> bool:
                 sets = [
                     "error_code = ?",
@@ -1735,8 +1783,9 @@ class LibraryScanner:
                         f"UPDATE scan_errors SET {', '.join(sets)} WHERE id = ?", args
                     )
                 if root_err_index is not None and new_rel_val is not None:
-                    root_err_index.pop_other_casings(new_rel_val)
-                    root_err_index.add(new_rel_val)
+                    if orig_rel is not None and orig_rel != new_rel_val:
+                        root_err_index.pop_exact(orig_rel)
+                    root_err_index.add(new_rel_val, entry_type_val)
                 return True
 
             def _touch_skipped_ancestor(
@@ -1816,12 +1865,27 @@ class LibraryScanner:
                         skipped_offline += 1
                         attempted -= 1
                         continue
+                    desc_rels: list[str] = []
+                    if entry_type == "dir":
+                        if root_err_index is None:
+                            root_err_index = _RootScanErrorIndex.load(
+                                conn, rid, case_insensitive=case_insensitive
+                            )
+                        desc_rels = root_err_index.pop_missing_dir_and_descendants(
+                            rel_path, dir_listing_cache=dir_listing_cache
+                        )
                     if not _delete_error_guarded(
-                        rid, expected_root_path, err_id, orig_rel=rel_path
+                        rid,
+                        expected_root_path,
+                        err_id,
+                        orig_rel=rel_path,
+                        extra_rels=desc_rels,
                     ):
                         relocated_roots.add(rid)
                         attempted -= 1
                         continue
+                    if entry_type == "dir":
+                        had_dir_retry_on_root = True
                     cleaned += 1
                     continue
 
@@ -1861,16 +1925,103 @@ class LibraryScanner:
                 )
 
                 if _is_ignored_temp_name(actual_name):
+                    desc_rels_tmp: list[str] = []
+                    if entry_type == "dir":
+                        if root_err_index is None:
+                            root_err_index = _RootScanErrorIndex.load(
+                                conn, rid, case_insensitive=case_insensitive
+                            )
+                        desc_rels_tmp = root_err_index.pop_missing_dir_and_descendants(
+                            rel_path, dir_listing_cache=dir_listing_cache
+                        )
                     if not _delete_error_guarded(
-                        rid, expected_root_path, err_id, orig_rel=rel_path
+                        rid,
+                        expected_root_path,
+                        err_id,
+                        orig_rel=rel_path,
+                        extra_rels=desc_rels_tmp,
                     ):
                         relocated_roots.add(rid)
                         attempted -= 1
                         continue
+                    if entry_type == "dir":
+                        had_dir_retry_on_root = True
                     cleaned += 1
                     continue
 
-                if entry_type == "dir":
+                is_dir_target = entry_type == "dir"
+                if is_dir_target and matched_entry is not None:
+                    try:
+                        is_sym_d = matched_entry.is_symlink()
+                        is_dir_d = (
+                            not is_sym_d
+                            and matched_entry.is_dir(follow_symlinks=False)
+                        )
+                    except OSError as exc:
+                        if not _safe_is_dir(root_path):
+                            roots_online_cache[rid] = False
+                            skipped_offline += 1
+                            attempted -= 1
+                            continue
+                        code, msg, raw_err = _classify_scan_exception(
+                            exc, stage="scandir", path=actual_target_path
+                        )
+                        if not _update_error_guarded(
+                            rid,
+                            expected_root_path,
+                            err_id,
+                            stage_val="scandir",
+                            code_val=code,
+                            msg_val=msg,
+                            raw_val=raw_err,
+                        ):
+                            relocated_roots.add(rid)
+                            attempted -= 1
+                            continue
+                        still_failed += 1
+                        continue
+                    if not is_dir_d:
+                        if root_err_index is None:
+                            root_err_index = _RootScanErrorIndex.load(
+                                conn, rid, case_insensitive=case_insensitive
+                            )
+                        desc_rep = root_err_index.pop_descendants_only(rel_path)
+                        if actual_rel != rel_path:
+                            desc_rep.extend(
+                                root_err_index.pop_descendants_only(actual_rel)
+                            )
+                        ext_d = (
+                            Path(actual_name).suffix or Path(actual_rel).suffix
+                        ).lower()
+                        if is_sym_d or ext_d not in allowed_exts:
+                            extra_d = actual_rel if actual_rel != rel_path else None
+                            if not _delete_error_guarded(
+                                rid,
+                                expected_root_path,
+                                err_id,
+                                orig_rel=rel_path,
+                                extra_rel=extra_d,
+                                extra_rels=desc_rep,
+                            ):
+                                relocated_roots.add(rid)
+                                attempted -= 1
+                                continue
+                            had_dir_retry_on_root = True
+                            cleaned += 1
+                            continue
+                        if desc_rep:
+                            with _write_tx_if_root_matches(
+                                conn, rid, expected_root_path
+                            ) as ok_dr:
+                                if not ok_dr:
+                                    relocated_roots.add(rid)
+                                    attempted -= 1
+                                    continue
+                                _delete_scan_errors_rels_in_tx(conn, rid, desc_rep)
+                            had_dir_retry_on_root = True
+                        is_dir_target = False
+
+                if is_dir_target:
                     depth_parts = [p for p in actual_rel.split("/") if p]
                     if len(depth_parts) > MAX_SCAN_DEPTH:
                         ok_u = _update_error_guarded(
@@ -2310,6 +2461,8 @@ class LibraryScanner:
                         new_name_val=(
                             actual_name if actual_rel != rel_path else None
                         ),
+                        orig_rel=rel_path,
+                        entry_type_val=entry_type,
                     ):
                         relocated_roots.add(rid)
                         attempted -= 1
@@ -2425,33 +2578,35 @@ def _load_existing_folders(
 
 
 class _RootScanErrorIndex:
-    """In-memory prefix tree of a root's scan errors loaded at most once per root."""
+    """Exact-path prefix tree of a root's scan errors loaded at most once per root."""
 
-    __slots__ = ("case_insensitive", "exact_by_key", "children_by_parent_key")
+    __slots__ = (
+        "case_insensitive",
+        "exact_by_clean",
+        "entry_types",
+        "children_by_parent",
+    )
 
     def __init__(self, *, case_insensitive: bool) -> None:
         self.case_insensitive = case_insensitive
-        self.exact_by_key: dict[str, set[str]] = {}
-        self.children_by_parent_key: dict[str, set[str]] = {}
+        self.exact_by_clean: dict[str, set[str]] = {}
+        self.entry_types: dict[str, str] = {}
+        self.children_by_parent: dict[str, set[str]] = {}
 
-    def _key(self, rel_path: str) -> str:
-        clean = rel_path.strip("/")
-        if not clean:
-            return ""
-        return _case_fold_1to1(clean) if self.case_insensitive else clean
-
-    def add(self, rel_path: str) -> None:
+    def add(self, rel_path: str, entry_type: str = "file") -> None:
         raw = str(rel_path or "")
-        k = self._key(raw)
-        self.exact_by_key.setdefault(k, set()).add(raw)
-        cur_k = k
-        while cur_k:
-            par_k, _, _ = cur_k.rpartition("/")
-            kids = self.children_by_parent_key.setdefault(par_k, set())
-            if cur_k in kids:
+        clean = raw.strip("/")
+        self.exact_by_clean.setdefault(clean, set()).add(raw)
+        if clean not in self.entry_types or entry_type == "dir":
+            self.entry_types[clean] = entry_type
+        cur = clean
+        while cur:
+            par, _, _ = cur.rpartition("/")
+            kids = self.children_by_parent.setdefault(par, set())
+            if cur in kids:
                 break
-            kids.add(cur_k)
-            cur_k = par_k
+            kids.add(cur)
+            cur = par
 
     @classmethod
     def load(
@@ -2463,42 +2618,251 @@ class _RootScanErrorIndex:
     ) -> _RootScanErrorIndex:
         idx = cls(case_insensitive=case_insensitive)
         rows = conn.execute(
-            "SELECT rel_path FROM scan_errors WHERE root_id = ?", (int(root_id),)
+            "SELECT rel_path, entry_type FROM scan_errors WHERE root_id = ?",
+            (int(root_id),),
         ).fetchall()
         for r in rows:
-            idx.add(str(r["rel_path"] or ""))
+            idx.add(str(r["rel_path"] or ""), str(r["entry_type"] or "file"))
         return idx
 
+    def all_raw_rels(self) -> list[str]:
+        out: list[str] = []
+        for raw_set in self.exact_by_clean.values():
+            out.extend(raw_set)
+        return out
+
+    def _prune_empty_ancestors(self, clean_rel: str) -> None:
+        cur = clean_rel.strip("/")
+        while cur:
+            if cur in self.exact_by_clean or cur in self.children_by_parent:
+                break
+            par, _, _ = cur.rpartition("/")
+            kids = self.children_by_parent.get(par)
+            if kids is not None:
+                kids.discard(cur)
+                if not kids:
+                    self.children_by_parent.pop(par, None)
+            self.entry_types.pop(cur, None)
+            cur = par
+
     def has_exact(self, rel_path: str) -> bool:
-        return bool(self.exact_by_key.get(self._key(rel_path)))
+        return rel_path.strip("/") in self.exact_by_clean
 
     def pop_exact(self, rel_path: str) -> list[str]:
-        exact = self.exact_by_key.pop(self._key(rel_path), None)
-        return sorted(exact) if exact else []
-
-    def pop_other_casings(self, rel_path: str) -> list[str]:
-        exact = self.exact_by_key.get(self._key(rel_path))
+        clean = rel_path.strip("/")
+        exact = self.exact_by_clean.pop(clean, None)
         if not exact:
             return []
-        stale = sorted(p for p in exact if p != rel_path)
-        for p in stale:
-            exact.discard(p)
-        if not exact:
-            self.exact_by_key.pop(self._key(rel_path), None)
-        return stale
+        if clean not in self.children_by_parent:
+            self.entry_types.pop(clean, None)
+            self._prune_empty_ancestors(clean)
+        return sorted(exact)
 
-    def pop_subtree(self, key: str) -> list[str]:
+    def pop_subtree(self, clean_key: str) -> list[str]:
+        clean = clean_key.strip("/")
         collected: list[str] = []
-        stack = [key]
+        stack = [clean]
         while stack:
             cur = stack.pop()
-            exact = self.exact_by_key.pop(cur, None)
+            exact = self.exact_by_clean.pop(cur, None)
             if exact:
                 collected.extend(exact)
-            kids = self.children_by_parent_key.pop(cur, None)
+            self.entry_types.pop(cur, None)
+            kids = self.children_by_parent.pop(cur, None)
             if kids:
                 stack.extend(kids)
+        if clean:
+            par, _, _ = clean.rpartition("/")
+            parent_kids = self.children_by_parent.get(par)
+            if parent_kids is not None:
+                parent_kids.discard(clean)
+                if not parent_kids:
+                    self.children_by_parent.pop(par, None)
+            self._prune_empty_ancestors(par)
         return collected
+
+    def pop_descendants_only(self, rel_path: str) -> list[str]:
+        clean = rel_path.strip("/")
+        kids = self.children_by_parent.pop(clean, None)
+        if not kids:
+            return []
+        collected: list[str] = []
+        stack = list(kids)
+        while stack:
+            cur = stack.pop()
+            exact = self.exact_by_clean.pop(cur, None)
+            if exact:
+                collected.extend(exact)
+            self.entry_types.pop(cur, None)
+            sub_kids = self.children_by_parent.pop(cur, None)
+            if sub_kids:
+                stack.extend(sub_kids)
+        self._prune_empty_ancestors(clean)
+        return collected
+
+    def pop_missing_dir_and_descendants(
+        self,
+        rel_path: str,
+        *,
+        dir_listing_cache: dict[
+            str, tuple[dict[str, os.DirEntry[str]], dict[str, list[str]], set[str]]
+        ]
+        | None = None,
+    ) -> list[str]:
+        clean = rel_path.strip("/")
+        collected = self.pop_subtree(clean)
+        if not self.case_insensitive or not clean or not dir_listing_cache:
+            return collected
+        parts = [p for p in clean.split("/") if p]
+        anc_par = ""
+        for idx_p, part in enumerate(parts):
+            cached = dir_listing_cache.get(anc_par)
+            if cached is not None:
+                disk_sibs = cached[2]
+                fold_part = _case_fold_1to1(part)
+                disk_hits = [
+                    ds
+                    for ds in disk_sibs
+                    if _case_fold_1to1(ds.rsplit("/", 1)[-1]) == fold_part
+                ]
+                if not disk_hits:
+                    for cand in list(self.children_by_parent.get(anc_par, ())):
+                        if cand in disk_sibs:
+                            continue
+                        leaf = cand.rsplit("/", 1)[-1]
+                        if _case_fold_1to1(leaf) == fold_part:
+                            collected.extend(self.pop_subtree(cand))
+            anc_par = f"{anc_par}/{part}" if anc_par else part
+            if idx_p == len(parts) - 1:
+                break
+        return collected
+
+    def _migrate_node(
+        self, old_clean: str, new_clean: str
+    ) -> list[tuple[str, str, str]]:
+        renames: list[tuple[str, str, str]] = []
+        old_prefix = f"{old_clean}/"
+        subtree_nodes: list[str] = []
+        stack = [old_clean]
+        while stack:
+            cur = stack.pop()
+            subtree_nodes.append(cur)
+            kids = self.children_by_parent.pop(cur, None)
+            if kids:
+                stack.extend(kids)
+        old_par, _, _ = old_clean.rpartition("/")
+        old_par_kids = self.children_by_parent.get(old_par)
+        if old_par_kids is not None:
+            old_par_kids.discard(old_clean)
+            if not old_par_kids:
+                self.children_by_parent.pop(old_par, None)
+        moved_entries: list[tuple[str, str, str]] = []
+        for node in subtree_nodes:
+            dest = (
+                new_clean
+                if node == old_clean
+                else f"{new_clean}/{node[len(old_prefix):]}"
+            )
+            exact = self.exact_by_clean.pop(node, None)
+            etype = self.entry_types.pop(node, "file")
+            if exact:
+                new_leaf = dest.rsplit("/", 1)[-1]
+                for raw_old in sorted(exact):
+                    renames.append((raw_old, dest, new_leaf))
+                moved_entries.append((dest, etype, "exact"))
+            else:
+                moved_entries.append((dest, etype, "anc"))
+        for dest, etype, kind in moved_entries:
+            if kind == "exact":
+                self.add(dest, etype)
+            else:
+                cur = dest
+                while cur:
+                    par, _, _ = cur.rpartition("/")
+                    kids = self.children_by_parent.setdefault(par, set())
+                    if cur in kids:
+                        break
+                    kids.add(cur)
+                    cur = par
+        return renames
+
+    def reconcile_parent_case_renames(
+        self,
+        parent_rel: str,
+        *,
+        current_entry_rels: set[str],
+        live_dir_rels: set[str],
+        live_file_rels: set[str],
+    ) -> list[tuple[str, str, str]]:
+        if not self.case_insensitive:
+            return []
+        par_clean = parent_rel.strip("/")
+        err_kids = self.children_by_parent.get(par_clean)
+        if not err_kids:
+            return []
+        missing_kids = [c for c in err_kids if c not in current_entry_rels]
+        if not missing_kids:
+            return []
+        err_by_fold: dict[str, list[str]] = {}
+        for c in err_kids:
+            leaf = c.rsplit("/", 1)[-1]
+            err_by_fold.setdefault(_case_fold_1to1(leaf), []).append(c)
+        disk_by_fold: dict[str, list[str]] = {}
+        for d_rel in live_dir_rels | live_file_rels:
+            leaf = d_rel.rsplit("/", 1)[-1]
+            disk_by_fold.setdefault(_case_fold_1to1(leaf), []).append(d_rel)
+        all_renames: list[tuple[str, str, str]] = []
+        for old_c in sorted(missing_kids):
+            fk = _case_fold_1to1(old_c.rsplit("/", 1)[-1])
+            if len(err_by_fold.get(fk, ())) != 1:
+                continue
+            disk_cands = disk_by_fold.get(fk, ())
+            if len(disk_cands) != 1:
+                continue
+            new_c = disk_cands[0]
+            old_is_dir = (old_c in self.children_by_parent) or (
+                self.entry_types.get(old_c) == "dir"
+            )
+            if (old_is_dir and new_c in live_dir_rels) or (
+                (not old_is_dir) and new_c in live_file_rels
+            ):
+                all_renames.extend(self._migrate_node(old_c, new_c))
+        return all_renames
+
+
+def _apply_scan_error_renames_in_tx(
+    conn: sqlite3.Connection,
+    root_id: int,
+    renames: Iterable[tuple[str, str, str]],
+) -> None:
+    for old_rp, new_rp, new_name in renames:
+        if old_rp == new_rp:
+            continue
+        conn.execute(
+            "DELETE FROM scan_errors WHERE root_id = ? AND rel_path = ?",
+            (int(root_id), new_rp),
+        )
+        conn.execute(
+            "UPDATE scan_errors SET rel_path = ?, filename = ? "
+            "WHERE root_id = ? AND rel_path = ?",
+            (new_rp, new_name, int(root_id), old_rp),
+        )
+
+
+def _delete_scan_errors_rels_in_tx(
+    conn: sqlite3.Connection, root_id: int, rel_paths: Iterable[str]
+) -> None:
+    rels = list(dict.fromkeys(str(r) for r in rel_paths))
+    if not rels:
+        return
+    step = _safe_var_chunk_size(conn)
+    for i in range(0, len(rels), step):
+        chunk = rels[i : i + step]
+        ph = ",".join("?" for _ in chunk)
+        conn.execute(
+            f"DELETE FROM scan_errors WHERE root_id = ? AND rel_path IN ({ph})",
+            [int(root_id), *chunk],
+        )
 
 
 def _load_existing_scan_error_rels(conn: sqlite3.Connection, root_id: int) -> set[str]:
@@ -2661,15 +3025,8 @@ def _delete_scan_errors_by_rels(
     rels = list(dict.fromkeys(str(r) for r in rel_paths))
     if not rels:
         return
-    step = _safe_var_chunk_size(conn)
     with conn:
-        for i in range(0, len(rels), step):
-            chunk = rels[i : i + step]
-            ph = ",".join("?" for _ in chunk)
-            conn.execute(
-                f"DELETE FROM scan_errors WHERE root_id = ? AND rel_path IN ({ph})",
-                [int(root_id), *chunk],
-            )
+        _delete_scan_errors_rels_in_tx(conn, root_id, rels)
 
 
 def _apply_folder_rename_to_caches(
@@ -2708,6 +3065,7 @@ def _apply_folder_rename_to_caches(
         folders_by_rel[new_desc_rel] = desc_fid
         folder_parent_by_rel[new_desc_rel] = desc_pid
         folder_moves.append((old_desc_rel, new_desc_rel))
+    moves_by_cached_fid: dict[int | None, list[tuple[str, str]]] = {}
     for old_file_rel, new_file_rel in ren_files.items():
         if existing_files is not None:
             info = existing_files.pop(old_file_rel, None)
@@ -2715,10 +3073,13 @@ def _apply_folder_rename_to_caches(
                 existing_files[new_file_rel] = info
                 file_moves.append((old_file_rel, new_file_rel))
         if folder_files_cache:
-            for pool in folder_files_cache.values():
+            for fid_k, pool in folder_files_cache.items():
                 p_info = pool.pop(old_file_rel, None)
                 if p_info is not None:
                     pool[new_file_rel] = p_info
+                    moves_by_cached_fid.setdefault(fid_k, []).append(
+                        (old_file_rel, new_file_rel)
+                    )
     if actual_fid != orig_fid:
         if folder_files_cache is not None:
             folder_files_cache.pop(orig_fid, None)
@@ -2726,10 +3087,11 @@ def _apply_folder_rename_to_caches(
         if folder_ci_cache is not None:
             folder_ci_cache.pop(orig_fid, None)
             folder_ci_cache.pop(actual_fid, None)
-    elif folder_ci_cache is not None and ren_files:
-        ren_pairs = list(ren_files.items())
-        for f_ci in folder_ci_cache.values():
-            f_ci.move_many(ren_pairs)
+    elif folder_ci_cache is not None and moves_by_cached_fid:
+        for fid_k, fid_moves in moves_by_cached_fid.items():
+            f_ci = folder_ci_cache.get(fid_k)
+            if f_ci is not None:
+                f_ci.move_many(fid_moves)
     if folders_ci is not None and folder_moves:
         folders_ci.move_many(folder_moves)
     if existing_ci is not None and file_moves:
@@ -2905,6 +3267,7 @@ def _retry_directory_subtree(
     pending_case_renames: list[tuple[int, int | None, str, str]] = []
     pending_case_moves: list[tuple[str, str, tuple[int, int, int, int, int | None, int]]] = []
     pending_errors: list[_PendingScanError] = []
+    pending_error_renames: list[tuple[str, str, str]] = []
     pending_cleared_error_rels: list[str] = []
     if root_err_index is None:
         root_err_index = _RootScanErrorIndex.load(
@@ -2927,12 +3290,15 @@ def _retry_directory_subtree(
             not pending_rows
             and not pending_case_renames
             and not pending_errors
+            and not pending_error_renames
             and not pending_cleared_error_rels
         ):
             return True
         with _write_tx_if_root_matches(conn, root_id, expected_root_path) as ok_f:
             if not ok_f:
                 return False
+            if pending_error_renames:
+                _apply_scan_error_renames_in_tx(conn, root_id, pending_error_renames)
             if pending_case_renames:
                 _flush_case_renames_in_tx(conn, root_id, pending_case_renames)
             if pending_rows:
@@ -3012,8 +3378,9 @@ def _retry_directory_subtree(
             pending_rows.clear()
         if pending_errors:
             for pe in pending_errors:
-                err_index.add(pe.rel_path)
+                err_index.add(pe.rel_path, pe.entry_type)
             pending_errors.clear()
+        pending_error_renames.clear()
         pending_cleared_error_rels.clear()
         return True
 
@@ -3056,7 +3423,9 @@ def _retry_directory_subtree(
             tuple[os.DirEntry[str], str, str | None, tuple[int, int] | None]
         ] = []
         file_entries: list[os.DirEntry[str]] = []
-        live_non_symlink_keys: set[str] = set()
+        live_dir_rels: set[str] = set()
+        live_file_rels: set[str] = set()
+        out_of_scope_file_rels: list[str] = []
         for entry in entries:
             if cancel_event is not None and cancel_event.is_set():
                 cancelled = True
@@ -3065,8 +3434,8 @@ def _retry_directory_subtree(
             try:
                 if entry.is_symlink() or _is_ignored_temp_name(entry.name):
                     continue
-                live_non_symlink_keys.add(err_index._key(entry_rel))
                 if entry.is_dir(follow_symlinks=False):
+                    live_dir_rels.add(entry_rel)
                     if depth + 1 > MAX_SCAN_DEPTH:
                         continue
                     sub_path = Path(strip_extended_prefix(entry.path))
@@ -3079,12 +3448,13 @@ def _retry_directory_subtree(
                         continue
                     subdirs_to_add.append((entry, entry_rel, sub_real, sub_inode))
                 elif entry.is_file(follow_symlinks=False):
+                    live_file_rels.add(entry_rel)
                     if Path(entry.name).suffix.lower() in allowed_exts:
                         file_entries.append(entry)
                     else:
-                        _mark_error_cleared(entry_rel)
+                        out_of_scope_file_rels.append(entry_rel)
             except OSError as exc:
-                live_non_symlink_keys.add(err_index._key(entry_rel))
+                live_dir_rels.add(entry_rel)
                 code, msg, raw_err = _classify_scan_exception(
                     exc, stage="entry", path=Path(strip_extended_prefix(entry.path))
                 )
@@ -3108,6 +3478,17 @@ def _retry_directory_subtree(
 
         if cancelled:
             break
+
+        err_renames = err_index.reconcile_parent_case_renames(
+            cur_rel,
+            current_entry_rels=current_entry_rels,
+            live_dir_rels=live_dir_rels,
+            live_file_rels=live_file_rels,
+        )
+        if err_renames:
+            pending_error_renames.extend(err_renames)
+        for f_rel in out_of_scope_file_rels:
+            _mark_error_cleared(f_rel)
 
         if subdirs_to_add:
             claimed_folder_rels: set[str] = set()
@@ -3184,9 +3565,6 @@ def _retry_directory_subtree(
             try:
                 st = entry.stat(follow_symlinks=False)
             except OSError as exc:
-                other_casings = err_index.pop_other_casings(entry_rel)
-                if other_casings:
-                    pending_cleared_error_rels.extend(other_casings)
                 code, msg, raw_err = _classify_scan_exception(
                     exc, stage="entry", path=Path(strip_extended_prefix(entry.path))
                 )
@@ -3269,9 +3647,6 @@ def _retry_directory_subtree(
                             _mark_error_cleared(matched_old_rel)
                         added_count += 1
                     elif err_detail is not None:
-                        other_casings = err_index.pop_other_casings(entry_rel)
-                        if other_casings:
-                            pending_cleared_error_rels.extend(other_casings)
                         st_name, code, msg, raw_err = err_detail
                         pending_errors.append(
                             _PendingScanError(
@@ -3301,22 +3676,23 @@ def _retry_directory_subtree(
         if not cancelled:
             if cur_rel != dir_rel and err_index.has_exact(cur_rel):
                 resolved_nested_dir_rels.append(cur_rel)
-            p_key = err_index._key(cur_rel)
-            child_keys = list(err_index.children_by_parent_key.get(p_key, ()))
-            if child_keys:
-                parent_kids = err_index.children_by_parent_key[p_key]
-                for ck in child_keys:
-                    if ck not in live_non_symlink_keys:
-                        parent_kids.discard(ck)
-                        stale_rels = err_index.pop_subtree(ck)
-                        if stale_rels:
-                            pending_cleared_error_rels.extend(stale_rels)
-                if not parent_kids:
-                    err_index.children_by_parent_key.pop(p_key, None)
+            child_rels = list(err_index.children_by_parent.get(cur_rel.strip("/"), ()))
+            for ck in child_rels:
+                if ck in live_dir_rels:
+                    continue
+                if ck in live_file_rels:
+                    if ck in err_index.children_by_parent:
+                        stale_desc = err_index.pop_descendants_only(ck)
+                        if stale_desc:
+                            pending_cleared_error_rels.extend(stale_desc)
+                else:
+                    stale_rels = err_index.pop_subtree(ck)
+                    if stale_rels:
+                        pending_cleared_error_rels.extend(stale_rels)
             if (
                 len(pending_cleared_error_rels) >= _ERROR_FLUSH_BATCH_SIZE
-                and not _flush_pending()
-            ):
+                or len(pending_error_renames) >= _ERROR_FLUSH_BATCH_SIZE
+            ) and not _flush_pending():
                 return False, added_count, True, ("__relocated__", "", "")
         else:
             break
