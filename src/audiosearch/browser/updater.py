@@ -23,7 +23,7 @@ from typing import Any
 from audiosearch.browser.runtime_paths import executable_dir
 
 APP_NAME = "Whistle"
-APP_VERSION = "0.4.1"
+APP_VERSION = "0.4.2"
 RUNTIME_ABI = 2
 DEFAULT_GITHUB_REPO = "Echo722/Whistle"
 
