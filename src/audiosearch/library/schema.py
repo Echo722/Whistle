@@ -736,11 +736,12 @@ def refresh_fts_stats(conn: sqlite3.Connection) -> bool:
 
 
 def fts_stat1_row_estimate(conn: sqlite3.Connection) -> int:
-    """Return the leading row-count estimate for ``files_fts_data`` in ``sqlite_stat1`` (0 if absent)."""
+    """Return the leading row-count estimate for ``files_fts_data`` (0 if absent)."""
     if not _has_sqlite_stat1(conn):
         return 0
     row = conn.execute(
-        "SELECT stat FROM sqlite_stat1 WHERE tbl = 'files_fts_data' ORDER BY idx IS NOT NULL LIMIT 1"
+        "SELECT stat FROM sqlite_stat1 WHERE tbl = 'files_fts_data' "
+        "ORDER BY idx IS NOT NULL LIMIT 1"
     ).fetchone()
     if row is None:
         return 0
@@ -756,7 +757,8 @@ def repair_fts_stat1_if_poisoned(conn: sqlite3.Connection) -> bool:
     if not _has_sqlite_stat1(conn):
         return False
     row = conn.execute(
-        "SELECT stat FROM sqlite_stat1 WHERE tbl = 'files_fts_data' ORDER BY idx IS NOT NULL LIMIT 1"
+        "SELECT stat FROM sqlite_stat1 WHERE tbl = 'files_fts_data' "
+        "ORDER BY idx IS NOT NULL LIMIT 1"
     ).fetchone()
     if row is None:
         return False
@@ -765,6 +767,12 @@ def repair_fts_stat1_if_poisoned(conn: sqlite3.Connection) -> bool:
         return False
     cur_est = max(0, int(nums[0]))
     if not _probe_table_rows_at_least(conn, "files_fts_data", 10):
+        # Update + ANALYZE sqlite_master reloads the current connection's cached
+        # row estimate immediately before deleting the poisoned stat1 entry.
+        conn.execute(
+            "UPDATE sqlite_stat1 SET stat = '10000' WHERE tbl = 'files_fts_data'"
+        )
+        conn.execute("ANALYZE sqlite_master")
         conn.execute("DELETE FROM sqlite_stat1 WHERE tbl = 'files_fts_data'")
         conn.commit()
         return True
@@ -804,9 +812,9 @@ def is_sqlite_stat1_truncated(conn: sqlite3.Connection) -> bool:
             else:
                 eff_roots = all_roots
             expected_avg = eff_total / eff_roots
-            # Untruncated ANALYZE mathematically satisfies per_root_est >= total_est / K >= total_est / all_roots.
-            # Any >15% shortfall (such as PRAGMA optimize writing '3000 2001' or '75000 2001',
-            # or legacy analysis_limit=1000 writing '1140000 1001') indicates truncation/staleness.
+            # Untruncated ANALYZE guarantees per_root_est >= total_est / K >= total_est / roots.
+            # Any >15% shortfall (e.g. '3000 2001', '75000 2001', or legacy '1140000 1001')
+            # indicates truncation or staleness.
             if eff_total >= MIN_FILES_FOR_ANALYZE and per_root_est < expected_avg * 0.85:
                 return True
 

@@ -2067,27 +2067,41 @@ class LibraryStore:
         batch_size: int = 500,
     ):
         conn = self._conn()
-        root_rows = conn.execute("SELECT id, path, is_online FROM roots").fetchall()
-        root_info: dict[int, tuple[str, bool]] = {
-            int(r["id"]): (str(r["path"]), bool(r["is_online"])) for r in root_rows
-        }
-        if not root_info:
-            return
-        if root_id is not None:
-            rinfo = root_info.get(int(root_id))
-            if rinfo is None or (online_only and not rinfo[1]):
-                return
-            online_root_ids: list[int] | None = None
-        elif online_only:
-            online_ids = [rid for rid, (_, is_on) in root_info.items() if is_on]
-            if not online_ids:
-                return
-            online_root_ids = online_ids if len(online_ids) < len(root_info) else None
-        else:
-            online_root_ids = None
-
         last_id = 0
         while True:
+            root_rows = conn.execute(
+                "SELECT id, path, is_online, file_count FROM roots"
+            ).fetchall()
+            root_info: dict[int, tuple[str, bool, int]] = {
+                int(r["id"]): (
+                    str(r["path"]),
+                    bool(r["is_online"]),
+                    int(r["file_count"] or 0),
+                )
+                for r in root_rows
+            }
+            if not root_info:
+                return
+            if root_id is not None:
+                rinfo = root_info.get(int(root_id))
+                if rinfo is None or not rinfo[0] or (online_only and not rinfo[1]):
+                    return
+                small_single_root = 0 < rinfo[2] <= 5_000
+                online_root_ids: list[int] | None = None
+            elif online_only:
+                online_ids = [
+                    rid for rid, (rpath, is_on, _) in root_info.items() if rpath and is_on
+                ]
+                if not online_ids:
+                    return
+                online_root_ids = (
+                    online_ids if len(online_ids) < len(root_info) else None
+                )
+                small_single_root = False
+            else:
+                online_root_ids = None
+                small_single_root = False
+
             where = ["f.id > ?"]
             params: list[Any] = [last_id]
             if online_only:
@@ -2098,9 +2112,12 @@ class LibraryStore:
                     params.append(int(root_id))
                     where.append("f.rel_path >= ? AND f.rel_path < ?")
                     params.extend([f"{folder_rel_path}/", f"{folder_rel_path}0"])
+                elif small_single_root:
+                    where.append("f.root_id = ?")
+                    params.append(int(root_id))
                 else:
-                    # Unary ``+`` disables ``idx_files_root_folder`` so SQLite streams
-                    # linearly along ``INTEGER PRIMARY KEY (f.id > ?)`` with zero temp sort.
+                    # Unary ``+`` disables ``idx_files_root_folder`` on large roots so SQLite
+                    # streams linearly along ``INTEGER PRIMARY KEY (f.id > ?)``.
                     where.append("+f.root_id = ?")
                     params.append(int(root_id))
             elif online_root_ids is not None:
@@ -2108,16 +2125,26 @@ class LibraryStore:
                 where.append(f"+f.root_id IN ({ph})")
                 params.extend(online_root_ids)
 
-            sql = f"SELECT f.* FROM files f WHERE {' AND '.join(where)} ORDER BY f.id ASC LIMIT ?"
+            sql = (
+                f"SELECT f.* FROM files f WHERE {' AND '.join(where)} "
+                "ORDER BY f.id ASC LIMIT ?"
+            )
             rows = conn.execute(sql, [*params, int(batch_size)]).fetchall()
             if not rows:
                 break
+            last_id = int(rows[-1]["id"])
             batch: list[FileRecord] = []
             for r in rows:
                 rid = int(r["root_id"])
-                rpath, ronline = root_info.get(rid, ("", False))
+                rinfo_row = root_info.get(rid)
+                if rinfo_row is None or not rinfo_row[0]:
+                    continue
+                rpath, ronline, _rcnt = rinfo_row
+                if online_only and not ronline:
+                    continue
                 batch.append(_row_to_file(r, root_path=rpath, root_online=ronline))
-            last_id = batch[-1].id
+            if not batch:
+                continue
             yield batch
 
     def get_metadata_fields(self, file_id: int) -> list[tuple[str, str, str]]:

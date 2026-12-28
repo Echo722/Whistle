@@ -833,7 +833,8 @@ def test_minor_delta_analyze_threshold_error_classification_and_dialog_mutex(
                 "INSERT INTO files(root_id, folder_id, rel_path, filename, ext, size_bytes, "
                 "mtime_ns, duration_sec, sample_rate, channels, bit_depth, package, description, "
                 "embedded_text, bext_json, ixml_json, is_available, indexed_at) "
-                "VALUES (?, NULL, ?, ?, 'wav', 100, 1, 1.0, 48000, 1, 16, '', ?, ?, '{}', '{}', 1, 1.0)",
+                "VALUES (?, NULL, ?, ?, 'wav', 100, 1, 1.0, 48000, 1, 16, "
+                "'', ?, ?, '{}', '{}', 1, 1.0)",
                 [
                     (
                         root.id,
@@ -1002,3 +1003,439 @@ def test_first_small_scan_3000_files_gets_untruncated_stats_and_retry_lifecycle_
     finally:
         win.close()
         app.processEvents()
+
+
+def test_case_only_rename_retry_preserves_id_favorites_dirty_and_single_root_load(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import audiosearch.library.scanner as scanner_mod
+
+    if os.name != "nt":
+        pytest.skip("Windows case-insensitive filesystem behavior")
+
+    sfx_dir = tmp_path / "case_root"
+    orig = _write_wav(sfx_dir / "Kick.wav", bext_description="OrigKick")
+    db_path = tmp_path / "case_retry.sqlite3"
+    store = LibraryStore(db_path)
+    try:
+        root = store.add_root(sfx_dir)
+        scanner = LibraryScanner(db_path)
+        assert scanner.scan_root(root.id).added == 1
+        rec = store.get_file(1)
+        assert rec is not None and rec.rel_path == "Kick.wav"
+        orig_id = rec.id
+        store.set_favorites([orig_id], True)
+        store.update_file_metadata(orig_id, {"description": "Keep dirty kick"})
+        col = store.create_collection("FavKicks")
+        store.add_files_to_collection(col.id, [orig_id])
+
+        # Rename case-only and temporarily corrupt to empty file so scan_root records an error.
+        tmp_name = sfx_dir / "_tmp_kick.wav"
+        orig.rename(tmp_name)
+        lower_p = sfx_dir / "kick.wav"
+        tmp_name.rename(lower_p)
+        lower_p.write_bytes(b"")
+        assert scanner.scan_root(root.id).errors == 1
+
+        # Restore valid WAV and retry: single-file retry must do 0 full-root loads.
+        _write_wav(lower_p, bext_description="RestoredKick")
+        load_calls = {"n": 0}
+        real_load = scanner_mod._load_existing_files
+
+        def _count_load(conn, rid):
+            load_calls["n"] += 1
+            return real_load(conn, rid)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(scanner_mod, "_load_existing_files", _count_load)
+            rep = scanner.retry_scan_errors(root_id=root.id)
+        assert rep.recovered == 1
+        assert load_calls["n"] == 0
+
+        # Next full scan must keep original ID, favorite, dirty description, and collection.
+        rep2 = scanner.scan_root(root.id)
+        assert rep2.removed == 0
+        assert store.total_file_count() == 1
+        kept = store.get_file(orig_id)
+        assert kept is not None
+        assert kept.rel_path == "kick.wav"
+        assert kept.favorite is True
+        assert kept.is_dirty is True
+        assert store.get_canonical_metadata(orig_id)["description"] == (
+            "Keep dirty kick",
+            "user",
+            True,
+        )
+        col_ids = [
+            int(r[0])
+            for r in store._conn()
+            .execute(
+                "SELECT file_id FROM collection_files WHERE collection_id = ?",
+                (col.id,),
+            )
+            .fetchall()
+        ]
+        assert col_ids == [orig_id]
+
+        # Root with 20 broken files + 2 failed dirs loads full root index at most once.
+        err_dir = tmp_path / "cache_root"
+        for i in range(20):
+            bad_p = err_dir / f"empty_{i:02d}.wav"
+            bad_p.parent.mkdir(parents=True, exist_ok=True)
+            bad_p.write_bytes(b"")
+        _write_wav(err_dir / "d1" / "ok1.wav")
+        _write_wav(err_dir / "d2" / "ok2.wav")
+        root2 = store.add_root(err_dir)
+        real_scandir = scanner_mod.safe_scandir
+        block = {"on": True}
+
+        def _block_dirs(p):
+            if block["on"] and Path(p).name in ("d1", "d2"):
+                raise PermissionError("denied")
+            return real_scandir(p)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(scanner_mod, "safe_scandir", _block_dirs)
+            assert scanner.scan_root(root2.id).errors == 22
+        block["on"] = False
+        load_calls["n"] = 0
+        with monkeypatch.context() as mp:
+            mp.setattr(scanner_mod, "_load_existing_files", _count_load)
+            scanner.retry_scan_errors(root_id=root2.id)
+        assert load_calls["n"] <= 1
+    finally:
+        store.close()
+
+
+def test_esc_reject_cancels_retry_and_relocated_root_never_corrupted_by_stale_worker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import gc
+
+    import audiosearch.library.scanner as scanner_mod
+
+    old_root = tmp_path / "old_root"
+    new_root = tmp_path / "new_root"
+    old_wav = old_root / "a.wav"
+    old_root.mkdir()
+    old_wav.write_bytes(b"")
+    _write_wav(new_root / "a.wav", bext_description="NEW_DESC")
+
+    db_path = tmp_path / "relocate_guard.sqlite3"
+    store = LibraryStore(db_path)
+    try:
+        root = store.add_root(old_root)
+        scanner = LibraryScanner(db_path)
+        assert scanner.scan_root(root.id).errors == 1
+        _write_wav(old_wav, bext_description="OLD_DESC")
+
+        entered = threading.Event()
+        release = threading.Event()
+        real_inspect = scanner_mod._inspect_audio_file_detailed
+
+        def _pause_inspect(*args, **kwargs):
+            res = real_inspect(*args, **kwargs)
+            entered.set()
+            release.wait(timeout=5.0)
+            return res
+
+        # 1. In-transaction root relocation guard blocks stale retry writes.
+        retry_holder: list[object] = []
+
+        def _run_retry() -> None:
+            retry_holder.append(scanner.retry_scan_errors(root_id=root.id))
+
+        with monkeypatch.context() as mp:
+            mp.setattr(scanner_mod, "_inspect_audio_file_detailed", _pause_inspect)
+            th = threading.Thread(target=_run_retry, daemon=True)
+            th.start()
+            assert entered.wait(timeout=5.0)
+            store.relocate_root(root.id, new_root)
+            scanner_new = LibraryScanner(db_path)
+            scanner_new.scan_root(root.id)
+            release.set()
+            th.join(timeout=5.0)
+        row = (
+            store._conn()
+            .execute(
+                "SELECT description FROM files WHERE root_id = ? AND rel_path = 'a.wav'",
+                (root.id,),
+            )
+            .fetchone()
+        )
+        assert row is not None and str(row[0]) == "NEW_DESC"
+    finally:
+        store.close()
+
+    # 2. Esc/reject cancels running retry and open_scan_errors_dialog cleans up widgets.
+    pytest.importorskip("PySide6")
+    from PySide6.QtCore import QEvent
+    from PySide6.QtWidgets import QApplication
+
+    from audiosearch.browser.main_window import BrowserWindow
+    from audiosearch.browser.scan_errors_dialog import ScanErrorsDialog
+
+    app = QApplication.instance() or QApplication([])
+    assert app is not None
+
+    esc_root = tmp_path / "esc_root"
+    esc_wav = esc_root / "x.wav"
+    esc_root.mkdir()
+    esc_wav.write_bytes(b"")
+    esc_db = tmp_path / "esc.sqlite3"
+    esc_store = LibraryStore(esc_db)
+    er = esc_store.add_root(esc_root)
+    esc_store.close()
+    assert LibraryScanner(esc_db).scan_root(er.id).errors == 1
+    _write_wav(esc_wav, bext_description="ESC")
+
+    win = BrowserWindow(db_path=esc_db, enable_agent_ipc=False)
+    try:
+        cancel_seen = threading.Event()
+        entered2 = threading.Event()
+        dlg = ScanErrorsDialog(win.store, parent=win)
+        active_sc: list[LibraryScanner] = []
+
+        def _slow_inspect(*args, **kwargs):
+            entered2.set()
+            sc = active_sc[0] if active_sc else None
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                if sc is not None and sc._cancel.is_set():
+                    cancel_seen.set()
+                    break
+                time.sleep(0.02)
+            return None, ("inspect_audio", "unknown", "cancelled", "cancelled")
+
+        with monkeypatch.context() as mp:
+            mp.setattr(scanner_mod, "_inspect_audio_file_detailed", _slow_inspect)
+            dlg._on_retry_all()
+            assert dlg._retry_scanner is not None
+            active_sc.append(dlg._retry_scanner)
+            assert entered2.wait(timeout=3.0)
+            dlg.reject()
+            assert cancel_seen.is_set() is True
+        dlg.deleteLater()
+        app.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        gc.collect()
+
+        with monkeypatch.context() as mp:
+            mp.setattr(ScanErrorsDialog, "exec", lambda _self: 0)
+            win.open_scan_errors_dialog()
+            win.open_scan_errors_dialog()
+        app.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        gc.collect()
+        assert win.findChildren(ScanErrorsDialog) == []
+    finally:
+        win.close()
+        app.processEvents()
+
+
+def test_live_roots_large_ids_perm_preserve_batch500_video_temp_and_stat1_reload(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import audiosearch.library.scanner as scanner_mod
+    from audiosearch.audioio.video import VideoProbeInfo
+    from audiosearch.library.schema import (
+        VIDEO_PROBE_VERSION,
+        has_files_stat1,
+        repair_fts_stat1_if_poisoned,
+    )
+
+    # P2-4: iter_files_for_indexing refreshes roots each batch & skips offline/empty root_path.
+    r1_dir = tmp_path / "r1"
+    r2_dir = tmp_path / "r2"
+    _write_wav(r1_dir / "one.wav")
+    _write_wav(r1_dir / "one_b.wav")
+    _write_wav(r2_dir / "two.wav")
+    db_iter = tmp_path / "iter_live.sqlite3"
+    s_iter = LibraryStore(db_iter)
+    try:
+        r1 = s_iter.add_root(r1_dir)
+        LibraryScanner(db_iter).scan_root(r1.id)
+        it = s_iter.iter_files_for_indexing(online_only=True, batch_size=1)
+        b1 = next(it)
+        assert len(b1) == 1 and b1[0].root_path
+        r2 = s_iter.add_root(r2_dir)
+        LibraryScanner(db_iter).scan_root(r2.id)
+        s_iter._conn().execute("UPDATE roots SET is_online = 0 WHERE id = ?", (r1.id,))
+        s_iter._conn().commit()
+        rest = [rec for batch in it for rec in batch]
+        assert [rec.filename for rec in rest] == ["two.wav"]
+        assert all(rec.root_path and rec.is_available for rec in rest)
+    finally:
+        s_iter.close()
+
+    # P2-5: 35,005 IDs exceed SQLite's 32,766 bind-variable limit without failing.
+    sc_iter = LibraryScanner(db_iter)
+    big_rep = sc_iter.retry_scan_errors(error_ids=list(range(1, 35_006)))
+    assert big_rep.attempted == 0
+
+    # P2-6 & P2-7 & P2-8 & P2-9: permission preservation, batch<=500 + files stat1,
+    # video reprobe, and .audiosearch_tmp_ skip.
+    mix_dir = tmp_path / "mix_root"
+    sub_prot = mix_dir / "sub_prot"
+    sub_prot.mkdir(parents=True)
+    (sub_prot / "bad.wav").write_bytes(b"")
+    big_dir = mix_dir / "big_dir"
+    wav_bytes = _build_wav_bytes(nframes=16)
+    big_dir.mkdir()
+    for i in range(600):
+        (big_dir / f"t_{i:04d}.wav").write_bytes(wav_bytes)
+    vsub = mix_dir / "vsub"
+    vsub.mkdir()
+    (vsub / "clip.mp4").write_bytes(b"fake_mp4")
+    _write_wav(mix_dir / ".audiosearch_tmp_deadbeef12_keep.wav")
+
+    db_mix = tmp_path / "mix.sqlite3"
+    s_mix = LibraryStore(db_mix)
+    try:
+        rm = s_mix.add_root(mix_dir)
+        sc_mix = LibraryScanner(db_mix, include_videos=True)
+        probe_calls = {"n": 0}
+
+        def _fake_probe(_p):
+            probe_calls["n"] += 1
+            return VideoProbeInfo(
+                duration_sec=1.0,
+                width=320,
+                height=240,
+                fps=30.0,
+                video_codec="h264",
+                has_audio=True,
+                audio_sample_rate=48000,
+                audio_channels=2,
+                audio_codec="aac",
+                title="",
+                comment="",
+                tags={},
+            )
+
+        real_scandir = scanner_mod.safe_scandir
+        block_dirs: set[str] = {"big_dir"}
+
+        def _guarded_sd(p):
+            if Path(p).name in block_dirs:
+                raise PermissionError("Access denied")
+            return real_scandir(p)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(scanner_mod, "probe_video", _fake_probe)
+            mp.setattr(scanner_mod, "safe_scandir", _guarded_sd)
+            rep_m1 = sc_mix.scan_root(rm.id)
+        assert rep_m1.status == "completed"
+        # .audiosearch_tmp_* ignored; only clip.mp4 indexed.
+        assert s_mix.total_file_count() == 1
+        errs_m1 = {e.rel_path: e for e in s_mix.list_scan_errors(root_id=rm.id)}
+        assert "sub_prot/bad.wav" in errs_m1
+        assert "big_dir" in errs_m1
+
+        # Ignore sub_prot/bad.wav, fail sub_prot on rescan -> ignored error row survives.
+        bad_err_id = errs_m1["sub_prot/bad.wav"].id
+        s_mix.set_scan_errors_ignored([bad_err_id], True)
+        block_dirs.add("sub_prot")
+        with monkeypatch.context() as mp:
+            mp.setattr(scanner_mod, "probe_video", _fake_probe)
+            mp.setattr(scanner_mod, "safe_scandir", _guarded_sd)
+            sc_mix.scan_root(rm.id)
+        kept_ign = s_mix.list_scan_errors(root_id=rm.id, ignored_only=True)
+        assert [(e.id, e.rel_path) for e in kept_ign] == [(bad_err_id, "sub_prot/bad.wav")]
+
+        # Retrying sub_prot/bad.wav while sub_prot raises PermissionError must NOT delete it.
+        with monkeypatch.context() as mp:
+            mp.setattr(scanner_mod, "safe_scandir", _guarded_sd)
+            perm_rep = sc_mix.retry_scan_errors(error_ids=[bad_err_id])
+        assert perm_rep.cleaned == 0
+        assert perm_rep.still_failed == 1
+        assert s_mix.scan_error_count(root_id=rm.id, include_ignored=True) == 3
+
+        # Unblock big_dir and verify batch size <= 500 and files stat1 populated after retry.
+        block_dirs.clear()
+        batch_sizes: list[int] = []
+        real_flush_tx = scanner_mod._flush_batch_in_tx
+
+        def _spy_flush(conn, rows):
+            batch_sizes.append(len(rows))
+            return real_flush_tx(conn, rows)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(scanner_mod, "_flush_batch_in_tx", _spy_flush)
+            big_retry = sc_mix.retry_scan_errors(error_ids=[errs_m1["big_dir"].id])
+        assert big_retry.recovered == 1
+        assert max(batch_sizes) <= 500
+        assert has_files_stat1(s_mix._conn()) is True
+
+        # Downgrade clip.mp4 to probe_version=0 inside a failed vsub -> retry re-probes it.
+        conn_m = s_mix._conn()
+        conn_m.execute(
+            "UPDATE files SET probe_version = 0, sample_rate = 0 WHERE rel_path = 'vsub/clip.mp4'"
+        )
+        conn_m.commit()
+        block_dirs.add("vsub")
+        with monkeypatch.context() as mp:
+            mp.setattr(scanner_mod, "safe_scandir", _guarded_sd)
+            sc_mix.scan_root(rm.id)
+        v_err = {
+            e.rel_path: e for e in s_mix.list_scan_errors(root_id=rm.id)
+        }["vsub"]
+        block_dirs.clear()
+        probe_calls["n"] = 0
+        with monkeypatch.context() as mp:
+            mp.setattr(scanner_mod, "probe_video", _fake_probe)
+            sc_mix.retry_scan_errors(error_ids=[v_err.id])
+        assert probe_calls["n"] == 1
+        v_row = conn_m.execute(
+            "SELECT probe_version, sample_rate FROM files WHERE rel_path = 'vsub/clip.mp4'"
+        ).fetchone()
+        assert v_row is not None and int(v_row[0]) == VIDEO_PROBE_VERSION
+        assert int(v_row[1]) == 48000
+    finally:
+        s_mix.close()
+
+    # Section 4 P3: empty DB repair reloads plan on the SAME connection immediately.
+    db_same = tmp_path / "same_conn.sqlite3"
+    s_same = LibraryStore(db_same)
+    try:
+        c_same = s_same._conn()
+        c_same.execute("ANALYZE")
+        c_same.commit()
+        assert "SCAN files_fts_data" in _fts_range_delete_plan(c_same)
+        assert repair_fts_stat1_if_poisoned(c_same) is True
+        plan_now = " | ".join(
+            str(r[3])
+            for r in c_same.execute(
+                "EXPLAIN QUERY PLAN DELETE FROM files_fts_data "
+                "WHERE id >= ? AND id <= ? /* reloaded */",
+                (10, 20),
+            ).fetchall()
+        )
+        assert "USING INTEGER PRIMARY KEY" in plan_now
+    finally:
+        s_same.close()
+
+    # Section 4 P2: when all errors are ignored, ScanErrorsDialog auto-opens on __ignored__.
+    pytest.importorskip("PySide6")
+    from PySide6.QtWidgets import QApplication
+
+    from audiosearch.browser.scan_errors_dialog import ScanErrorsDialog
+
+    app = QApplication.instance() or QApplication([])
+    assert app is not None
+    db_ign = tmp_path / "only_ign.sqlite3"
+    s_ign = LibraryStore(db_ign)
+    try:
+        ri_dir = tmp_path / "only_ign_dir"
+        ri_dir.mkdir()
+        (ri_dir / "only_bad.wav").write_bytes(b"")
+        ri = s_ign.add_root(ri_dir)
+        LibraryScanner(db_ign).scan_root(ri.id)
+        e_list = s_ign.list_scan_errors(root_id=ri.id)
+        s_ign.set_scan_errors_ignored([e_list[0].id], True)
+        dlg = ScanErrorsDialog(s_ign, initial_root_id=ri.id)
+        try:
+            assert dlg._active_filter_key == "__ignored__"
+            assert dlg.table.rowCount() == 1
+        finally:
+            dlg.close()
+    finally:
+        s_ign.close()

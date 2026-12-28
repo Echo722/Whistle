@@ -1457,6 +1457,7 @@ class _ScanSignals(QObject):
     progress = Signal(object, int)  # (ScanProgress, run_token)
     done = Signal(object, int)  # (ScanReport, run_token)
     failed = Signal(str, int)  # (error_message, run_token)
+    retrySettled = Signal(object)  # RetryErrorsReport
 
 
 class _AiSearchSignals(QObject):
@@ -1836,6 +1837,7 @@ class BrowserWindow(QMainWindow):
         self._scan_signals.progress.connect(self._on_scan_progress)
         self._scan_signals.done.connect(self._on_scan_done)
         self._scan_signals.failed.connect(self._on_scan_failed)
+        self._scan_signals.retrySettled.connect(self._on_async_retry_settled)
 
         self.thumbnail_manager = ThumbnailManager(self.store, parent=self)
         self._query_gen = 0
@@ -5271,24 +5273,38 @@ class BrowserWindow(QMainWindow):
 
     def _cancel_scan_for_root(self, root_id: int) -> bool:
         th = self._scan_thread
-        if th is None or not th.is_alive():
-            return True
-        if self._scan_root_id is not None and self._scan_root_id != int(root_id):
-            return True
-        self._scan_run_token += 1
-        if self._scanner is not None:
-            self._scanner.cancel()
-        th.join(timeout=2.0)
-        if th.is_alive():
-            QMessageBox.warning(
-                self,
-                "正在扫描该目录",
-                "该根目录的后台扫描正在停止，请稍候再执行移除或重定位操作。",
-            )
-            return False
-        self.scan_pause_btn.setVisible(False)
-        self.scan_label.setText("扫描已取消")
-        self._scan_root_id = None
+        if (
+            th is not None
+            and th.is_alive()
+            and (self._scan_root_id is None or self._scan_root_id == int(root_id))
+        ):
+            self._scan_run_token += 1
+            if self._scanner is not None:
+                self._scanner.cancel()
+            th.join(timeout=2.0)
+            if th.is_alive():
+                QMessageBox.warning(
+                    self,
+                    "正在扫描该目录",
+                    "该根目录的后台扫描正在停止，请稍候再执行移除或重定位操作。",
+                )
+                return False
+            self.scan_pause_btn.setVisible(False)
+            self.scan_label.setText("扫描已取消")
+            self._scan_root_id = None
+        rth = self._error_retry_thread
+        if rth is not None and rth.is_alive():
+            rsc = self._error_retry_scanner
+            if rsc is not None:
+                rsc.cancel()
+            rth.join(timeout=2.0)
+            if rth.is_alive():
+                QMessageBox.warning(
+                    self,
+                    "正在处理扫描异常",
+                    "后台扫描异常重试正在停止，请稍候再执行移除或重定位操作。",
+                )
+                return False
         return True
 
     def _prune_history_for_root(self, root_id: int) -> None:
@@ -5518,6 +5534,24 @@ class BrowserWindow(QMainWindow):
             self._error_retry_thread = None
             self._error_retry_scanner = None
 
+    def _emit_async_retry_settled(self, report: Any) -> None:
+        if self._closing_event.is_set():
+            return
+        try:
+            self._scan_signals.retrySettled.emit(report)
+        except RuntimeError:
+            pass
+
+    @Slot(object)
+    def _on_async_retry_settled(self, report: Any) -> None:
+        if self._closing:
+            return
+        files_idx = int(getattr(report, "files_indexed", 0) or 0)
+        payload: bool | int = (
+            files_idx if files_idx > 0 else bool(getattr(report, "recovered", 0) > 0)
+        )
+        self._on_scan_errors_changed(payload)
+
     def open_scan_errors_dialog(self, *, root_id: int | None = None) -> None:
         if self._closing:
             return
@@ -5542,16 +5576,24 @@ class BrowserWindow(QMainWindow):
             on_changed=self._on_scan_errors_changed,
             is_scan_busy=_is_busy,
             on_retry_lifecycle=self._set_error_retry_task,
+            on_async_settled=self._emit_async_retry_settled,
             parent=self,
         )
         dlg_ref.append(dlg)
-        dlg.exec()
+        try:
+            dlg.exec()
+        finally:
+            dlg.deleteLater()
 
-    def _on_scan_errors_changed(self, recovered_files: bool) -> None:
+    def _on_scan_errors_changed(self, recovered_files: bool | int) -> None:
         if self._closing:
             return
         self._refresh_scan_error_badge()
         if recovered_files:
+            changed_n = (
+                1 if isinstance(recovered_files, bool) else max(1, int(recovered_files))
+            )
+            self._db_worker.enqueue_analyze(force=False, changed_rows=changed_n)
             self.store.bump_index_version()
             self.table_model.invalidate_id_cache()
             self.folder_tree.reload(
@@ -7778,6 +7820,7 @@ class BrowserWindow(QMainWindow):
             online_thread,
             db_thread,
             self._scan_thread,
+            self._error_retry_thread,
             self._dup_thread,
             self._ai_index_thread,
             self._ai_prune_thread,
