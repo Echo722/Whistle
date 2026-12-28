@@ -11,7 +11,8 @@ import sys
 import threading
 import time
 from collections import deque
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -34,13 +35,18 @@ from audiosearch.library.metadata_fields import EDITABLE_FIELD_KEYS, FIELD_SPEC_
 from audiosearch.library.natural_sort import natural_path_sort_key_with_leaf, natural_sort_key
 from audiosearch.library.schema import (
     FTS_STAT1_POISON_THRESHOLD,
+    MIN_FILES_FOR_ANALYZE,
     VIDEO_PROBE_VERSION,
+    _probe_table_rows_at_least,
     ensure_schema,
     fts_stat1_row_estimate,
+    has_files_stat1,
+    is_sqlite_stat1_truncated,
     open_connection,
     refresh_fts_stats,
     repair_fts_stat1_if_poisoned,
 )
+from audiosearch.library.search_syntax import _escape_like
 from audiosearch.library.store import safe_path_exists
 
 AUDIO_EXTENSIONS = frozenset({".wav", ".aif", ".aiff", ".flac", ".ogg", ".mp3", ".opus"})
@@ -68,6 +74,73 @@ def _next_fts_analyze_target(written: int, *, fts_stat_est: int = 0) -> int:
 
 def _is_case_insensitive_fs() -> bool:
     return os.name == "nt"
+
+
+def _is_ignored_temp_name(name: str) -> bool:
+    return name.startswith("._") or name.startswith(".audiosearch_tmp_")
+
+
+def _is_missing_path_error(exc: OSError) -> bool:
+    return (
+        isinstance(exc, FileNotFoundError)
+        or getattr(exc, "errno", None) in (errno.ENOENT, errno.ENOTDIR)
+        or getattr(exc, "winerror", None) in (2, 3, 267)
+    )
+
+
+def _safe_var_chunk_size(conn: sqlite3.Connection, default: int = 500) -> int:
+    try:
+        lim = int(conn.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER))
+        if lim > 0:
+            return max(1, min(default, lim - 8))
+    except (AttributeError, sqlite3.Error, ValueError):
+        pass
+    return default
+
+
+@contextmanager
+def _write_tx_if_root_matches(
+    conn: sqlite3.Connection,
+    root_id: int,
+    expected_root_path: str,
+) -> Iterator[bool]:
+    """Acquire write lock and yield True iff ``roots.path`` still equals ``expected_root_path``."""
+    nested = conn.in_transaction
+    if nested:
+        conn.execute("SAVEPOINT retry_root_guard")
+    else:
+        conn.execute("BEGIN IMMEDIATE")
+    settled = False
+    try:
+        row = conn.execute(
+            "SELECT path FROM roots WHERE id = ?", (int(root_id),)
+        ).fetchone()
+        if row is None or str(row["path"]) != expected_root_path:
+            if nested:
+                conn.execute("ROLLBACK TO SAVEPOINT retry_root_guard")
+                conn.execute("RELEASE SAVEPOINT retry_root_guard")
+            else:
+                conn.rollback()
+            settled = True
+            yield False
+            return
+        yield True
+        if nested:
+            conn.execute("RELEASE SAVEPOINT retry_root_guard")
+        else:
+            conn.commit()
+        settled = True
+    except BaseException:
+        if not settled:
+            try:
+                if nested:
+                    conn.execute("ROLLBACK TO SAVEPOINT retry_root_guard")
+                    conn.execute("RELEASE SAVEPOINT retry_root_guard")
+                else:
+                    conn.rollback()
+            except sqlite3.Error:
+                pass
+        raise
 
 
 def _case_fold_1to1(text: str) -> str:
@@ -853,7 +926,7 @@ class LibraryScanner:
                     try:
                         if entry.is_symlink():
                             continue
-                        if entry.name.startswith("._"):
+                        if _is_ignored_temp_name(entry.name):
                             continue
                         if entry.is_dir(follow_symlinks=False):
                             if depth + 1 > MAX_SCAN_DEPTH:
@@ -1269,12 +1342,17 @@ class LibraryScanner:
                     if rp not in seen_rel_paths and not protection.is_file_protected(rp)
                 ]
                 if missing_ids:
-                    for i in range(0, len(missing_ids), 500):
-                        chunk = missing_ids[i : i + 500]
+                    step = _safe_var_chunk_size(conn)
+                    for i in range(0, len(missing_ids), step):
+                        chunk = missing_ids[i : i + step]
                         placeholders = ",".join("?" for _ in chunk)
                         conn.execute(f"DELETE FROM files WHERE id IN ({placeholders})", chunk)
                     removed = len(missing_ids)
-                stale_error_rels = existing_error_rels - current_error_rels
+                stale_error_rels = [
+                    rp
+                    for rp in (existing_error_rels - current_error_rels)
+                    if not protection.is_file_protected(rp)
+                ]
                 if stale_error_rels:
                     _delete_scan_errors_by_rels(conn, root_id, stale_error_rels)
             elif resolved_ok_rels:
@@ -1372,7 +1450,10 @@ class LibraryScanner:
         *,
         root_id: int | None = None,
         error_ids: list[int] | None = None,
+        error_code: str | None = None,
+        ignored_only: bool = False,
         include_ignored: bool = False,
+        search: str = "",
         on_progress: Callable[[int, int, str], None] | None = None,
     ) -> RetryErrorsReport:
         """Targetedly retry previously recorded scan errors without rescanning the full library."""
@@ -1381,28 +1462,61 @@ class LibraryScanner:
         conn = open_connection(self.db_path)
         try:
             ensure_schema(conn)
-            where: list[str] = []
-            params: list[object] = []
             if error_ids is not None:
                 ids = list(dict.fromkeys(int(x) for x in error_ids))
                 if not ids:
                     return RetryErrorsReport(0, 0, 0, 0, 0)
-                ph = ",".join("?" for _ in ids)
-                where.append(f"se.id IN ({ph})")
-                params.extend(ids)
+                conn.execute(
+                    "CREATE TEMP TABLE IF NOT EXISTS _retry_target_ids("
+                    "err_id INTEGER PRIMARY KEY)"
+                )
+                try:
+                    conn.execute("DELETE FROM temp._retry_target_ids")
+                    conn.executemany(
+                        "INSERT OR IGNORE INTO temp._retry_target_ids(err_id) VALUES (?)",
+                        [(i,) for i in ids],
+                    )
+                    rows = conn.execute(
+                        "SELECT se.*, r.path AS root_path, r.label AS root_label "
+                        "FROM scan_errors se "
+                        "JOIN temp._retry_target_ids t ON t.err_id = se.id "
+                        "JOIN roots r ON r.id = se.root_id "
+                        "ORDER BY se.root_id ASC, se.id ASC"
+                    ).fetchall()
+                finally:
+                    try:
+                        conn.execute("DROP TABLE IF EXISTS temp._retry_target_ids")
+                    except sqlite3.Error:
+                        pass
             else:
+                where: list[str] = []
+                params: list[object] = []
                 if root_id is not None:
                     where.append("se.root_id = ?")
                     params.append(int(root_id))
-                if not include_ignored:
+                if ignored_only:
+                    where.append("se.ignored = 1")
+                elif not include_ignored:
                     where.append("se.ignored = 0")
-            clause = f" WHERE {' AND '.join(where)}" if where else ""
-            rows = conn.execute(
-                "SELECT se.*, r.path AS root_path, r.label AS root_label "
-                "FROM scan_errors se JOIN roots r ON r.id = se.root_id"
-                f"{clause} ORDER BY se.root_id ASC, se.id ASC",
-                params,
-            ).fetchall()
+                if error_code:
+                    where.append("se.error_code = ?")
+                    params.append(str(error_code))
+                q = (search or "").strip()
+                if q:
+                    esc = f"%{_escape_like(q)}%"
+                    where.append(
+                        "(se.filename LIKE ? ESCAPE '\\' OR se.rel_path LIKE ? ESCAPE '\\' "
+                        "OR se.error_message LIKE ? ESCAPE '\\' "
+                        "OR se.raw_error LIKE ? ESCAPE '\\')"
+                    )
+                    params.extend([esc, esc, esc, esc])
+                clause = f" WHERE {' AND '.join(where)}" if where else ""
+                rows = conn.execute(
+                    "SELECT se.*, r.path AS root_path, r.label AS root_label "
+                    "FROM scan_errors se JOIN roots r ON r.id = se.root_id"
+                    f"{clause} ORDER BY se.root_id ASC, se.id ASC",
+                    params,
+                ).fetchall()
             if not rows:
                 return RetryErrorsReport(0, 0, 0, 0, 0)
 
@@ -1410,26 +1524,121 @@ class LibraryScanner:
             attempted = recovered = cleaned = still_failed = skipped_offline = 0
             files_indexed = 0
             affected_roots: set[int] = set()
+            relocated_roots: set[int] = set()
             roots_online_cache: dict[int, bool] = {}
-            folders_cache: dict[int, dict[str, int]] = {}
-            existing_files_cache: dict[
-                int, dict[str, tuple[int, int, int, int, int | None, int]]
-            ] = {}
+            root_expected_paths: dict[int, str] = {}
             allowed_exts = MEDIA_EXTENSIONS if self._include_videos else AUDIO_EXTENSIONS
             case_insensitive = _is_case_insensitive_fs()
+
+            # Single active root caches (rows are ordered by root_id ASC).
+            active_rid: int | None = None
+            folders_by_rel: dict[str, int] = {}
+            folder_parent_by_rel: dict[str, int | None] = {}
+            folders_loaded = False
+            folders_ci: _ParentScopedCaseIndex | None = None
+            full_existing_files: (
+                dict[str, tuple[int, int, int, int, int | None, int]] | None
+            ) = None
+            existing_ci: _ParentScopedCaseIndex | None = None
+            folder_files_cache: dict[
+                int | None, dict[str, tuple[int, int, int, int, int | None, int]]
+            ] = {}
+            dir_listing_cache: dict[
+                str, tuple[dict[str, os.DirEntry[str]], dict[str, list[str]], set[str]]
+            ] = {}
+            claimed_rels_by_folder: dict[int | None, set[str]] = {}
+
+            def _reset_root_caches(new_rid: int, exp_path: str) -> None:
+                nonlocal active_rid, folders_by_rel, folder_parent_by_rel
+                nonlocal folders_loaded, folders_ci, full_existing_files, existing_ci
+                active_rid = new_rid
+                root_expected_paths[new_rid] = exp_path
+                folders_by_rel = {}
+                folder_parent_by_rel = {}
+                folders_loaded = False
+                folders_ci = None
+                full_existing_files = None
+                existing_ci = None
+                folder_files_cache.clear()
+                dir_listing_cache.clear()
+                claimed_rels_by_folder.clear()
+
+            def _ensure_folders_loaded(rid_val: int) -> None:
+                nonlocal folders_by_rel, folder_parent_by_rel, folders_loaded
+                if not folders_loaded:
+                    folders_by_rel, folder_parent_by_rel = _load_existing_folders(
+                        conn, rid_val
+                    )
+                    folders_loaded = True
+
+            def _delete_error_guarded(
+                rid_val: int, exp_path: str, eid: int, extra_rel: str | None = None
+            ) -> bool:
+                with _write_tx_if_root_matches(conn, rid_val, exp_path) as ok:
+                    if not ok:
+                        return False
+                    conn.execute("DELETE FROM scan_errors WHERE id = ?", (eid,))
+                    if extra_rel is not None:
+                        conn.execute(
+                            "DELETE FROM scan_errors WHERE root_id = ? AND rel_path = ?",
+                            (rid_val, extra_rel),
+                        )
+                    return True
+
+            def _update_error_guarded(
+                rid_val: int,
+                exp_path: str,
+                eid: int,
+                *,
+                stage_val: str | None = None,
+                code_val: str,
+                msg_val: str,
+                raw_val: str,
+                size_val: int | None = None,
+                mtime_val: int | None = None,
+            ) -> bool:
+                sets = [
+                    "error_code = ?",
+                    "error_message = ?",
+                    "raw_error = ?",
+                    "retry_count = retry_count + 1",
+                    "last_seen_at = ?",
+                ]
+                args: list[object] = [code_val, msg_val, raw_val, time.time()]
+                if stage_val is not None:
+                    sets.insert(0, "stage = ?")
+                    args.insert(0, stage_val)
+                if size_val is not None and mtime_val is not None:
+                    sets.extend(["size_bytes = ?", "mtime_ns = ?"])
+                    args.extend([int(size_val), int(mtime_val)])
+                args.append(eid)
+                with _write_tx_if_root_matches(conn, rid_val, exp_path) as ok:
+                    if not ok:
+                        return False
+                    conn.execute(
+                        f"UPDATE scan_errors SET {', '.join(sets)} WHERE id = ?", args
+                    )
+                    return True
 
             for idx, r in enumerate(rows, start=1):
                 if self._cancel.is_set():
                     break
                 err_id = int(r["id"])
                 rid = int(r["root_id"])
-                root_path = Path(str(r["root_path"]))
+                expected_root_path = str(r["root_path"])
+                root_path = Path(expected_root_path)
                 root_label = str(r["root_label"])
                 rel_path = str(r["rel_path"] or "")
                 filename = str(r["filename"] or Path(rel_path).name or root_label)
                 entry_type = str(r["entry_type"] or "file")
                 if on_progress is not None:
                     on_progress(idx, total, filename)
+
+                if rid != active_rid:
+                    _reset_root_caches(rid, expected_root_path)
+                if rid in relocated_roots:
+                    skipped_offline += 1
+                    continue
 
                 is_on = roots_online_cache.get(rid)
                 if is_on is None:
@@ -1440,46 +1649,96 @@ class LibraryScanner:
                     continue
 
                 attempted += 1
-                target_path = root_path / Path(rel_path) if rel_path else root_path
-
-                if not safe_path_exists(target_path):
+                res_kind, actual_rel, actual_name, matched_entry, sib_rels, io_exc = (
+                    _resolve_disk_target(
+                        root_path,
+                        rel_path,
+                        dir_listing_cache,
+                        case_insensitive=case_insensitive,
+                    )
+                )
+                if res_kind == "missing":
                     if not _safe_is_dir(root_path):
                         roots_online_cache[rid] = False
                         skipped_offline += 1
                         attempted -= 1
                         continue
-                    with conn:
-                        conn.execute("DELETE FROM scan_errors WHERE id = ?", (err_id,))
+                    if not _delete_error_guarded(rid, expected_root_path, err_id):
+                        relocated_roots.add(rid)
+                        attempted -= 1
+                        continue
                     cleaned += 1
                     continue
 
-                if rid not in folders_cache:
-                    folders_cache[rid] = _load_existing_folders(conn, rid)[0]
-                folders_by_rel = folders_cache[rid]
-                existing_files = existing_files_cache.setdefault(
-                    rid, _load_existing_files(conn, rid)
+                if res_kind == "io_error":
+                    if not _safe_is_dir(root_path):
+                        roots_online_cache[rid] = False
+                        skipped_offline += 1
+                        attempted -= 1
+                        continue
+                    err_stage = "scandir" if entry_type == "dir" else "stat"
+                    exc_obj = io_exc if io_exc is not None else OSError("I/O error")
+                    fail_path = (
+                        root_path / Path(actual_rel) if actual_rel else root_path
+                    )
+                    code, msg, raw_err = _classify_scan_exception(
+                        exc_obj, stage=err_stage, path=fail_path
+                    )
+                    if not _update_error_guarded(
+                        rid,
+                        expected_root_path,
+                        err_id,
+                        stage_val=err_stage,
+                        code_val=code,
+                        msg_val=msg,
+                        raw_val=raw_err,
+                    ):
+                        relocated_roots.add(rid)
+                        attempted -= 1
+                        continue
+                    still_failed += 1
+                    continue
+
+                actual_target_path = (
+                    Path(strip_extended_prefix(matched_entry.path))
+                    if matched_entry is not None
+                    else (root_path / Path(actual_rel) if actual_rel else root_path)
                 )
 
+                if _is_ignored_temp_name(actual_name):
+                    if not _delete_error_guarded(rid, expected_root_path, err_id):
+                        relocated_roots.add(rid)
+                        attempted -= 1
+                        continue
+                    cleaned += 1
+                    continue
+
                 if entry_type == "dir":
-                    depth_parts = [p for p in rel_path.split("/") if p]
+                    depth_parts = [p for p in actual_rel.split("/") if p]
                     if len(depth_parts) > MAX_SCAN_DEPTH:
-                        with conn:
-                            conn.execute(
-                                "UPDATE scan_errors SET stage = 'skip_dir', "
-                                "error_code = 'dir_skipped', error_message = ?, raw_error = ?, "
-                                "retry_count = retry_count + 1, last_seen_at = ? WHERE id = ?",
-                                (
-                                    f"超过最大扫描深度（{MAX_SCAN_DEPTH} 层），已跳过此目录",
-                                    f"depth={len(depth_parts)} > MAX_SCAN_DEPTH={MAX_SCAN_DEPTH}",
-                                    time.time(),
-                                    err_id,
-                                ),
-                            )
+                        ok_u = _update_error_guarded(
+                            rid,
+                            expected_root_path,
+                            err_id,
+                            stage_val="skip_dir",
+                            code_val="dir_skipped",
+                            msg_val=(
+                                f"超过最大扫描深度（{MAX_SCAN_DEPTH} 层），已跳过此目录"
+                            ),
+                            raw_val=(
+                                f"depth={len(depth_parts)} > "
+                                f"MAX_SCAN_DEPTH={MAX_SCAN_DEPTH}"
+                            ),
+                        )
+                        if not ok_u:
+                            relocated_roots.add(rid)
+                            attempted -= 1
+                            continue
                         still_failed += 1
                         continue
                     anc_reals, anc_inodes, is_loop, loop_target = (
                         _collect_ancestor_dir_identities(
-                            root_path, rel_path, case_insensitive=case_insensitive
+                            root_path, actual_rel, case_insensitive=case_insensitive
                         )
                     )
                     if is_loop:
@@ -1488,30 +1747,60 @@ class LibraryScanner:
                             if loop_target == "symlink"
                             else "检测到目录环路（符号链接/联接点循环引用），已跳过"
                         )
-                        with conn:
-                            conn.execute(
-                                "UPDATE scan_errors SET stage = 'skip_dir', "
-                                "error_code = 'dir_skipped', error_message = ?, raw_error = ?, "
-                                "retry_count = retry_count + 1, last_seen_at = ? WHERE id = ?",
-                                (msg, f"loop_target={loop_target}", time.time(), err_id),
-                            )
+                        ok_u = _update_error_guarded(
+                            rid,
+                            expected_root_path,
+                            err_id,
+                            stage_val="skip_dir",
+                            code_val="dir_skipped",
+                            msg_val=msg,
+                            raw_val=f"loop_target={loop_target}",
+                        )
+                        if not ok_u:
+                            relocated_roots.add(rid)
+                            attempted -= 1
+                            continue
                         still_failed += 1
                         continue
+
+                    _ensure_folders_loaded(rid)
+                    if full_existing_files is None:
+                        full_existing_files = _load_existing_files(conn, rid)
+                        if case_insensitive:
+                            existing_ci = _ParentScopedCaseIndex.build(
+                                full_existing_files, cancel_event=self._cancel
+                            )
+                            folders_ci = _ParentScopedCaseIndex.build(
+                                folders_by_rel, cancel_event=self._cancel
+                            )
+                    elif case_insensitive and folders_ci is None:
+                        folders_ci = _ParentScopedCaseIndex.build(
+                            folders_by_rel, cancel_event=self._cancel
+                        )
                     ok_dir, sub_added, sub_cancelled, sub_err = _retry_directory_subtree(
                         conn,
                         root_id=rid,
                         root_path=root_path,
+                        expected_root_path=expected_root_path,
                         root_label=root_label,
-                        dir_path=target_path,
-                        dir_rel=rel_path,
+                        dir_path=actual_target_path,
+                        dir_rel=actual_rel,
                         folders_by_rel=folders_by_rel,
-                        existing_files=existing_files,
+                        folder_parent_by_rel=folder_parent_by_rel,
+                        folders_ci=folders_ci,
+                        existing_files=full_existing_files,
+                        existing_ci=existing_ci,
+                        dir_listing_cache=dir_listing_cache,
                         allowed_exts=allowed_exts,
                         case_insensitive=case_insensitive,
                         init_anc_reals=anc_reals,
                         init_anc_inodes=anc_inodes,
                         cancel_event=self._cancel,
                     )
+                    if sub_err is not None and sub_err[0] == "__relocated__":
+                        relocated_roots.add(rid)
+                        attempted -= 1
+                        continue
                     if sub_added > 0:
                         files_indexed += sub_added
                         affected_roots.add(rid)
@@ -1519,8 +1808,13 @@ class LibraryScanner:
                         attempted -= 1
                         break
                     if ok_dir:
-                        with conn:
-                            conn.execute("DELETE FROM scan_errors WHERE id = ?", (err_id,))
+                        extra = actual_rel if actual_rel != rel_path else None
+                        if not _delete_error_guarded(
+                            rid, expected_root_path, err_id, extra_rel=extra
+                        ):
+                            relocated_roots.add(rid)
+                            attempted -= 1
+                            continue
                         recovered += 1
                     else:
                         code, msg, raw_err = sub_err or (
@@ -1528,26 +1822,41 @@ class LibraryScanner:
                             "目录仍无法读取",
                             "",
                         )
-                        with conn:
-                            conn.execute(
-                                "UPDATE scan_errors SET error_code = ?, error_message = ?, "
-                                "raw_error = ?, retry_count = retry_count + 1, last_seen_at = ? "
-                                "WHERE id = ?",
-                                (code, msg, raw_err, time.time(), err_id),
-                            )
+                        if not _update_error_guarded(
+                            rid,
+                            expected_root_path,
+                            err_id,
+                            code_val=code,
+                            msg_val=msg,
+                            raw_val=raw_err,
+                        ):
+                            relocated_roots.add(rid)
+                            attempted -= 1
+                            continue
                         still_failed += 1
                     continue
 
-                # File entry retry: drop entries whose extension is outside current scan scope
-                ext = (Path(filename).suffix or Path(rel_path).suffix).lower()
-                if ext not in allowed_exts:
-                    with conn:
-                        conn.execute("DELETE FROM scan_errors WHERE id = ?", (err_id,))
+                # File entry retry: skip symlinks and extensions outside current scan scope
+                ext = (Path(actual_name).suffix or Path(actual_rel).suffix).lower()
+                is_sym = False
+                if matched_entry is not None:
+                    try:
+                        is_sym = matched_entry.is_symlink()
+                    except OSError:
+                        is_sym = False
+                if is_sym or ext not in allowed_exts:
+                    if not _delete_error_guarded(rid, expected_root_path, err_id):
+                        relocated_roots.add(rid)
+                        attempted -= 1
+                        continue
                     cleaned += 1
                     continue
 
                 try:
-                    st = safe_stat(target_path, follow_symlinks=False)
+                    if matched_entry is not None:
+                        st = matched_entry.stat(follow_symlinks=False)
+                    else:
+                        st = safe_stat(actual_target_path, follow_symlinks=False)
                 except OSError as exc:
                     if not _safe_is_dir(root_path):
                         roots_online_cache[rid] = False
@@ -1555,47 +1864,194 @@ class LibraryScanner:
                         attempted -= 1
                         continue
                     code, msg, raw_err = _classify_scan_exception(
-                        exc, stage="stat", path=target_path
+                        exc, stage="stat", path=actual_target_path
                     )
-                    with conn:
-                        conn.execute(
-                            "UPDATE scan_errors SET stage = 'stat', error_code = ?, "
-                            "error_message = ?, raw_error = ?, retry_count = retry_count + 1, "
-                            "last_seen_at = ? WHERE id = ?",
-                            (code, msg, raw_err, time.time(), err_id),
-                        )
+                    if not _update_error_guarded(
+                        rid,
+                        expected_root_path,
+                        err_id,
+                        stage_val="stat",
+                        code_val=code,
+                        msg_val=msg,
+                        raw_val=raw_err,
+                    ):
+                        relocated_roots.add(rid)
+                        attempted -= 1
+                        continue
                     still_failed += 1
                     continue
 
-                parent_rel = Path(rel_path).parent.as_posix()
+                parent_rel = Path(actual_rel).parent.as_posix()
                 if parent_rel in ("", "."):
-                    folder_id = None
+                    folder_id: int | None = None
                 else:
-                    folder_id = _ensure_folder_chain(conn, rid, parent_rel, folders_by_rel)
+                    _ensure_folders_loaded(rid)
+                    with _write_tx_if_root_matches(
+                        conn, rid, expected_root_path
+                    ) as ok_f:
+                        if not ok_f:
+                            relocated_roots.add(rid)
+                            attempted -= 1
+                            continue
+                        folder_id = _ensure_folder_chain_in_tx(
+                            conn,
+                            rid,
+                            parent_rel,
+                            folders_by_rel,
+                            folder_parent_by_rel,
+                            dir_listing_cache=dir_listing_cache,
+                            existing_files=full_existing_files,
+                            folders_ci=folders_ci,
+                            existing_ci=existing_ci,
+                            folder_files_cache=folder_files_cache,
+                            case_insensitive=case_insensitive,
+                        )
 
-                prev = existing_files.get(rel_path)
+                if full_existing_files is not None:
+                    pool = full_existing_files
+                else:
+                    pool = folder_files_cache.get(folder_id)
+                    if pool is None:
+                        pool = _load_folder_files(conn, rid, folder_id)
+                        folder_files_cache[folder_id] = pool
+
+                claimed_rels = claimed_rels_by_folder.setdefault(folder_id, set())
+                prev = pool.get(actual_rel)
+                matched_old_rel: str | None = actual_rel if prev is not None else None
+                case_renamed = False
+                if prev is None and case_insensitive:
+                    parent_prefix = "" if parent_rel in ("", ".") else parent_rel
+                    if full_existing_files is not None and existing_ci is not None:
+                        cand_rel = existing_ci.pick_unique_candidate(
+                            parent_prefix,
+                            actual_name,
+                            actual_rel,
+                            full_existing_files,
+                            sib_rels,
+                            claimed_rels,
+                            expected_folder_id=folder_id,
+                            check_file_folder_id=True,
+                        )
+                    else:
+                        target_fold = _case_fold_1to1(actual_name)
+                        cands: list[str] = []
+                        for rp_k, info_k in pool.items():
+                            if (
+                                rp_k == actual_rel
+                                or rp_k in sib_rels
+                                or rp_k in claimed_rels
+                                or info_k[4] != folder_id
+                            ):
+                                continue
+                            _, _, leaf_k = rp_k.rpartition("/")
+                            if _case_fold_1to1(leaf_k) == target_fold:
+                                cands.append(rp_k)
+                        cand_rel = cands[0] if len(cands) == 1 else None
+                    if cand_rel is not None:
+                        prev = pool[cand_rel]
+                        matched_old_rel = cand_rel
+                        case_renamed = True
+                claimed_rels.add(actual_rel)
+                if matched_old_rel is not None:
+                    claimed_rels.add(matched_old_rel)
+
+                needs_video_reprobe = (
+                    prev is not None
+                    and ext in VIDEO_EXTENSIONS
+                    and prev[5] < VIDEO_PROBE_VERSION
+                )
+                if (
+                    prev is not None
+                    and prev[1] == st.st_size
+                    and prev[2] == st.st_mtime_ns
+                    and prev[3] == 1
+                    and prev[4] == folder_id
+                    and not needs_video_reprobe
+                ):
+                    extra = actual_rel if actual_rel != rel_path else None
+                    with _write_tx_if_root_matches(
+                        conn, rid, expected_root_path
+                    ) as ok_c:
+                        if not ok_c:
+                            relocated_roots.add(rid)
+                            attempted -= 1
+                            continue
+                        if case_renamed:
+                            _flush_case_renames_in_tx(
+                                conn,
+                                rid,
+                                [(prev[0], folder_id, actual_rel, actual_name)],
+                            )
+                        conn.execute(
+                            "DELETE FROM scan_errors WHERE id = ?", (err_id,)
+                        )
+                        if extra is not None:
+                            conn.execute(
+                                "DELETE FROM scan_errors "
+                                "WHERE root_id = ? AND rel_path = ?",
+                                (rid, extra),
+                            )
+                    if case_renamed and matched_old_rel is not None:
+                        pool.pop(matched_old_rel, None)
+                        pool[actual_rel] = prev
+                        if existing_ci is not None and pool is full_existing_files:
+                            existing_ci.move_many([(matched_old_rel, actual_rel)])
+                        files_indexed += 1
+                    recovered += 1
+                    affected_roots.add(rid)
+                    continue
+
                 record, err_detail = _inspect_audio_file_detailed(
-                    target_path,
+                    actual_target_path,
                     root_id=rid,
                     folder_id=folder_id,
-                    rel_path=rel_path,
+                    rel_path=actual_rel,
                     root_label=root_label,
                     size_bytes=st.st_size,
                     mtime_ns=st.st_mtime_ns,
                     existing_id=None if prev is None else prev[0],
+                    invalidate_waveform_cache=needs_video_reprobe,
                 )
                 if record is not None:
-                    _flush_batch(conn, [record])
-                    rec_id = record.existing_id
-                    if rec_id is None:
-                        id_row = conn.execute(
-                            "SELECT id FROM files WHERE root_id = ? AND rel_path = ?",
-                            (rid, rel_path),
-                        ).fetchone()
-                        if id_row is not None:
-                            rec_id = int(id_row["id"])
+                    extra = actual_rel if actual_rel != rel_path else None
+                    with _write_tx_if_root_matches(
+                        conn, rid, expected_root_path
+                    ) as ok_w:
+                        if not ok_w:
+                            relocated_roots.add(rid)
+                            attempted -= 1
+                            continue
+                        _flush_batch_in_tx(conn, [record])
+                        rec_id = record.existing_id
+                        if rec_id is None:
+                            id_row = conn.execute(
+                                "SELECT id FROM files WHERE root_id = ? AND rel_path = ?",
+                                (rid, actual_rel),
+                            ).fetchone()
+                            if id_row is not None:
+                                rec_id = int(id_row["id"])
+                        conn.execute(
+                            "DELETE FROM scan_errors WHERE id = ?", (err_id,)
+                        )
+                        if extra is not None:
+                            conn.execute(
+                                "DELETE FROM scan_errors "
+                                "WHERE root_id = ? AND rel_path = ?",
+                                (rid, extra),
+                            )
                     if rec_id is not None:
-                        existing_files[rel_path] = (
+                        if (
+                            case_renamed
+                            and matched_old_rel is not None
+                            and matched_old_rel != actual_rel
+                        ):
+                            pool.pop(matched_old_rel, None)
+                            if (
+                                existing_ci is not None
+                                and pool is full_existing_files
+                            ):
+                                existing_ci.move_many([(matched_old_rel, actual_rel)])
+                        pool[actual_rel] = (
                             rec_id,
                             int(record.size_bytes),
                             int(record.mtime_ns),
@@ -1603,8 +2059,6 @@ class LibraryScanner:
                             record.folder_id,
                             int(record.probe_version),
                         )
-                    with conn:
-                        conn.execute("DELETE FROM scan_errors WHERE id = ?", (err_id,))
                     recovered += 1
                     files_indexed += 1
                     affected_roots.add(rid)
@@ -1615,28 +2069,53 @@ class LibraryScanner:
                         "仍无法解析该文件",
                         "",
                     )
-                    with conn:
-                        conn.execute(
-                            "UPDATE scan_errors SET stage = ?, error_code = ?, "
-                            "error_message = ?, raw_error = ?, size_bytes = ?, mtime_ns = ?, "
-                            "retry_count = retry_count + 1, last_seen_at = ? WHERE id = ?",
-                            (
-                                stage_name,
-                                code,
-                                msg,
-                                raw_err,
-                                int(st.st_size),
-                                int(st.st_mtime_ns),
-                                time.time(),
-                                err_id,
-                            ),
-                        )
+                    if not _update_error_guarded(
+                        rid,
+                        expected_root_path,
+                        err_id,
+                        stage_val=stage_name,
+                        code_val=code,
+                        msg_val=msg,
+                        raw_val=raw_err,
+                        size_val=int(st.st_size),
+                        mtime_val=int(st.st_mtime_ns),
+                    ):
+                        relocated_roots.add(rid)
+                        attempted -= 1
+                        continue
                     still_failed += 1
 
             for rid in affected_roots:
-                _recompute_counts(conn, rid, prune_empty=False)
-            if files_indexed >= 500:
-                refresh_fts_stats(conn)
+                if rid in relocated_roots:
+                    continue
+                exp_p = root_expected_paths.get(rid)
+                if exp_p is None:
+                    continue
+                with _write_tx_if_root_matches(conn, rid, exp_p) as ok_rc:
+                    if ok_rc:
+                        _recompute_counts(conn, rid, prune_empty=False)
+            if files_indexed > 0:
+                if (
+                    fts_stat1_row_estimate(conn) < FTS_STAT1_POISON_THRESHOLD
+                    and files_indexed >= 500
+                ) or files_indexed >= 5_000:
+                    refresh_fts_stats(conn)
+                if _probe_table_rows_at_least(conn, "files", MIN_FILES_FOR_ANALYZE):
+                    est_row = conn.execute(
+                        "SELECT COALESCE(SUM(file_count), 0) FROM roots"
+                    ).fetchone()
+                    total_est = int(est_row[0] or 0) if est_row is not None else 0
+                    if (
+                        not has_files_stat1(conn)
+                        or is_sqlite_stat1_truncated(conn)
+                        or files_indexed >= max(5_000, total_est // 10)
+                    ):
+                        try:
+                            conn.execute("PRAGMA analysis_limit = 0")
+                        except sqlite3.Error:
+                            pass
+                        conn.execute("ANALYZE")
+                        conn.commit()
             conn.commit()
             return RetryErrorsReport(
                 attempted=attempted,
@@ -1718,54 +2197,151 @@ def _load_existing_scan_error_rels(conn: sqlite3.Connection, root_id: int) -> se
     return {str(r["rel_path"]) for r in rows}
 
 
+def _load_folder_files(
+    conn: sqlite3.Connection, root_id: int, folder_id: int | None
+) -> dict[str, tuple[int, int, int, int, int | None, int]]:
+    rows = conn.execute(
+        "SELECT id, rel_path, size_bytes, mtime_ns, is_available, folder_id, probe_version "
+        "FROM files WHERE root_id = ? AND folder_id IS ?",
+        (int(root_id), folder_id),
+    ).fetchall()
+    return {
+        str(r["rel_path"]): (
+            int(r["id"]),
+            int(r["size_bytes"]),
+            int(r["mtime_ns"]),
+            int(r["is_available"]),
+            None if r["folder_id"] is None else int(r["folder_id"]),
+            int(r["probe_version"] or 0),
+        )
+        for r in rows
+    }
+
+
+def _resolve_disk_target(
+    root_path: Path,
+    rel_path: str,
+    dir_listing_cache: dict[
+        str, tuple[dict[str, os.DirEntry[str]], dict[str, list[str]], set[str]]
+    ],
+    *,
+    case_insensitive: bool,
+) -> tuple[str, str, str, os.DirEntry[str] | None, set[str], OSError | None]:
+    """Resolve ``rel_path`` under ``root_path`` distinguishing missing vs I/O errors."""
+    clean_rel = rel_path.strip("/")
+    if not clean_rel:
+        try:
+            safe_stat(root_path, follow_symlinks=False)
+            return "found", "", root_path.name, None, set(), None
+        except OSError as exc:
+            kind = "missing" if _is_missing_path_error(exc) else "io_error"
+            return kind, "", root_path.name, None, set(), exc
+
+    parts = [p for p in clean_rel.split("/") if p]
+    cur_dir = root_path
+    cur_rel = ""
+    for idx_p, part in enumerate(parts):
+        cached = dir_listing_cache.get(cur_rel)
+        if cached is None:
+            try:
+                with safe_scandir(cur_dir) as it:
+                    entries = list(it)
+            except OSError as exc:
+                kind = "missing" if _is_missing_path_error(exc) else "io_error"
+                return kind, clean_rel, Path(clean_rel).name, None, set(), exc
+            by_exact: dict[str, os.DirEntry[str]] = {}
+            by_folded: dict[str, list[str]] = {}
+            rels: set[str] = set()
+            for e in entries:
+                by_exact[e.name] = e
+                by_folded.setdefault(_case_fold_1to1(e.name), []).append(e.name)
+                rels.add(f"{cur_rel}/{e.name}" if cur_rel else e.name)
+            cached = (by_exact, by_folded, rels)
+            dir_listing_cache[cur_rel] = cached
+
+        by_exact, by_folded, rels = cached
+        matched_entry: os.DirEntry[str] | None = by_exact.get(part)
+        if matched_entry is None and case_insensitive:
+            cands = by_folded.get(_case_fold_1to1(part), [])
+            if len(cands) == 1:
+                matched_entry = by_exact[cands[0]]
+        if matched_entry is None:
+            return "missing", clean_rel, Path(clean_rel).name, None, rels, None
+
+        next_rel = f"{cur_rel}/{matched_entry.name}" if cur_rel else matched_entry.name
+        if idx_p < len(parts) - 1:
+            try:
+                if matched_entry.is_symlink() or not matched_entry.is_dir(
+                    follow_symlinks=False
+                ):
+                    return "missing", clean_rel, Path(clean_rel).name, None, rels, None
+            except OSError as exc:
+                kind = "missing" if _is_missing_path_error(exc) else "io_error"
+                return kind, clean_rel, Path(clean_rel).name, None, rels, exc
+            cur_dir = Path(strip_extended_prefix(matched_entry.path))
+            cur_rel = next_rel
+        else:
+            return "found", next_rel, matched_entry.name, matched_entry, rels, None
+
+    return "missing", clean_rel, Path(clean_rel).name, None, set(), None
+
+
+def _flush_scan_errors_in_tx(
+    conn: sqlite3.Connection, errors_list: list[_PendingScanError]
+) -> None:
+    if not errors_list:
+        return
+    conn.executemany(
+        """
+        INSERT INTO scan_errors(
+            root_id, rel_path, filename, entry_type, stage, error_code,
+            error_message, raw_error, size_bytes, mtime_ns, retry_count,
+            ignored, first_seen_at, last_seen_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?)
+        ON CONFLICT(root_id, rel_path) DO UPDATE SET
+            filename = excluded.filename,
+            entry_type = excluded.entry_type,
+            stage = excluded.stage,
+            error_code = excluded.error_code,
+            error_message = excluded.error_message,
+            raw_error = excluded.raw_error,
+            size_bytes = excluded.size_bytes,
+            mtime_ns = excluded.mtime_ns,
+            ignored = CASE
+                WHEN scan_errors.ignored = 1
+                 AND (scan_errors.size_bytes != excluded.size_bytes
+                      OR scan_errors.mtime_ns != excluded.mtime_ns)
+                THEN 0
+                ELSE scan_errors.ignored
+            END,
+            last_seen_at = excluded.last_seen_at
+        """,
+        [
+            (
+                e.root_id,
+                e.rel_path,
+                e.filename,
+                e.entry_type,
+                e.stage,
+                e.error_code,
+                e.error_message,
+                e.raw_error,
+                e.size_bytes,
+                e.mtime_ns,
+                e.seen_at,
+                e.seen_at,
+            )
+            for e in errors_list
+        ],
+    )
+
+
 def _flush_scan_errors(conn: sqlite3.Connection, errors_list: list[_PendingScanError]) -> None:
     if not errors_list:
         return
     with conn:
-        conn.executemany(
-            """
-            INSERT INTO scan_errors(
-                root_id, rel_path, filename, entry_type, stage, error_code,
-                error_message, raw_error, size_bytes, mtime_ns, retry_count,
-                ignored, first_seen_at, last_seen_at
-            )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?)
-            ON CONFLICT(root_id, rel_path) DO UPDATE SET
-                filename = excluded.filename,
-                entry_type = excluded.entry_type,
-                stage = excluded.stage,
-                error_code = excluded.error_code,
-                error_message = excluded.error_message,
-                raw_error = excluded.raw_error,
-                size_bytes = excluded.size_bytes,
-                mtime_ns = excluded.mtime_ns,
-                ignored = CASE
-                    WHEN scan_errors.ignored = 1
-                     AND (scan_errors.size_bytes != excluded.size_bytes
-                          OR scan_errors.mtime_ns != excluded.mtime_ns)
-                    THEN 0
-                    ELSE scan_errors.ignored
-                END,
-                last_seen_at = excluded.last_seen_at
-            """,
-            [
-                (
-                    e.root_id,
-                    e.rel_path,
-                    e.filename,
-                    e.entry_type,
-                    e.stage,
-                    e.error_code,
-                    e.error_message,
-                    e.raw_error,
-                    e.size_bytes,
-                    e.mtime_ns,
-                    e.seen_at,
-                    e.seen_at,
-                )
-                for e in errors_list
-            ],
-        )
+        _flush_scan_errors_in_tx(conn, errors_list)
 
 
 def _delete_scan_errors_by_rels(
@@ -1774,9 +2350,10 @@ def _delete_scan_errors_by_rels(
     rels = list(dict.fromkeys(str(r) for r in rel_paths))
     if not rels:
         return
+    step = _safe_var_chunk_size(conn)
     with conn:
-        for i in range(0, len(rels), 500):
-            chunk = rels[i : i + 500]
+        for i in range(0, len(rels), step):
+            chunk = rels[i : i + step]
             ph = ",".join("?" for _ in chunk)
             conn.execute(
                 f"DELETE FROM scan_errors WHERE root_id = ? AND rel_path IN ({ph})",
@@ -1784,11 +2361,77 @@ def _delete_scan_errors_by_rels(
             )
 
 
-def _ensure_folder_chain(
+def _apply_folder_rename_to_caches(
+    old_rel: str,
+    new_rel: str,
+    orig_fid: int,
+    actual_fid: int,
+    parent_id: int | None,
+    ren_folders: dict[str, tuple[str, int]],
+    ren_files: dict[str, str],
+    *,
+    folders_by_rel: dict[str, int],
+    folder_parent_by_rel: dict[str, int | None],
+    folders_ci: _ParentScopedCaseIndex | None = None,
+    existing_files: dict[str, tuple[int, int, int, int, int | None, int]] | None = None,
+    existing_ci: _ParentScopedCaseIndex | None = None,
+    folder_files_cache: dict[
+        int | None, dict[str, tuple[int, int, int, int, int | None, int]]
+    ]
+    | None = None,
+) -> None:
+    folder_moves: list[tuple[str, str]] = []
+    file_moves: list[tuple[str, str]] = []
+    if actual_fid == orig_fid:
+        folders_by_rel.pop(old_rel, None)
+        folder_parent_by_rel.pop(old_rel, None)
+        folder_moves.append((old_rel, new_rel))
+    elif folders_ci is not None:
+        folders_ci.add(new_rel)
+    folders_by_rel[new_rel] = actual_fid
+    folder_parent_by_rel[new_rel] = parent_id
+    for old_desc_rel, (new_desc_rel, desc_fid) in ren_folders.items():
+        folders_by_rel.pop(old_desc_rel, None)
+        desc_pid = folder_parent_by_rel.pop(old_desc_rel, None)
+        folders_by_rel[new_desc_rel] = desc_fid
+        folder_parent_by_rel[new_desc_rel] = desc_pid
+        folder_moves.append((old_desc_rel, new_desc_rel))
+    for old_file_rel, new_file_rel in ren_files.items():
+        if existing_files is not None:
+            info = existing_files.pop(old_file_rel, None)
+            if info is not None:
+                existing_files[new_file_rel] = info
+                file_moves.append((old_file_rel, new_file_rel))
+        if folder_files_cache:
+            for pool in folder_files_cache.values():
+                p_info = pool.pop(old_file_rel, None)
+                if p_info is not None:
+                    pool[new_file_rel] = p_info
+    if folders_ci is not None and folder_moves:
+        folders_ci.move_many(folder_moves)
+    if existing_ci is not None and file_moves:
+        existing_ci.move_many(file_moves)
+
+
+def _ensure_folder_chain_in_tx(
     conn: sqlite3.Connection,
     root_id: int,
     folder_rel: str,
     folders_by_rel: dict[str, int],
+    folder_parent_by_rel: dict[str, int | None],
+    *,
+    dir_listing_cache: dict[
+        str, tuple[dict[str, os.DirEntry[str]], dict[str, list[str]], set[str]]
+    ]
+    | None = None,
+    existing_files: dict[str, tuple[int, int, int, int, int | None, int]] | None = None,
+    folders_ci: _ParentScopedCaseIndex | None = None,
+    existing_ci: _ParentScopedCaseIndex | None = None,
+    folder_files_cache: dict[
+        int | None, dict[str, tuple[int, int, int, int, int | None, int]]
+    ]
+    | None = None,
+    case_insensitive: bool = False,
 ) -> int | None:
     clean = folder_rel.strip("/")
     if not clean:
@@ -1798,15 +2441,55 @@ def _ensure_folder_chain(
         return existing_fid
     parts = [p for p in clean.split("/") if p]
     parent_id: int | None = None
+    parent_rel = ""
     acc = ""
-    with conn:
-        for part in parts:
-            acc = f"{acc}/{part}" if acc else part
-            fid = folders_by_rel.get(acc)
-            if fid is None:
-                fid = _insert_folder(conn, root_id, parent_id, acc, part)
-                folders_by_rel[acc] = fid
-            parent_id = fid
+    for part in parts:
+        acc = f"{acc}/{part}" if acc else part
+        fid = folders_by_rel.get(acc)
+        if fid is None and case_insensitive:
+            disk_rels = (
+                dir_listing_cache[parent_rel][2]
+                if dir_listing_cache is not None and parent_rel in dir_listing_cache
+                else set()
+            )
+            target_fold = _case_fold_1to1(part)
+            cands: list[str] = []
+            for cand_rel, cand_pid in list(folder_parent_by_rel.items()):
+                if cand_pid != parent_id or cand_rel == acc or cand_rel in disk_rels:
+                    continue
+                _, _, leaf = cand_rel.rpartition("/")
+                if _case_fold_1to1(leaf) == target_fold and cand_rel in folders_by_rel:
+                    cands.append(cand_rel)
+            if len(cands) == 1:
+                old_acc = cands[0]
+                orig_fid = folders_by_rel[old_acc]
+                actual_fid, ren_folders, ren_files = _rename_folder_in_place(
+                    conn, root_id, orig_fid, parent_id, old_acc, acc, part
+                )
+                _apply_folder_rename_to_caches(
+                    old_acc,
+                    acc,
+                    orig_fid,
+                    actual_fid,
+                    parent_id,
+                    ren_folders,
+                    ren_files,
+                    folders_by_rel=folders_by_rel,
+                    folder_parent_by_rel=folder_parent_by_rel,
+                    folders_ci=folders_ci,
+                    existing_files=existing_files,
+                    existing_ci=existing_ci,
+                    folder_files_cache=folder_files_cache,
+                )
+                fid = actual_fid
+        if fid is None:
+            fid = _insert_folder(conn, root_id, parent_id, acc, part)
+            folders_by_rel[acc] = fid
+            folder_parent_by_rel[acc] = parent_id
+            if folders_ci is not None:
+                folders_ci.add(acc)
+        parent_id = fid
+        parent_rel = acc
     return parent_id
 
 
@@ -1815,11 +2498,18 @@ def _retry_directory_subtree(
     *,
     root_id: int,
     root_path: Path,
+    expected_root_path: str,
     root_label: str,
     dir_path: Path,
     dir_rel: str,
     folders_by_rel: dict[str, int],
+    folder_parent_by_rel: dict[str, int | None],
+    folders_ci: _ParentScopedCaseIndex | None,
     existing_files: dict[str, tuple[int, int, int, int, int | None, int]],
+    existing_ci: _ParentScopedCaseIndex | None,
+    dir_listing_cache: dict[
+        str, tuple[dict[str, os.DirEntry[str]], dict[str, list[str]], set[str]]
+    ],
     allowed_exts: frozenset[str],
     case_insensitive: bool,
     init_anc_reals: frozenset[str] | None = None,
@@ -1852,7 +2542,24 @@ def _retry_directory_subtree(
         init_reals = init_anc_reals
         init_inodes = init_anc_inodes
     base_depth = len([p for p in dir_rel.split("/") if p])
-    dir_fid = _ensure_folder_chain(conn, root_id, dir_rel, folders_by_rel) if dir_rel else None
+    if dir_rel:
+        with _write_tx_if_root_matches(conn, root_id, expected_root_path) as ok_d:
+            if not ok_d:
+                return False, 0, True, ("__relocated__", "", "")
+            dir_fid = _ensure_folder_chain_in_tx(
+                conn,
+                root_id,
+                dir_rel,
+                folders_by_rel,
+                folder_parent_by_rel,
+                dir_listing_cache=dir_listing_cache,
+                existing_files=existing_files,
+                folders_ci=folders_ci,
+                existing_ci=existing_ci,
+                case_insensitive=case_insensitive,
+            )
+    else:
+        dir_fid = None
 
     queue: deque[
         tuple[
@@ -1864,44 +2571,88 @@ def _retry_directory_subtree(
             frozenset[tuple[int, int]],
             list[os.DirEntry[str]] | None,
         ]
-    ] = deque([(dir_path, dir_rel, dir_fid, base_depth, init_reals, init_inodes, initial_entries)])
+    ] = deque(
+        [(dir_path, dir_rel, dir_fid, base_depth, init_reals, init_inodes, initial_entries)]
+    )
     pending_rows: list[_ScannedFile] = []
+    pending_row_old_rels: dict[str, str] = {}
+    pending_case_renames: list[tuple[int, int | None, str, str]] = []
+    pending_case_moves: list[tuple[str, str, tuple[int, int, int, int, int | None, int]]] = []
     pending_errors: list[_PendingScanError] = []
+    claimed_file_rels: set[str] = set()
     added_count = 0
     cancelled = False
 
-    def _flush_and_refresh_existing(rows_batch: list[_ScannedFile]) -> None:
-        _flush_batch(conn, rows_batch)
-        missing_rels: list[str] = []
-        for item in rows_batch:
-            if item.existing_id is not None:
-                existing_files[item.rel_path] = (
-                    item.existing_id,
-                    int(item.size_bytes),
-                    int(item.mtime_ns),
-                    1,
-                    item.folder_id,
-                    int(item.probe_version),
-                )
+    def _flush_pending() -> bool:
+        if not pending_rows and not pending_case_renames and not pending_errors:
+            return True
+        with _write_tx_if_root_matches(conn, root_id, expected_root_path) as ok_f:
+            if not ok_f:
+                return False
+            if pending_case_renames:
+                _flush_case_renames_in_tx(conn, root_id, pending_case_renames)
+            if pending_rows:
+                _flush_batch_in_tx(conn, pending_rows)
+                missing_rels: list[str] = []
+                for item in pending_rows:
+                    if item.existing_id is None:
+                        missing_rels.append(item.rel_path)
+                fetched_ids: dict[str, int] = {}
+                if missing_rels:
+                    step = _safe_var_chunk_size(conn)
+                    for i in range(0, len(missing_rels), step):
+                        chunk = missing_rels[i : i + step]
+                        ph = ",".join("?" for _ in chunk)
+                        fetched = conn.execute(
+                            f"SELECT id, rel_path FROM files "
+                            f"WHERE root_id = ? AND rel_path IN ({ph})",
+                            [int(root_id), *chunk],
+                        ).fetchall()
+                        for fr in fetched:
+                            fetched_ids[str(fr["rel_path"])] = int(fr["id"])
             else:
-                missing_rels.append(item.rel_path)
-        for i in range(0, len(missing_rels), 500):
-            chunk = missing_rels[i : i + 500]
-            ph = ",".join("?" for _ in chunk)
-            fetched = conn.execute(
-                "SELECT id, rel_path, size_bytes, mtime_ns, is_available, folder_id, probe_version "
-                f"FROM files WHERE root_id = ? AND rel_path IN ({ph})",
-                [int(root_id), *chunk],
-            ).fetchall()
-            for fr in fetched:
-                existing_files[str(fr["rel_path"])] = (
-                    int(fr["id"]),
-                    int(fr["size_bytes"]),
-                    int(fr["mtime_ns"]),
-                    int(fr["is_available"]),
-                    None if fr["folder_id"] is None else int(fr["folder_id"]),
-                    int(fr["probe_version"] or 0),
+                fetched_ids = {}
+            if pending_errors:
+                _flush_scan_errors_in_tx(conn, pending_errors)
+
+        if pending_case_moves:
+            ci_moves: list[tuple[str, str]] = []
+            for old_rp, new_rp, prev_info in pending_case_moves:
+                existing_files.pop(old_rp, None)
+                existing_files[new_rp] = prev_info
+                ci_moves.append((old_rp, new_rp))
+            if existing_ci is not None and ci_moves:
+                existing_ci.move_many(ci_moves)
+            pending_case_renames.clear()
+            pending_case_moves.clear()
+        if pending_rows:
+            row_ci_moves: list[tuple[str, str]] = []
+            for item in pending_rows:
+                old_rp = pending_row_old_rels.pop(item.rel_path, None)
+                if old_rp is not None and old_rp != item.rel_path:
+                    existing_files.pop(old_rp, None)
+                    row_ci_moves.append((old_rp, item.rel_path))
+                rec_id = (
+                    item.existing_id
+                    if item.existing_id is not None
+                    else fetched_ids.get(item.rel_path)
                 )
+                if rec_id is not None:
+                    existing_files[item.rel_path] = (
+                        rec_id,
+                        int(item.size_bytes),
+                        int(item.mtime_ns),
+                        1,
+                        item.folder_id,
+                        int(item.probe_version),
+                    )
+                elif existing_ci is not None:
+                    existing_ci.add(item.rel_path)
+            if existing_ci is not None and row_ci_moves:
+                existing_ci.move_many(row_ci_moves)
+            pending_rows.clear()
+        pending_errors.clear()
+        return True
 
     while queue:
         if cancel_event is not None and cancel_event.is_set():
@@ -1931,15 +2682,24 @@ def _retry_directory_subtree(
                         seen_at=time.time(),
                     )
                 )
+                if len(pending_errors) >= _ERROR_FLUSH_BATCH_SIZE and not _flush_pending():
+                    return False, added_count, True, ("__relocated__", "", "")
                 continue
 
+        current_entry_rels = {
+            f"{cur_rel}/{e.name}" if cur_rel else e.name for e in entries
+        }
+        subdirs_to_add: list[
+            tuple[os.DirEntry[str], str, str | None, tuple[int, int] | None]
+        ] = []
+        file_entries: list[os.DirEntry[str]] = []
         for entry in entries:
             if cancel_event is not None and cancel_event.is_set():
                 cancelled = True
                 break
             entry_rel = f"{cur_rel}/{entry.name}" if cur_rel else entry.name
             try:
-                if entry.is_symlink() or entry.name.startswith("._"):
+                if entry.is_symlink() or _is_ignored_temp_name(entry.name):
                     continue
                 if entry.is_dir(follow_symlinks=False):
                     if depth + 1 > MAX_SCAN_DEPTH:
@@ -1952,62 +2712,10 @@ def _retry_directory_subtree(
                         sub_inode is not None and sub_inode in anc_inodes
                     ):
                         continue
-                    sub_fid = _ensure_folder_chain(conn, root_id, entry_rel, folders_by_rel)
-                    queue.append(
-                        (
-                            sub_path,
-                            entry_rel,
-                            sub_fid,
-                            depth + 1,
-                            anc_reals | ({sub_real} if sub_real is not None else set()),
-                            anc_inodes | ({sub_inode} if sub_inode is not None else set()),
-                            None,
-                        )
-                    )
+                    subdirs_to_add.append((entry, entry_rel, sub_real, sub_inode))
                 elif entry.is_file(follow_symlinks=False):
-                    if Path(entry.name).suffix.lower() not in allowed_exts:
-                        continue
-                    st = entry.stat(follow_symlinks=False)
-                    prev = existing_files.get(entry_rel)
-                    if (
-                        prev is not None
-                        and prev[1] == st.st_size
-                        and prev[2] == st.st_mtime_ns
-                        and prev[3] == 1
-                        and prev[4] == cur_fid
-                    ):
-                        continue
-                    clean_p = Path(strip_extended_prefix(entry.path))
-                    rec, err_detail = _inspect_audio_file_detailed(
-                        clean_p,
-                        root_id=root_id,
-                        folder_id=cur_fid,
-                        rel_path=entry_rel,
-                        root_label=root_label,
-                        size_bytes=st.st_size,
-                        mtime_ns=st.st_mtime_ns,
-                        existing_id=None if prev is None else prev[0],
-                    )
-                    if rec is not None:
-                        pending_rows.append(rec)
-                        added_count += 1
-                    elif err_detail is not None:
-                        st_name, code, msg, raw_err = err_detail
-                        pending_errors.append(
-                            _PendingScanError(
-                                root_id=root_id,
-                                rel_path=entry_rel,
-                                filename=entry.name,
-                                entry_type="file",
-                                stage=st_name,
-                                error_code=code,
-                                error_message=msg,
-                                raw_error=raw_err,
-                                size_bytes=st.st_size,
-                                mtime_ns=st.st_mtime_ns,
-                                seen_at=time.time(),
-                            )
-                        )
+                    if Path(entry.name).suffix.lower() in allowed_exts:
+                        file_entries.append(entry)
             except OSError as exc:
                 code, msg, raw_err = _classify_scan_exception(
                     exc, stage="entry", path=Path(strip_extended_prefix(entry.path))
@@ -2027,20 +2735,195 @@ def _retry_directory_subtree(
                         seen_at=time.time(),
                     )
                 )
+                if len(pending_errors) >= _ERROR_FLUSH_BATCH_SIZE and not _flush_pending():
+                    return False, added_count, True, ("__relocated__", "", "")
 
-        if len(pending_rows) >= BATCH_SIZE:
-            _flush_and_refresh_existing(pending_rows)
-            pending_rows.clear()
-        if len(pending_errors) >= _ERROR_FLUSH_BATCH_SIZE:
-            _flush_scan_errors(conn, pending_errors)
-            pending_errors.clear()
         if cancelled:
             break
 
-    if pending_rows:
-        _flush_and_refresh_existing(pending_rows)
-    if pending_errors:
-        _flush_scan_errors(conn, pending_errors)
+        if subdirs_to_add:
+            claimed_folder_rels: set[str] = set()
+            with _write_tx_if_root_matches(conn, root_id, expected_root_path) as ok_s:
+                if not ok_s:
+                    return False, added_count, True, ("__relocated__", "", "")
+                for sub_e, sub_rel, _sr, _si in subdirs_to_add:
+                    if sub_rel in folders_by_rel:
+                        claimed_folder_rels.add(sub_rel)
+                        continue
+                    if folders_ci is not None:
+                        old_sub_rel = folders_ci.pick_unique_candidate(
+                            cur_rel,
+                            sub_e.name,
+                            sub_rel,
+                            folders_by_rel,
+                            current_entry_rels,
+                            claimed_folder_rels,
+                            expected_folder_id=cur_fid,
+                            parent_id_map=folder_parent_by_rel,
+                        )
+                        if old_sub_rel is not None:
+                            claimed_folder_rels.add(old_sub_rel)
+                            orig_fid = folders_by_rel[old_sub_rel]
+                            actual_fid, ren_folders, ren_files = _rename_folder_in_place(
+                                conn,
+                                root_id,
+                                orig_fid,
+                                cur_fid,
+                                old_sub_rel,
+                                sub_rel,
+                                sub_e.name,
+                            )
+                            _apply_folder_rename_to_caches(
+                                old_sub_rel,
+                                sub_rel,
+                                orig_fid,
+                                actual_fid,
+                                cur_fid,
+                                ren_folders,
+                                ren_files,
+                                folders_by_rel=folders_by_rel,
+                                folder_parent_by_rel=folder_parent_by_rel,
+                                folders_ci=folders_ci,
+                                existing_files=existing_files,
+                                existing_ci=existing_ci,
+                            )
+                            continue
+                    new_fid = _insert_folder(conn, root_id, cur_fid, sub_rel, sub_e.name)
+                    folders_by_rel[sub_rel] = new_fid
+                    folder_parent_by_rel[sub_rel] = cur_fid
+                    if folders_ci is not None:
+                        folders_ci.add(sub_rel)
+            for sub_e, sub_rel, sub_real, sub_inode in subdirs_to_add:
+                sub_path = Path(strip_extended_prefix(sub_e.path))
+                queue.append(
+                    (
+                        sub_path,
+                        sub_rel,
+                        folders_by_rel[sub_rel],
+                        depth + 1,
+                        anc_reals | ({sub_real} if sub_real is not None else set()),
+                        anc_inodes | ({sub_inode} if sub_inode is not None else set()),
+                        None,
+                    )
+                )
+
+        for entry in file_entries:
+            if cancel_event is not None and cancel_event.is_set():
+                cancelled = True
+                break
+            entry_rel = f"{cur_rel}/{entry.name}" if cur_rel else entry.name
+            ext_low = Path(entry.name).suffix.lower()
+            try:
+                st = entry.stat(follow_symlinks=False)
+            except OSError as exc:
+                code, msg, raw_err = _classify_scan_exception(
+                    exc, stage="entry", path=Path(strip_extended_prefix(entry.path))
+                )
+                pending_errors.append(
+                    _PendingScanError(
+                        root_id=root_id,
+                        rel_path=entry_rel,
+                        filename=entry.name,
+                        entry_type="file",
+                        stage="entry",
+                        error_code=code,
+                        error_message=msg,
+                        raw_error=raw_err,
+                        size_bytes=0,
+                        mtime_ns=0,
+                        seen_at=time.time(),
+                    )
+                )
+            else:
+                prev = existing_files.get(entry_rel)
+                matched_old_rel: str | None = entry_rel if prev is not None else None
+                case_renamed = False
+                if prev is None and existing_ci is not None:
+                    old_rel = existing_ci.pick_unique_candidate(
+                        cur_rel,
+                        entry.name,
+                        entry_rel,
+                        existing_files,
+                        current_entry_rels,
+                        claimed_file_rels,
+                        expected_folder_id=cur_fid,
+                        check_file_folder_id=True,
+                    )
+                    if old_rel is not None:
+                        prev = existing_files[old_rel]
+                        matched_old_rel = old_rel
+                        case_renamed = True
+                claimed_file_rels.add(entry_rel)
+                if matched_old_rel is not None:
+                    claimed_file_rels.add(matched_old_rel)
+                needs_video_reprobe = (
+                    prev is not None
+                    and ext_low in VIDEO_EXTENSIONS
+                    and prev[5] < VIDEO_PROBE_VERSION
+                )
+                if (
+                    prev is not None
+                    and prev[1] == st.st_size
+                    and prev[2] == st.st_mtime_ns
+                    and prev[3] == 1
+                    and prev[4] == cur_fid
+                    and not needs_video_reprobe
+                ):
+                    if case_renamed and matched_old_rel is not None:
+                        pending_case_renames.append(
+                            (prev[0], cur_fid, entry_rel, entry.name)
+                        )
+                        pending_case_moves.append((matched_old_rel, entry_rel, prev))
+                        added_count += 1
+                else:
+                    clean_p = Path(strip_extended_prefix(entry.path))
+                    rec, err_detail = _inspect_audio_file_detailed(
+                        clean_p,
+                        root_id=root_id,
+                        folder_id=cur_fid,
+                        rel_path=entry_rel,
+                        root_label=root_label,
+                        size_bytes=st.st_size,
+                        mtime_ns=st.st_mtime_ns,
+                        existing_id=None if prev is None else prev[0],
+                        invalidate_waveform_cache=needs_video_reprobe,
+                    )
+                    if rec is not None:
+                        pending_rows.append(rec)
+                        if matched_old_rel is not None and matched_old_rel != entry_rel:
+                            pending_row_old_rels[entry_rel] = matched_old_rel
+                        added_count += 1
+                    elif err_detail is not None:
+                        st_name, code, msg, raw_err = err_detail
+                        pending_errors.append(
+                            _PendingScanError(
+                                root_id=root_id,
+                                rel_path=entry_rel,
+                                filename=entry.name,
+                                entry_type="file",
+                                stage=st_name,
+                                error_code=code,
+                                error_message=msg,
+                                raw_error=raw_err,
+                                size_bytes=st.st_size,
+                                mtime_ns=st.st_mtime_ns,
+                                seen_at=time.time(),
+                            )
+                        )
+
+            if (
+                len(pending_rows) >= BATCH_SIZE
+                or len(pending_case_renames) >= BATCH_SIZE
+                or len(pending_errors) >= _ERROR_FLUSH_BATCH_SIZE
+            ):
+                if not _flush_pending():
+                    return False, added_count, True, ("__relocated__", "", "")
+
+        if cancelled:
+            break
+
+    if not _flush_pending():
+        return False, added_count, True, ("__relocated__", "", "")
     if cancelled:
         return False, added_count, True, None
     return True, added_count, False, None
@@ -2234,6 +3117,28 @@ def _rename_folder_in_place(
     return folder_id, renamed_folders, renamed_files
 
 
+def _flush_case_renames_in_tx(
+    conn: sqlite3.Connection,
+    root_id: int,
+    renames: list[tuple[int, int | None, str, str]],
+) -> None:
+    """Update case-only file path renames in place without changing ``files.id``."""
+    for fid, folder_id, rel_path, filename in renames:
+        conflict = conn.execute(
+            "SELECT id FROM files WHERE root_id = ? AND rel_path = ? AND id != ?",
+            (root_id, rel_path, fid),
+        ).fetchone()
+        if conflict is not None:
+            continue
+        fn_nat = natural_sort_key(filename)
+        rp_nat = natural_path_sort_key_with_leaf(rel_path, fn_nat)
+        conn.execute(
+            "UPDATE files SET folder_id = ?, rel_path = ?, filename = ?, "
+            "filename_nat = ?, rel_path_nat = ?, is_available = 1 WHERE id = ?",
+            (folder_id, rel_path, filename, fn_nat, rp_nat, fid),
+        )
+
+
 def _flush_case_renames(
     conn: sqlite3.Connection,
     root_id: int,
@@ -2243,20 +3148,7 @@ def _flush_case_renames(
     if not renames:
         return
     with conn:
-        for fid, folder_id, rel_path, filename in renames:
-            conflict = conn.execute(
-                "SELECT id FROM files WHERE root_id = ? AND rel_path = ? AND id != ?",
-                (root_id, rel_path, fid),
-            ).fetchone()
-            if conflict is not None:
-                continue
-            fn_nat = natural_sort_key(filename)
-            rp_nat = natural_path_sort_key_with_leaf(rel_path, fn_nat)
-            conn.execute(
-                "UPDATE files SET folder_id = ?, rel_path = ?, filename = ?, "
-                "filename_nat = ?, rel_path_nat = ?, is_available = 1 WHERE id = ?",
-                (folder_id, rel_path, filename, fn_nat, rp_nat, fid),
-            )
+        _flush_case_renames_in_tx(conn, root_id, renames)
 
 
 def _inspect_audio_file_detailed(
@@ -2614,147 +3506,163 @@ def _flush_batch(conn: sqlite3.Connection, rows: list[_ScannedFile]) -> None:
     if not rows:
         return
     with conn:
-        for item in rows:
-            fn_nat = natural_sort_key(item.filename)
-            rp_nat = natural_path_sort_key_with_leaf(item.rel_path, fn_nat)
-            if item.existing_id is None:
-                row = conn.execute(
-                    """
-                    INSERT INTO files(
-                        root_id, folder_id, rel_path, filename, filename_nat, rel_path_nat,
-                        ext, size_bytes, mtime_ns,
-                        duration_sec, sample_rate, channels, bit_depth, package, description,
-                        embedded_text, bext_json, ixml_json, is_available, indexed_at,
-                        probe_version
-                    )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
-                    ON CONFLICT(root_id, rel_path) DO UPDATE SET
-                        folder_id = excluded.folder_id,
-                        filename = excluded.filename,
-                        filename_nat = excluded.filename_nat,
-                        rel_path_nat = excluded.rel_path_nat,
-                        ext = excluded.ext,
-                        size_bytes = excluded.size_bytes,
-                        mtime_ns = excluded.mtime_ns,
-                        duration_sec = excluded.duration_sec,
-                        sample_rate = excluded.sample_rate,
-                        channels = excluded.channels,
-                        bit_depth = excluded.bit_depth,
-                        package = excluded.package,
-                        description = excluded.description,
-                        embedded_text = excluded.embedded_text,
-                        bext_json = excluded.bext_json,
-                        ixml_json = excluded.ixml_json,
-                        is_available = 1,
-                        indexed_at = excluded.indexed_at,
-                        probe_version = excluded.probe_version
-                    RETURNING id
-                    """,
-                    (
-                        item.root_id,
-                        item.folder_id,
-                        item.rel_path,
-                        item.filename,
-                        fn_nat,
-                        rp_nat,
-                        item.ext,
-                        item.size_bytes,
-                        item.mtime_ns,
-                        item.duration_sec,
-                        item.sample_rate,
-                        item.channels,
-                        item.bit_depth,
-                        item.package,
-                        item.description,
-                        item.embedded_text,
-                        item.bext_json,
-                        item.ixml_json,
-                        item.indexed_at,
-                        item.probe_version,
-                    ),
-                ).fetchone()
-                assert row is not None
-                file_id = int(row["id"])
-            else:
-                file_id = item.existing_id
-                conflict = conn.execute(
-                    "SELECT id FROM files WHERE root_id = ? AND rel_path = ? AND id != ?",
-                    (item.root_id, item.rel_path, file_id),
-                ).fetchone()
-                if conflict is not None:
-                    continue
-                dirty_rows = conn.execute(
-                    "SELECT field, value FROM metadata_fields WHERE file_id = ? AND dirty = 1",
-                    (file_id,),
-                ).fetchall()
-                dirty_map = {str(r["field"]): str(r["value"]) for r in dirty_rows}
-                if "description" in dirty_map:
-                    keep_desc = dirty_map["description"].strip()
-                else:
-                    keep_desc = item.description
-                if not keep_desc and dirty_map.get("fx_name", "").strip():
-                    keep_desc = dirty_map["fx_name"].strip()
-                if "library" in dirty_map:
-                    keep_pkg = dirty_map["library"].strip()
-                else:
-                    keep_pkg = item.package
-                if dirty_map:
-                    keep_emb = _merge_dirty_embedded_text(dirty_map, item)
-                else:
-                    keep_emb = item.embedded_text
-                conn.execute(
-                    """
-                    UPDATE files SET
-                        folder_id = ?, rel_path = ?, filename = ?, filename_nat = ?,
-                        rel_path_nat = ?, ext = ?, size_bytes = ?, mtime_ns = ?,
-                        duration_sec = ?, sample_rate = ?, channels = ?, bit_depth = ?,
-                        package = ?, description = ?, embedded_text = ?, bext_json = ?,
-                        ixml_json = ?, is_available = 1, indexed_at = ?, probe_version = ?
-                    WHERE id = ?
-                    """,
-                    (
-                        item.folder_id,
-                        item.rel_path,
-                        item.filename,
-                        fn_nat,
-                        rp_nat,
-                        item.ext,
-                        item.size_bytes,
-                        item.mtime_ns,
-                        item.duration_sec,
-                        item.sample_rate,
-                        item.channels,
-                        item.bit_depth,
-                        keep_pkg,
-                        keep_desc,
-                        keep_emb,
-                        item.bext_json,
-                        item.ixml_json,
-                        item.indexed_at,
-                        item.probe_version,
-                        file_id,
-                    ),
-                )
-                if item.invalidate_waveform_cache:
-                    conn.execute("DELETE FROM waveform_cache WHERE file_id = ?", (file_id,))
-                    conn.execute("DELETE FROM waveform_thumbs WHERE file_id = ?", (file_id,))
+        _flush_batch_in_tx(conn, rows)
 
-            conn.execute(
-                "DELETE FROM metadata_fields WHERE file_id = ? AND source = 'embedded' AND dirty = 0",
-                (file_id,),
-            )
-            if item.fields:
-                conn.executemany(
-                    """
-                    INSERT INTO metadata_fields(file_id, field, value, source, dirty, updated_at)
-                    VALUES (?, ?, ?, 'embedded', 0, ?)
-                    ON CONFLICT(file_id, field) DO UPDATE SET
-                        value = CASE WHEN metadata_fields.dirty = 0 THEN excluded.value ELSE metadata_fields.value END,
-                        source = CASE WHEN metadata_fields.dirty = 0 THEN 'embedded' ELSE metadata_fields.source END,
-                        updated_at = excluded.updated_at
-                    """,
-                    [(file_id, f_name, f_val, item.indexed_at) for f_name, f_val in item.fields],
+
+def _flush_batch_in_tx(conn: sqlite3.Connection, rows: list[_ScannedFile]) -> None:
+    if not rows:
+        return
+    for item in rows:
+        fn_nat = natural_sort_key(item.filename)
+        rp_nat = natural_path_sort_key_with_leaf(item.rel_path, fn_nat)
+        if item.existing_id is None:
+            row = conn.execute(
+                """
+                INSERT INTO files(
+                    root_id, folder_id, rel_path, filename, filename_nat, rel_path_nat,
+                    ext, size_bytes, mtime_ns,
+                    duration_sec, sample_rate, channels, bit_depth, package, description,
+                    embedded_text, bext_json, ixml_json, is_available, indexed_at,
+                    probe_version
                 )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+                ON CONFLICT(root_id, rel_path) DO UPDATE SET
+                    folder_id = excluded.folder_id,
+                    filename = excluded.filename,
+                    filename_nat = excluded.filename_nat,
+                    rel_path_nat = excluded.rel_path_nat,
+                    ext = excluded.ext,
+                    size_bytes = excluded.size_bytes,
+                    mtime_ns = excluded.mtime_ns,
+                    duration_sec = excluded.duration_sec,
+                    sample_rate = excluded.sample_rate,
+                    channels = excluded.channels,
+                    bit_depth = excluded.bit_depth,
+                    package = excluded.package,
+                    description = excluded.description,
+                    embedded_text = excluded.embedded_text,
+                    bext_json = excluded.bext_json,
+                    ixml_json = excluded.ixml_json,
+                    is_available = 1,
+                    indexed_at = excluded.indexed_at,
+                    probe_version = excluded.probe_version
+                RETURNING id
+                """,
+                (
+                    item.root_id,
+                    item.folder_id,
+                    item.rel_path,
+                    item.filename,
+                    fn_nat,
+                    rp_nat,
+                    item.ext,
+                    item.size_bytes,
+                    item.mtime_ns,
+                    item.duration_sec,
+                    item.sample_rate,
+                    item.channels,
+                    item.bit_depth,
+                    item.package,
+                    item.description,
+                    item.embedded_text,
+                    item.bext_json,
+                    item.ixml_json,
+                    item.indexed_at,
+                    item.probe_version,
+                ),
+            ).fetchone()
+            assert row is not None
+            file_id = int(row["id"])
+        else:
+            file_id = item.existing_id
+            conflict = conn.execute(
+                "SELECT id FROM files WHERE root_id = ? AND rel_path = ? AND id != ?",
+                (item.root_id, item.rel_path, file_id),
+            ).fetchone()
+            if conflict is not None:
+                continue
+            dirty_rows = conn.execute(
+                "SELECT field, value FROM metadata_fields WHERE file_id = ? AND dirty = 1",
+                (file_id,),
+            ).fetchall()
+            dirty_map = {str(r["field"]): str(r["value"]) for r in dirty_rows}
+            if "description" in dirty_map:
+                keep_desc = dirty_map["description"].strip()
+            else:
+                keep_desc = item.description
+            if not keep_desc and dirty_map.get("fx_name", "").strip():
+                keep_desc = dirty_map["fx_name"].strip()
+            if "library" in dirty_map:
+                keep_pkg = dirty_map["library"].strip()
+            else:
+                keep_pkg = item.package
+            if dirty_map:
+                keep_emb = _merge_dirty_embedded_text(dirty_map, item)
+            else:
+                keep_emb = item.embedded_text
+            conn.execute(
+                """
+                UPDATE files SET
+                    folder_id = ?, rel_path = ?, filename = ?, filename_nat = ?,
+                    rel_path_nat = ?, ext = ?, size_bytes = ?, mtime_ns = ?,
+                    duration_sec = ?, sample_rate = ?, channels = ?, bit_depth = ?,
+                    package = ?, description = ?, embedded_text = ?, bext_json = ?,
+                    ixml_json = ?, is_available = 1, indexed_at = ?, probe_version = ?
+                WHERE id = ?
+                """,
+                (
+                    item.folder_id,
+                    item.rel_path,
+                    item.filename,
+                    fn_nat,
+                    rp_nat,
+                    item.ext,
+                    item.size_bytes,
+                    item.mtime_ns,
+                    item.duration_sec,
+                    item.sample_rate,
+                    item.channels,
+                    item.bit_depth,
+                    keep_pkg,
+                    keep_desc,
+                    keep_emb,
+                    item.bext_json,
+                    item.ixml_json,
+                    item.indexed_at,
+                    item.probe_version,
+                    file_id,
+                ),
+            )
+            if item.invalidate_waveform_cache:
+                conn.execute("DELETE FROM waveform_cache WHERE file_id = ?", (file_id,))
+                conn.execute("DELETE FROM waveform_thumbs WHERE file_id = ?", (file_id,))
+
+        conn.execute(
+            "DELETE FROM metadata_fields "
+            "WHERE file_id = ? AND source = 'embedded' AND dirty = 0",
+            (file_id,),
+        )
+        if item.fields:
+            conn.executemany(
+                """
+                INSERT INTO metadata_fields(file_id, field, value, source, dirty, updated_at)
+                VALUES (?, ?, ?, 'embedded', 0, ?)
+                ON CONFLICT(file_id, field) DO UPDATE SET
+                    value = CASE
+                        WHEN metadata_fields.dirty = 0 THEN excluded.value
+                        ELSE metadata_fields.value
+                    END,
+                    source = CASE
+                        WHEN metadata_fields.dirty = 0 THEN 'embedded'
+                        ELSE metadata_fields.source
+                    END,
+                    updated_at = excluded.updated_at
+                """,
+                [
+                    (file_id, f_name, f_val, item.indexed_at)
+                    for f_name, f_val in item.fields
+                ],
+            )
 
 
 def _recompute_counts(
@@ -2824,7 +3732,8 @@ def _recompute_counts(
         if count == 0 and not protection.is_folder_protected(rel_by_id.get(fid, ""))
     ]
     if empty_ids:
-        for i in range(0, len(empty_ids), 500):
-            chunk = empty_ids[i : i + 500]
+        step = _safe_var_chunk_size(conn)
+        for i in range(0, len(empty_ids), step):
+            chunk = empty_ids[i : i + step]
             placeholders = ",".join("?" for _ in chunk)
             conn.execute(f"DELETE FROM folders WHERE id IN ({placeholders})", chunk)

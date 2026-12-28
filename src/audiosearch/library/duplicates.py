@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
-from audiosearch.fs_paths import safe_open
+from audiosearch.fs_paths import safe_is_file, safe_open
 from audiosearch.library.store import FileRecord, LibraryStore
 
 DuplicateMode = Literal["exact", "name_duration"]
@@ -276,7 +276,7 @@ class DuplicateScanner:
                     full_path = Path(str(item["root_path"])) / Path(str(item["rel_path"]))
                     sh: str | None = None
                     try:
-                        if full_path.is_file():
+                        if safe_is_file(full_path):
                             sh = _fast_sample_hash(full_path, size_bytes)
                     except OSError:
                         sh = None
@@ -308,7 +308,7 @@ class DuplicateScanner:
                             return [], "cancelled"
                         full_path = Path(str(item["root_path"])) / Path(str(item["rel_path"]))
                         try:
-                            if not full_path.is_file():
+                            if not safe_is_file(full_path):
                                 continue
                             fh = _full_sha256(full_path)
                         except OSError:

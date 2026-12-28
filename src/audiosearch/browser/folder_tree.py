@@ -2048,6 +2048,18 @@ class FolderTree(QTreeWidget):
                     lambda _c=False, rid=root_id: self.viewScanErrorsRequested.emit(rid)
                 )
                 menu.addAction(err_act)
+            else:
+                total_err_cnt = self._store.scan_error_count(
+                    root_id=root_id, include_ignored=True
+                )
+                if total_err_cnt > 0:
+                    err_act = QAction(
+                        f"查看扫描异常 (已忽略 {total_err_cnt:,})…", menu
+                    )
+                    err_act.triggered.connect(
+                        lambda _c=False, rid=root_id: self.viewScanErrorsRequested.emit(rid)
+                    )
+                    menu.addAction(err_act)
 
             remove_act = QAction("从库中移除", menu)
             remove_act.triggered.connect(

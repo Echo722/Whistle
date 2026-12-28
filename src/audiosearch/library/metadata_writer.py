@@ -2781,7 +2781,10 @@ def _write_wav_chunks_atomic(
                     dst.flush()
                     os.fsync(dst.fileno())
         except Exception:
-            safe_unlink(tmp_path, missing_ok=True)
+            try:
+                safe_unlink(tmp_path, missing_ok=True)
+            except OSError:
+                pass
             raise
     finally:
         if src_fh is not None:
@@ -2833,7 +2836,10 @@ def _write_wav_chunks_atomic(
         )
         _ensure_mtime_advanced(path, old_mtime_ns)
     except Exception:
-        tmp_path.unlink(missing_ok=True)
+        try:
+            safe_unlink(tmp_path, missing_ok=True)
+        except OSError:
+            pass
         raise
 
 
@@ -3383,7 +3389,10 @@ def _write_mp3_atomic(
         )
         _ensure_mtime_advanced(path, old_mtime_ns)
     except Exception:
-        safe_unlink(tmp_path, missing_ok=True)
+        try:
+            safe_unlink(tmp_path, missing_ok=True)
+        except OSError:
+            pass
         raise
 
 
@@ -3512,7 +3521,10 @@ def _write_mutagen_atomic(
         )
         _ensure_mtime_advanced(path, old_mtime_ns)
     except Exception:
-        safe_unlink(tmp_path, missing_ok=True)
+        try:
+            safe_unlink(tmp_path, missing_ok=True)
+        except OSError:
+            pass
         raise
 
 

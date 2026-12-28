@@ -67,10 +67,11 @@ class ScanErrorsDialog(QDialog):
         *,
         initial_root_id: int | None = None,
         include_videos: bool = True,
-        on_changed: Callable[[bool], None] | None = None,
+        on_changed: Callable[[bool | int], None] | None = None,
         is_scan_busy: Callable[[], bool] | None = None,
         on_retry_lifecycle: Callable[[threading.Thread | None, LibraryScanner | None], None]
         | None = None,
+        on_async_settled: Callable[[RetryErrorsReport], None] | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -81,11 +82,15 @@ class ScanErrorsDialog(QDialog):
         self._on_changed = on_changed
         self._is_scan_busy_cb = is_scan_busy
         self._on_retry_lifecycle = on_retry_lifecycle
+        self._on_async_settled = on_async_settled
         self._active_filter_key: str = "__all__"  # '__all__' | '__ignored__' | error_code
         self._records: list[ScanErrorRecord] = []
         self._has_more_rows = False
         self._last_worker_report: RetryErrorsReport | None = None
         self._notified_report = False
+        self._notify_lock = threading.Lock()
+        self._dismiss_completed = False
+        self._dismissed_once = False
         self._was_scan_busy = False
         self._chip_buttons: dict[str, QPushButton] = {}
         self._retry_scanner: LibraryScanner | None = None
@@ -260,6 +265,11 @@ class ScanErrorsDialog(QDialog):
         actions.addWidget(self.close_btn)
         root_layout.addLayout(actions)
 
+        active_init, ignored_init = self._store.scan_error_category_counts(
+            root_id=initial_root_id
+        )
+        if sum(active_init.values()) == 0 and ignored_init > 0:
+            self._active_filter_key = "__ignored__"
         self.reload()
 
     def _populate_roots(self, initial_root_id: int | None) -> None:
@@ -507,24 +517,32 @@ class ScanErrorsDialog(QDialog):
             if self._on_changed is not None:
                 self._on_changed(False)
 
+    @staticmethod
+    def _change_payload(report: RetryErrorsReport) -> bool | int:
+        files_idx = int(getattr(report, "files_indexed", 0) or 0)
+        if files_idx > 0:
+            return files_idx
+        return bool(report.recovered > 0)
+
     @Slot()
     def _on_retry_all(self) -> None:
         if self._has_more_rows:
-            root_id, err_code, ignored_only, search_text = self._query_filter_args()
-            ids = [
-                r.id
-                for r in self._store.list_scan_errors(
-                    root_id=root_id,
-                    error_code=err_code,
-                    ignored_only=ignored_only,
-                    search=search_text,
-                    limit=None,
-                )
-            ]
+            f_args = self._query_filter_args()
+            active_by_code, ignored_cnt = self._store.scan_error_category_counts(
+                root_id=f_args[0]
+            )
+            if f_args[2]:
+                approx = ignored_cnt
+            elif f_args[1]:
+                approx = active_by_code.get(f_args[1], len(self._records))
+            else:
+                approx = sum(active_by_code.values())
+            approx = max(len(self._records), approx, 1)
+            self._start_retry(None, filter_args=f_args, approx_total=approx)
         else:
             ids = [r.id for r in self._records]
-        if ids:
-            self._start_retry(ids)
+            if ids:
+                self._start_retry(ids)
 
     @Slot()
     def _on_retry_selected(self) -> None:
@@ -532,7 +550,13 @@ class ScanErrorsDialog(QDialog):
         if ids:
             self._start_retry(ids)
 
-    def _start_retry(self, error_ids: list[int]) -> None:
+    def _start_retry(
+        self,
+        error_ids: list[int] | None = None,
+        *,
+        filter_args: tuple[int | None, str | None, bool, str] | None = None,
+        approx_total: int = 0,
+    ) -> None:
         if self._is_retrying():
             return
         if self._external_scan_active():
@@ -542,24 +566,48 @@ class ScanErrorsDialog(QDialog):
                 self._busy_poll_timer.start()
             self._update_button_states()
             return
-        self._last_worker_report = None
-        self._notified_report = False
+        with self._notify_lock:
+            self._last_worker_report = None
+            self._notified_report = False
+        total_est = max(1, approx_total if filter_args is not None else len(error_ids or ()))
         scanner = LibraryScanner(self._store.db_path, include_videos=self._include_videos)
         self._retry_scanner = scanner
-        self.progress_bar.setRange(0, max(1, len(error_ids)))
+        self.progress_bar.setRange(0, total_est)
         self.progress_bar.setValue(0)
-        self.progress_bar.setFormat(f"正在重试 0/{len(error_ids)}…")
+        self.progress_bar.setFormat(f"正在重试 0/{total_est}…")
         self.progress_bar.setVisible(True)
         self._show_banner("")
 
         def _worker() -> None:
             try:
-                report = scanner.retry_scan_errors(
-                    error_ids=error_ids,
-                    on_progress=lambda d, t, name: self._emit_retry_progress(d, t, name),
-                )
-                self._last_worker_report = report
-                if not self._closing:
+                if filter_args is not None:
+                    f_rid, f_code, f_ign_only, f_search = filter_args
+                    report = scanner.retry_scan_errors(
+                        root_id=f_rid,
+                        error_code=f_code,
+                        ignored_only=f_ign_only,
+                        search=f_search,
+                        on_progress=lambda d, t, name: self._emit_retry_progress(d, t, name),
+                    )
+                else:
+                    report = scanner.retry_scan_errors(
+                        error_ids=error_ids,
+                        on_progress=lambda d, t, name: self._emit_retry_progress(d, t, name),
+                    )
+                with self._notify_lock:
+                    self._last_worker_report = report
+                    should_async_notify = (
+                        self._dismiss_completed and not self._notified_report
+                    )
+                    if should_async_notify:
+                        self._notified_report = True
+                if should_async_notify:
+                    if self._on_async_settled is not None:
+                        try:
+                            self._on_async_settled(report)
+                        except Exception:
+                            pass
+                elif not self._closing:
                     try:
                         self._retry_signals.done.emit(report)
                     except RuntimeError:
@@ -606,8 +654,11 @@ class ScanErrorsDialog(QDialog):
     def _on_retry_done(self, report: RetryErrorsReport) -> None:
         if self._closing:
             return
+        with self._notify_lock:
+            if self._notified_report:
+                return
+            self._notified_report = True
         self._retry_scanner = None
-        self._notified_report = True
         self.progress_bar.setVisible(False)
         parts = [
             f"成功入库 {report.recovered:,}",
@@ -619,9 +670,7 @@ class ScanErrorsDialog(QDialog):
         self._show_banner("定向重试完成：" + " · ".join(parts))
         self.reload()
         if self._on_changed is not None:
-            self._on_changed(
-                report.recovered > 0 or getattr(report, "files_indexed", 0) > 0
-            )
+            self._on_changed(self._change_payload(report))
 
     @Slot(str)
     def _on_retry_failed(self, message: str) -> None:
@@ -701,7 +750,10 @@ class ScanErrorsDialog(QDialog):
                     ]
                 )
 
-    def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
+    def _finalize_before_dismiss(self) -> None:
+        if self._dismissed_once:
+            return
+        self._dismissed_once = True
         self._closing = True
         self._search_timer.stop()
         self._busy_poll_timer.stop()
@@ -709,12 +761,20 @@ class ScanErrorsDialog(QDialog):
             self._retry_scanner.cancel()
         if self._retry_thread is not None and self._retry_thread.is_alive():
             self._retry_thread.join(timeout=3.0)
-        if (
-            not self._notified_report
-            and self._last_worker_report is not None
-            and self._on_changed is not None
-        ):
-            rep = self._last_worker_report
-            self._notified_report = True
-            self._on_changed(rep.recovered > 0 or getattr(rep, "files_indexed", 0) > 0)
+        pending_rep: RetryErrorsReport | None = None
+        with self._notify_lock:
+            self._dismiss_completed = True
+            if not self._notified_report and self._last_worker_report is not None:
+                self._notified_report = True
+                pending_rep = self._last_worker_report
+        self._records = []
+        if pending_rep is not None and self._on_changed is not None:
+            self._on_changed(self._change_payload(pending_rep))
+
+    def done(self, result: int) -> None:
+        self._finalize_before_dismiss()
+        super().done(result)
+
+    def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
+        self._finalize_before_dismiss()
         super().closeEvent(event)
