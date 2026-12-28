@@ -662,20 +662,38 @@ class ScanErrorsDialog(QDialog):
             self._notified_report = True
         self._retry_scanner = None
         self.progress_bar.setVisible(False)
-        files_idx = int(getattr(report, "files_indexed", 0) or 0)
-        if files_idx > report.recovered:
-            ok_part = f"成功入库 {files_idx:,} 个文件（恢复 {report.recovered:,} 项）"
+        self.reload()
+        if not self._has_more_rows:
+            remaining_cnt: int | None = len(self._records)
         else:
-            ok_part = f"成功入库 {report.recovered:,}"
-        parts = [
-            ok_part,
-            f"已不存在并清理 {report.cleaned:,}",
-            f"仍异常 {report.still_failed:,}",
-        ]
+            f_rid, f_code, f_ign_only, f_search = self._query_filter_args()
+            if not f_search.strip():
+                active_by_code, ign_cnt = self._store.scan_error_category_counts(
+                    root_id=f_rid
+                )
+                if f_ign_only:
+                    remaining_cnt = ign_cnt
+                elif f_code:
+                    remaining_cnt = active_by_code.get(f_code, 0)
+                else:
+                    remaining_cnt = sum(active_by_code.values())
+            else:
+                remaining_cnt = None
+        remaining_str = (
+            f"{remaining_cnt:,}"
+            if remaining_cnt is not None
+            else f"{self.DISPLAY_ROW_LIMIT:,}+"
+        )
+        files_idx = int(getattr(report, "files_indexed", 0) or 0)
+        parts = [f"成功入库 {files_idx:,} 个文件"]
+        if report.recovered != files_idx:
+            parts.append(f"恢复异常项 {report.recovered:,}")
+        parts.append(f"已不存在并清理 {report.cleaned:,}")
+        parts.append(f"本次仍失败 {report.still_failed:,}")
+        parts.append(f"当前列表剩余 {remaining_str}")
         if report.skipped_offline > 0:
             parts.append(f"所在盘离线跳过 {report.skipped_offline:,}")
         self._show_banner("定向重试完成：" + " · ".join(parts))
-        self.reload()
         if self._on_changed is not None:
             self._on_changed(self._change_payload(report))
 

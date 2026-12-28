@@ -1644,3 +1644,242 @@ def test_recheck_tx_commit_ancestor_junction_child_clear_snapshot_and_single_ana
         assert build_calls["n"] == 1
     finally:
         s_flat.close()
+
+
+def test_recheck_35ab316_cancel_incremental_fold_nested_reconcile_and_banner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+    import time
+
+    from audiosearch.library import scanner as scanner_mod
+
+    wav_a = _build_wav_bytes(nframes=64)
+    wav_b = _build_wav_bytes(nframes=128)
+
+    # 1. Cancel on on_progress or mid-_ParentScopedCaseIndex.build keeps original file ID.
+    if os.name == "nt":
+        c_root = tmp_path / "case_cancel"
+        c_root.mkdir()
+        old_p = c_root / "Kick.wav"
+        old_p.write_bytes(wav_a)
+        db_c = tmp_path / "case_cancel.sqlite3"
+        s_c = LibraryStore(db_c)
+        try:
+            r_c = s_c.add_root(c_root)
+            sc_c = LibraryScanner(db_c)
+            assert sc_c.scan_root(r_c.id).added == 1
+            fid = s_c.query_page(offset=0, limit=1)[0].id
+            s_c.set_favorites([fid], True)
+            s_c.update_file_metadata(fid, {"description": "keep edit"})
+            new_p = old_p.rename(c_root / "tmp_mid.wav").rename(c_root / "kick.wav")
+            new_p.write_bytes(b"")
+            assert sc_c.scan_root(r_c.id).errors == 1
+            new_p.write_bytes(wav_b)
+            eid = s_c.list_scan_errors()[0].id
+            sc_c.retry_scan_errors(
+                error_ids=[eid], on_progress=lambda *_: sc_c.cancel()
+            )
+            ev = threading.Event()
+            ev.set()
+            partial = scanner_mod._ParentScopedCaseIndex.build(
+                ["Kick.wav"], cancel_event=ev
+            )
+            assert partial._cancelled is True
+            assert s_c.scan_error_count() == 1
+            sc_c.scan_root(r_c.id)
+            rec = s_c.get_file(fid)
+            assert rec is not None and rec.favorite and rec.is_dirty
+            assert rec.rel_path == "kick.wav"
+            assert rec.description == "keep edit"
+            assert s_c.total_file_count() == 1
+        finally:
+            s_c.close()
+
+    # 2. Incremental _folded update avoids rebuilding folded map on recovered files.
+    f_root = tmp_path / "fold_inc"
+    f_root.mkdir()
+    for i in range(64):
+        (f_root / f"ok_{i}.wav").write_bytes(wav_a)
+    bad_files = [f_root / f"bad_{i}.wav" for i in range(8)]
+    for p in bad_files:
+        p.write_bytes(b"")
+    db_f = tmp_path / "fold_inc.sqlite3"
+    s_f = LibraryStore(db_f)
+    try:
+        r_f = s_f.add_root(f_root)
+        sc_f = LibraryScanner(db_f)
+        assert sc_f.scan_root(r_f.id).errors == len(bad_files)
+        for p in bad_files:
+            p.write_bytes(wav_a)
+        idx_cls = scanner_mod._ParentScopedCaseIndex
+        orig_get = idx_cls._get_folded_for_parent
+        build_sizes: list[int] = []
+
+        def _spy_get(self, key: str):
+            if key not in self._folded:
+                bkt = self._by_parent.get(key, {})
+                build_sizes.append(len(bkt) if isinstance(bkt, dict) else 1)
+            return orig_get(self, key)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(idx_cls, "_get_folded_for_parent", _spy_get)
+            rep_f = sc_f.retry_scan_errors(
+                error_ids=[e.id for e in s_f.list_scan_errors()]
+            )
+        assert rep_f.recovered == len(bad_files)
+        assert len(build_sizes) == 1
+        assert build_sizes[0] == 64
+    finally:
+        s_f.close()
+
+    # 3. Single scan_errors query per root + nested dir/removed subtree reconcile.
+    n_root = tmp_path / "nested_root"
+    n_root.mkdir()
+    for i in range(4):
+        (n_root / f"d{i}").mkdir()
+    p_dir = n_root / "parent"
+    ok_child = p_dir / "ok_sub"
+    rm_child = p_dir / "rm_sub"
+    locked_child = p_dir / "locked_sub"
+    ok_child.mkdir(parents=True)
+    rm_child.mkdir(parents=True)
+    locked_child.mkdir(parents=True)
+    (ok_child / "ok.wav").write_bytes(wav_a)
+    (rm_child / "gone.wav").write_bytes(b"")
+    (locked_child / "keep_bad.wav").write_bytes(b"")
+
+    real_scandir = scanner_mod.safe_scandir
+
+    def _deny_set(blocked: set[Path]):
+        def _wrap(path: Path | str):
+            if Path(path) in blocked:
+                raise PermissionError("simulated")
+            return real_scandir(path)
+
+        return _wrap
+
+    db_n = tmp_path / "nested.sqlite3"
+    s_n = LibraryStore(db_n)
+    try:
+        r_n = s_n.add_root(n_root)
+        sc_n = LibraryScanner(db_n)
+        with monkeypatch.context() as mp:
+            mp.setattr(scanner_mod, "safe_scandir", _deny_set({ok_child}))
+            assert sc_n.scan_root(r_n.id).errors == 3
+        with monkeypatch.context() as mp:
+            mp.setattr(scanner_mod, "safe_scandir", _deny_set({p_dir}))
+            assert sc_n.scan_root(r_n.id).errors == 1
+        with s_n.transaction() as db:
+            for i in range(4):
+                db.execute(
+                    "INSERT INTO scan_errors(root_id,rel_path,entry_type) "
+                    "VALUES (?,?,'dir')",
+                    (r_n.id, f"d{i}"),
+                )
+            db.executemany(
+                "INSERT INTO scan_errors(root_id,rel_path,entry_type,ignored) "
+                "VALUES (?,?,'file',1)",
+                [(r_n.id, f"Other/x{i}.wav") for i in range(16)],
+            )
+        rm_child.rename(tmp_path / "moved_outside_sub")
+
+        seen_other = 0
+        old_open = scanner_mod.open_connection
+
+        def _obs_open(*args, **kwargs):
+            conn = old_open(*args, **kwargs)
+            old_rf = conn.row_factory
+
+            def _rf(cursor, values):
+                nonlocal seen_other
+                if any(
+                    isinstance(v, str) and v.startswith("Other/") for v in values
+                ):
+                    seen_other += 1
+                return old_rf(cursor, values)
+
+            conn.row_factory = _rf
+            return conn
+
+        target_ids = [
+            e.id
+            for e in s_n.list_scan_errors()
+            if e.rel_path == "parent" or e.rel_path.startswith("d")
+        ]
+        assert len(target_ids) == 5
+        with monkeypatch.context() as mp:
+            mp.setattr(scanner_mod, "open_connection", _obs_open)
+            mp.setattr(scanner_mod, "safe_scandir", _deny_set({locked_child}))
+            rep_n = sc_n.retry_scan_errors(error_ids=target_ids)
+        assert rep_n.recovered == 5
+        assert seen_other <= 16
+        rem_rels = sorted(e.rel_path for e in s_n.list_scan_errors())
+        assert rem_rels == ["parent/locked_sub", "parent/locked_sub/keep_bad.wav"]
+        assert s_n.total_file_count() == 1
+
+        # Same-batch parent (smaller id) + child dir (larger id) must not double-recover.
+        (locked_child / "keep_bad.wav").write_bytes(wav_a)
+        with s_n.transaction() as db:
+            db.execute(
+                "DELETE FROM scan_errors WHERE root_id = ? AND rel_path = ?",
+                (r_n.id, "parent/locked_sub"),
+            )
+            cur_p = db.execute(
+                "INSERT INTO scan_errors(root_id,rel_path,entry_type) "
+                "VALUES (?,'parent','dir')",
+                (r_n.id,),
+            )
+            cur_c = db.execute(
+                "INSERT INTO scan_errors(root_id,rel_path,entry_type) "
+                "VALUES (?,'parent/locked_sub','dir')",
+                (r_n.id,),
+            )
+            parent_eid = int(cur_p.lastrowid)
+            child_eid = int(cur_c.lastrowid)
+        assert parent_eid < child_eid
+        rep_pair = sc_n.retry_scan_errors(error_ids=[parent_eid, child_eid])
+        assert rep_pair.recovered == 1
+        assert s_n.total_file_count() == 2
+        assert s_n.list_scan_errors() == []
+    finally:
+        s_n.close()
+
+    # 4. Banner distinguishes recovered dir entries from indexed files & remaining count.
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    pytest.importorskip("PySide6")
+    from PySide6.QtWidgets import QApplication
+
+    from audiosearch.browser.scan_errors_dialog import ScanErrorsDialog
+
+    b_root = tmp_path / "banner_root"
+    pack = b_root / "pack"
+    pack.mkdir(parents=True)
+    (pack / "empty.wav").write_bytes(b"")
+    db_b = tmp_path / "banner.sqlite3"
+    s_b = LibraryStore(db_b)
+    try:
+        r_b = s_b.add_root(b_root)
+        sc_b = LibraryScanner(db_b)
+        with monkeypatch.context() as mp:
+            mp.setattr(scanner_mod, "safe_scandir", _deny_set({pack}))
+            assert sc_b.scan_root(r_b.id).errors == 1
+        app = QApplication.instance() or QApplication([])
+        dlg = ScanErrorsDialog(s_b)
+        try:
+            dlg._on_retry_selected()
+            deadline = time.monotonic() + 5.0
+            while not dlg._notified_report and time.monotonic() < deadline:
+                app.processEvents()
+                time.sleep(0.01)
+            assert dlg._notified_report is True
+            txt = dlg.banner_label.text()
+            assert "成功入库 0 个文件" in txt
+            assert "恢复异常项 1" in txt
+            assert "当前列表剩余 1" in txt
+            assert "成功入库 1" not in txt
+        finally:
+            dlg.close()
+            app.processEvents()
+    finally:
+        s_b.close()
