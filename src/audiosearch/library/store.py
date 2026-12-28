@@ -37,10 +37,10 @@ from audiosearch.library.peaks import (
 )
 from audiosearch.library.schema import (
     MIN_FILES_FOR_ANALYZE,
-    _has_sqlite_stat1,
     _probe_table_rows_at_least,
     backfill_natural_sort_columns,
     ensure_schema,
+    has_files_stat1,
     is_natural_sort_indexed,
     is_sqlite_stat1_truncated,
     open_connection,
@@ -475,20 +475,20 @@ class LibraryStore:
             major_delta = int(changed_rows) >= max(5_000, total_est // 10)
         ran_full = False
         if has_enough_files:
-            has_stat1 = _has_sqlite_stat1(conn)
-            truncated = is_sqlite_stat1_truncated(conn)
-            if force or major_delta or not has_stat1 or truncated:
+            has_files_stats = has_files_stat1(conn)
+            need_full = force or major_delta or not has_files_stats
+            if not need_full:
+                try:
+                    conn.execute("PRAGMA optimize")
+                except sqlite3.Error:
+                    pass
+            if need_full or is_sqlite_stat1_truncated(conn):
                 try:
                     conn.execute("PRAGMA analysis_limit = 0")
                 except sqlite3.Error:
                     pass
                 conn.execute("ANALYZE")
                 ran_full = True
-        try:
-            conn.execute("PRAGMA analysis_limit = 0")
-            conn.execute("PRAGMA optimize")
-        except sqlite3.Error:
-            pass
         conn.commit()
         return ran_full or repaired_fts
 

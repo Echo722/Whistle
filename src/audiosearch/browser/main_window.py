@@ -5511,23 +5511,40 @@ class BrowserWindow(QMainWindow):
         thread: threading.Thread | None,
         scanner: LibraryScanner | None,
     ) -> None:
-        self._error_retry_thread = thread
-        self._error_retry_scanner = scanner
+        if scanner is not None:
+            self._error_retry_thread = thread
+            self._error_retry_scanner = scanner
+        elif thread is None or self._error_retry_thread is thread:
+            self._error_retry_thread = None
+            self._error_retry_scanner = None
 
     def open_scan_errors_dialog(self, *, root_id: int | None = None) -> None:
         if self._closing:
             return
         from audiosearch.browser.scan_errors_dialog import ScanErrorsDialog
 
+        dlg_ref: list[ScanErrorsDialog] = []
+
+        def _is_busy() -> bool:
+            if self._scan_thread is not None and self._scan_thread.is_alive():
+                return True
+            eth = self._error_retry_thread
+            if eth is not None and eth.is_alive():
+                own = dlg_ref[0]._retry_thread if dlg_ref else None
+                if eth is not own:
+                    return True
+            return False
+
         dlg = ScanErrorsDialog(
             self.store,
             initial_root_id=root_id,
             include_videos=self._index_video_files,
             on_changed=self._on_scan_errors_changed,
-            is_scan_busy=lambda: self._scan_thread is not None and self._scan_thread.is_alive(),
+            is_scan_busy=_is_busy,
             on_retry_lifecycle=self._set_error_retry_task,
             parent=self,
         )
+        dlg_ref.append(dlg)
         dlg.exec()
 
     def _on_scan_errors_changed(self, recovered_files: bool) -> None:

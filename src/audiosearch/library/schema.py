@@ -682,6 +682,18 @@ def _has_sqlite_stat1(conn: sqlite3.Connection) -> bool:
     )
 
 
+def has_files_stat1(conn: sqlite3.Connection) -> bool:
+    """Return True when ``sqlite_stat1`` exists and already holds statistics for ``files``."""
+    if not _has_sqlite_stat1(conn):
+        return False
+    return (
+        conn.execute(
+            "SELECT 1 FROM sqlite_stat1 WHERE tbl = 'files' LIMIT 1"
+        ).fetchone()
+        is not None
+    )
+
+
 def _probe_table_rows_at_least(
     conn: sqlite3.Connection, table_name: str, threshold: int
 ) -> bool:
@@ -751,21 +763,29 @@ def repair_fts_stat1_if_poisoned(conn: sqlite3.Connection) -> bool:
     nums = _parse_stat1_ints(row[0])
     if not nums or nums[0] >= FTS_STAT1_POISON_THRESHOLD:
         return False
-    if _probe_table_rows_at_least(conn, "files_fts_data", 10):
+    cur_est = max(0, int(nums[0]))
+    if not _probe_table_rows_at_least(conn, "files_fts_data", 10):
+        conn.execute("DELETE FROM sqlite_stat1 WHERE tbl = 'files_fts_data'")
+        conn.commit()
+        return True
+    if cur_est < 10 or _probe_table_rows_at_least(conn, "files_fts_data", cur_est * 2):
         return refresh_fts_stats(conn)
-    # Table is still empty/tiny but already carries a poisoned stat1 value (e.g. '2')
-    # written by an older release; clear it so subsequent connections do not full-scan.
-    conn.execute("DELETE FROM sqlite_stat1 WHERE tbl = 'files_fts_data'")
-    conn.commit()
-    return True
+    return False
 
 
 def is_sqlite_stat1_truncated(conn: sqlite3.Connection) -> bool:
-    """Return True if ``sqlite_stat1`` shows low-cardinality truncation from ``analysis_limit=1000``."""
+    """Return True if ``sqlite_stat1`` shows low-cardinality truncation (e.g. 1001 or 2001 cap)."""
     if not _has_sqlite_stat1(conn):
         return False
-    root_row = conn.execute("SELECT COUNT(*) FROM roots").fetchone()
-    root_count = max(1, int(root_row[0]) if root_row is not None else 1)
+    root_row = conn.execute(
+        "SELECT COUNT(*), "
+        "COALESCE(SUM(CASE WHEN file_count > 0 THEN 1 ELSE 0 END), 0), "
+        "COALESCE(SUM(file_count), 0) "
+        "FROM roots"
+    ).fetchone()
+    all_roots = max(1, int(root_row[0] or 0) if root_row is not None else 1)
+    pop_roots = int(root_row[1] or 0) if root_row is not None else 0
+    sum_files = int(root_row[2] or 0) if root_row is not None else 0
 
     rf_row = conn.execute(
         "SELECT stat FROM sqlite_stat1 WHERE tbl = 'files' AND idx = 'idx_files_root_folder'"
@@ -774,7 +794,20 @@ def is_sqlite_stat1_truncated(conn: sqlite3.Connection) -> bool:
         nums = _parse_stat1_ints(rf_row[0])
         if len(nums) >= 2:
             total_est, per_root_est = nums[0], nums[1]
-            if total_est >= 20_000 and per_root_est <= 1_500 and (total_est / root_count) >= 5_000:
+            eff_total = max(total_est, sum_files)
+            if (
+                pop_roots > 0
+                and sum_files > 0
+                and abs(sum_files - total_est) <= max(100, int(total_est * 0.2))
+            ):
+                eff_roots = max(1, pop_roots)
+            else:
+                eff_roots = all_roots
+            expected_avg = eff_total / eff_roots
+            # Untruncated ANALYZE mathematically satisfies per_root_est >= total_est / K >= total_est / all_roots.
+            # Any >15% shortfall (such as PRAGMA optimize writing '3000 2001' or '75000 2001',
+            # or legacy analysis_limit=1000 writing '1140000 1001') indicates truncation/staleness.
+            if eff_total >= MIN_FILES_FOR_ANALYZE and per_root_est < expected_avg * 0.85:
                 return True
 
     ch_row = conn.execute(
@@ -784,7 +817,7 @@ def is_sqlite_stat1_truncated(conn: sqlite3.Connection) -> bool:
         nums = _parse_stat1_ints(ch_row[0])
         if len(nums) >= 2:
             total_est, per_ch_est = nums[0], nums[1]
-            if total_est >= 50_000 and per_ch_est <= 1_500 and (total_est / 16.0) >= 3_000:
+            if total_est >= 45_000 and per_ch_est <= 2_500 and (total_est / 16.0) >= 2_800:
                 return True
 
     return False
