@@ -92,6 +92,7 @@ from audiosearch.browser.file_table import (
     FileTableModel,
     FileTableView,
     MountedFolderNode,
+    resolve_table_store_sort_column,
 )
 from audiosearch.browser.folder_tree import FolderTree, TreeLocation
 from audiosearch.browser.inspector import InspectorPanel
@@ -151,8 +152,10 @@ from audiosearch.library.scanner import LibraryScanner, ScanProgress, ScanReport
 from audiosearch.library.search_syntax import (
     extract_absolute_path_query,
     filter_records_by_me_query,
+    has_positive_keyword_terms,
 )
 from audiosearch.library.store import (
+    KEYWORD_RELEVANCE_SORT,
     FileRecord,
     LibraryStore,
     QueryFilter,
@@ -494,6 +497,7 @@ class _QueryWorker:
         cancel_ev: threading.Event,
     ) -> tuple[int, list[FileRecord], list[tuple[Any, str, bool]], Any] | None:
         query, root_id, folder_id, rel_path, include_sub, sort_col, sort_asc, filters = params
+        store_sort_col = resolve_table_store_sort_column(sort_col)
         folders: list[tuple[Any, str, bool]] = []
         if not include_sub and root_id is not None:
             root_obj = self._store.get_root(root_id)
@@ -507,7 +511,7 @@ class _QueryWorker:
                 if filters is not None and filters.online_only and not is_on:
                     continue
                 folders.append((f, full, is_on))
-            if sort_col == "filename" and not sort_asc:
+            if sort_col in ("filename", "rel_path") and not sort_asc:
                 folders.reverse()
         elif (
             not include_sub
@@ -556,7 +560,7 @@ class _QueryWorker:
                         is_on,
                     )
                 )
-            if sort_col == "filename" and not sort_asc:
+            if sort_col in ("filename", "rel_path") and not sort_asc:
                 folders.reverse()
         if cancel_ev.is_set():
             return None
@@ -578,7 +582,7 @@ class _QueryWorker:
             folder_id=folder_id,
             folder_rel_path=rel_path,
             include_subfolders=include_sub,
-            sort_column=sort_col,
+            sort_column=store_sort_col,
             sort_asc=sort_asc,
             filters=filters,
             total_count=total,
@@ -600,7 +604,7 @@ class _QueryWorker:
                     folder_id=folder_id,
                     folder_rel_path=rel_path,
                     include_subfolders=include_sub,
-                    sort_column=sort_col,
+                    sort_column=store_sort_col,
                     sort_asc=sort_asc,
                     filters=filters,
                 )
@@ -615,7 +619,7 @@ class _QueryWorker:
                             folder_id=folder_id,
                             folder_rel_path=rel_path,
                             include_subfolders=include_sub,
-                            sort_column=sort_col,
+                            sort_column=store_sort_col,
                             sort_asc=sort_asc,
                             filters=filters,
                             total_count=total,
@@ -1873,7 +1877,10 @@ class BrowserWindow(QMainWindow):
         self._selection: tuple[float, float] | None = None
         self._pending_seek_sec: float = 0.0
         self._sort_column = self._settings.sort_column
+        if self._sort_column == KEYWORD_RELEVANCE_SORT:
+            self._sort_column = "filename"
         self._sort_asc = self._settings.sort_asc
+        self._keyword_sort_override: bool = False
         self._saved_sort_before_recent: tuple[str, bool] | None = None
         self._active_sidebar: SidebarViewTarget | None = None
         self._dup_mode = False
@@ -2878,7 +2885,7 @@ class BrowserWindow(QMainWindow):
             if self._saved_sort_before_recent is not None
             else self._sort_asc
         )
-        if saved_sort in AI_COL_KEYS or saved_sort == "played_at":
+        if saved_sort in AI_COL_KEYS or saved_sort in ("played_at", KEYWORD_RELEVANCE_SORT):
             saved_sort = "filename"
         is_max = self.isMaximized()
         if is_max:
@@ -3316,6 +3323,7 @@ class BrowserWindow(QMainWindow):
         if has_sim:
             self._leave_similar_for_navigation()
         elif has_kw:
+            self._keyword_sort_override = False
             self._set_search_input_silently("")
         return True
 
@@ -3630,6 +3638,7 @@ class BrowserWindow(QMainWindow):
                 self._update_ai_banner_idle()
                 self._dispatch_query()
             return
+        self._keyword_sort_override = False
         self._search_timer.start()
         if text.strip():
             self._history_record_timer.start()
@@ -3726,7 +3735,13 @@ class BrowserWindow(QMainWindow):
             self._apply_col_layout("keyword", snapshot_previous=not was_dup)
             self.ai_banner.setVisible(False)
             self.ai_load_more_btn.setVisible(False)
-            self._sync_sort_indicator(self._sort_column, self._sort_asc)
+            self._keyword_sort_override = False
+            kw_text = self.search_input.text()
+            kw_is_abs = extract_absolute_path_query(kw_text) is not None
+            if self._should_use_keyword_relevance(kw_text, is_abs_path=kw_is_abs):
+                self._sync_sort_indicator(KEYWORD_RELEVANCE_SORT, True)
+            else:
+                self._sync_sort_indicator(self._sort_column, self._sort_asc)
             if dispatch:
                 self._dispatch_query()
 
@@ -3737,8 +3752,12 @@ class BrowserWindow(QMainWindow):
             self.table_view.scrollToTop()
             return
         if sort_column in AI_COL_KEYS:
-            self._sync_sort_indicator(self._sort_column, self._sort_asc)
+            self._sync_sort_indicator(
+                self.table_model.sort_column, self.table_model.sort_asc
+            )
             return
+        if (not self._ai_mode) and bool(self.search_input.text().strip()):
+            self._keyword_sort_override = True
         self._saved_sort_before_recent = None
         self._sort_column = sort_column
         self._sort_asc = ascending
@@ -3779,12 +3798,28 @@ class BrowserWindow(QMainWindow):
             include_hidden=False,
         )
 
+    def _should_use_keyword_relevance(self, query_text: str, *, is_abs_path: bool) -> bool:
+        if self._ai_mode or self._dup_mode or self._similar_request is not None:
+            return False
+        if self._keyword_sort_override:
+            return False
+        if is_abs_path:
+            return False
+        return has_positive_keyword_terms(query_text)
+
     def _sync_sort_indicator(self, sort_column: str, ascending: bool) -> None:
+        header = self.table_view.horizontalHeader()
+        if sort_column in (KEYWORD_RELEVANCE_SORT, "played_at"):
+            blocked = header.blockSignals(True)
+            try:
+                header.setSortIndicator(-1, Qt.SortOrder.AscendingOrder)
+            finally:
+                header.blockSignals(blocked)
+            return
         col_keys = [c[0] for c in COLUMNS]
         if sort_column not in col_keys or sort_column in NON_SORTABLE_COL_KEYS:
             return
         sort_idx = col_keys.index(sort_column)
-        header = self.table_view.horizontalHeader()
         blocked = header.blockSignals(True)
         try:
             header.setSortIndicator(
@@ -3858,14 +3893,19 @@ class BrowserWindow(QMainWindow):
             include_sub = False
         else:
             include_sub = not self._is_directory_browse_mode(scope, filters)
+        use_kw_rel = self._should_use_keyword_relevance(
+            query_text, is_abs_path=is_abs_path
+        )
+        eff_sort_col = KEYWORD_RELEVANCE_SORT if use_kw_rel else self._sort_column
+        eff_sort_asc = True if use_kw_rel else self._sort_asc
         params = (
             query_text,
             scope["root_id"],
             scope["folder_id"],
             scope["folder_rel_path"],
             include_sub,
-            self._sort_column,
-            self._sort_asc,
+            eff_sort_col,
+            eff_sort_asc,
             filters,
         )
         self._query_worker.submit(
@@ -3955,7 +3995,10 @@ class BrowserWindow(QMainWindow):
             view_str = f"{total_count:,} 条"
         self.count_label.setText(view_str)
         self.status_total.setText(f"总库: {total_lib:,} 条")
-        self.status_view.setText(f"当前: {view_str}")
+        if sort_col == KEYWORD_RELEVANCE_SORT:
+            self.status_view.setText(f"当前: {view_str} · 按相关度")
+        else:
+            self.status_view.setText(f"当前: {view_str}")
 
     @Slot(int, str)
     def _on_query_failed(self, generation: int, message: str) -> None:
@@ -4402,6 +4445,7 @@ class BrowserWindow(QMainWindow):
 
         self._search_timer.stop()
         self._history_record_timer.stop()
+        self._keyword_sort_override = False
         self._leave_recent_sort_if_needed()
         self._active_sidebar = None
         self._similar_request = None
@@ -6350,7 +6394,12 @@ class BrowserWindow(QMainWindow):
             self._apply_col_layout("keyword")
             self.ai_banner.setVisible(False)
             self.ai_load_more_btn.setVisible(False)
-            self._sync_sort_indicator(self._sort_column, self._sort_asc)
+            self._keyword_sort_override = False
+            kw_is_abs = extract_absolute_path_query(target_query) is not None
+            if self._should_use_keyword_relevance(target_query, is_abs_path=kw_is_abs):
+                self._sync_sort_indicator(KEYWORD_RELEVANCE_SORT, True)
+            else:
+                self._sync_sort_indicator(self._sort_column, self._sort_asc)
             self._dispatch_query(scroll_to_top=True)
 
     @Slot(int, object)
@@ -6587,6 +6636,7 @@ class BrowserWindow(QMainWindow):
         if entry.mode == "ai":
             self._dispatch_ai_search()
         else:
+            self._keyword_sort_override = False
             self._dispatch_query()
 
     @Slot(int)
@@ -7321,7 +7371,8 @@ class BrowserWindow(QMainWindow):
         if (
             not self.table_model.is_ai_mode
             and not self.table_model.is_duplicate_mode
-            and self._sort_column in ("filename", "rel_path")
+            and self.table_model.sort_column
+            in ("filename", "rel_path", KEYWORD_RELEVANCE_SORT)
         ):
             self._dispatch_query(scroll_to_top=False)
 

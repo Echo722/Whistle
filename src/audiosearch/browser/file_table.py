@@ -93,6 +93,18 @@ RAM_INDEX_MIN_ROWS = 2_000
 RAM_INDEX_MAX_CACHED_VIEWS = 3
 
 
+def resolve_table_store_sort_column(sort_column: str) -> str:
+    """Map UI table sort column keys to LibraryStore SQL sort columns.
+
+    Clicking the 名称 (``filename``) column header sorts by natural relative path
+    (matching REAPER Media Explorer's File column) while keeping the sort indicator
+    on column 0.
+    """
+    if sort_column == "filename":
+        return "rel_path"
+    return sort_column
+
+
 @dataclass(frozen=True, slots=True)
 class MountedFolderNode:
     """Folder-like row representing a collection-mounted directory or root in the file table."""
@@ -582,9 +594,10 @@ class FileTableModel(QAbstractTableModel):
             and sort_column != "played_at"
             and not recent_filter
         ):
+            store_sort_col = resolve_table_store_sort_column(sort_column)
             cache_key = (
                 new_view_key,
-                sort_column,
+                store_sort_col,
                 bool(sort_asc),
                 self._file_total_count,
                 self._store.index_version,
@@ -603,7 +616,7 @@ class FileTableModel(QAbstractTableModel):
                         "folder_id": folder_id,
                         "folder_rel_path": folder_rel_path,
                         "include_subfolders": include_subfolders,
-                        "sort_column": sort_column,
+                        "sort_column": store_sort_col,
                         "sort_asc": sort_asc,
                         "filters": filters,
                     },
@@ -732,7 +745,7 @@ class FileTableModel(QAbstractTableModel):
                 "folder_id": self._folder_id,
                 "folder_rel_path": self._folder_rel_path,
                 "include_subfolders": self._include_subfolders,
-                "sort_column": self._sort_column,
+                "sort_column": resolve_table_store_sort_column(self._sort_column),
                 "sort_asc": self._sort_asc,
                 "filters": self._filters,
                 "total_count": self._file_total_count,
@@ -819,7 +832,11 @@ class FileTableModel(QAbstractTableModel):
             )
             return
         attr_map = {
-            "filename": lambda r: natural_sort_key(r.filename),
+            "filename": lambda r: (
+                natural_path_sort_key(r.rel_path),
+                natural_sort_key(r.filename),
+                r.id,
+            ),
             "favorite": lambda r: 1 if r.favorite else 0,
             "description": lambda r: natural_sort_key(r.description),
             "duration_sec": lambda r: r.duration_sec,
@@ -829,7 +846,7 @@ class FileTableModel(QAbstractTableModel):
             "ext": lambda r: natural_sort_key(r.ext),
             "size_bytes": lambda r: r.size_bytes,
             "package": lambda r: natural_sort_key(r.package),
-            "rel_path": lambda r: natural_path_sort_key(r.rel_path),
+            "rel_path": lambda r: (natural_path_sort_key(r.rel_path), r.id),
         }
         key_fn = attr_map.get(sort_column, attr_map["filename"])
         self._ai_records.sort(key=key_fn, reverse=not ascending)
@@ -1000,6 +1017,8 @@ class FileTableModel(QAbstractTableModel):
                 return title
             if role == Qt.ItemDataRole.ToolTipRole and key == MARK_COL_KEY:
                 return "当前展示中已试听标记（•），切换目录/搜索自动清零，右键可手动切换或清空"
+            if role == Qt.ItemDataRole.ToolTipRole and key == "filename":
+                return "按路径自然排序（同目录素材成组排列，与 REAPER Media Explorer 的 File 列一致）"
         return None
 
     def sort(self, column: int, order: Qt.SortOrder = Qt.SortOrder.AscendingOrder) -> None:  # noqa: N802
@@ -1603,7 +1622,7 @@ class FileTableView(QTableView):
             return
         col_keys = [c[0] for c in COLUMNS]
         sort_key = self._file_model.sort_column
-        sort_idx = col_keys.index(sort_key) if sort_key in col_keys else 0
+        sort_idx = col_keys.index(sort_key) if sort_key in col_keys else -1
         sort_order = (
             Qt.SortOrder.AscendingOrder if self._file_model.sort_asc else Qt.SortOrder.DescendingOrder
         )
