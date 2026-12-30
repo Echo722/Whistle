@@ -990,10 +990,18 @@ def apply_theme(app: QApplication, ui_scale: str | None = None) -> UiScaleSpec:
     if ui_scale is not None:
         _ACTIVE_UI_SCALE = normalize_ui_scale(ui_scale)
     st = app.style()
-    if st is None or st.objectName().lower() != "fusion":
+    need_style = st is None or st.objectName().lower() != "fusion"
+    if need_style:
         app.setStyle("Fusion")
-    app.setPalette(dark_palette())
-    app.setStyleSheet(build_stylesheet(_ACTIVE_UI_SCALE))
+    qss = build_stylesheet(_ACTIVE_UI_SCALE)
+    if (
+        need_style
+        or getattr(app, "_whistle_applied_qss", None) != qss
+        or app.styleSheet() != qss
+    ):
+        app.setPalette(dark_palette())
+        app.setStyleSheet(qss)
+        app._whistle_applied_qss = qss  # type: ignore[attr-defined]
     return UI_SCALE_PRESETS[_ACTIVE_UI_SCALE]
 
 
