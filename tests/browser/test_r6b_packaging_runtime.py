@@ -153,6 +153,7 @@ def test_packaging_spec_and_launcher_are_valid():
         "open_clip",
         "torch",
         "audiosearch_spot_bridge.lua",
+        "whistle_find_similar.lua",
         "audiosearch.ico",
         'name="Whistle"',
     ):

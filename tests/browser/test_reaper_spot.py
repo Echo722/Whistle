@@ -182,3 +182,92 @@ def test_reaper_spot_handles_permission_error_gracefully(tmp_path: Path, monkeyp
     res = client.spot(wav)
     assert res.ok is False
     assert "无权限写入" in res.message
+
+
+def test_reaper_presence_and_poll_similar_requests(tmp_path: Path):
+    channel = tmp_path / "spot"
+    client = ReaperSpotClient(channel)
+    client.publish_whistle_presence(alive=True, pid=1234, hwnd=5678, no_focus=True)
+    fields = decode_message(client.whistle_presence_path.read_bytes())
+    assert fields is not None
+    assert fields["protocol"] == SPOT_PROTOCOL
+    assert fields["pid"] == "1234"
+    assert fields["hwnd"] == "5678"
+    assert fields["no_focus"] == "1"
+
+    client.publish_whistle_presence(alive=False)
+    closed = decode_message(client.whistle_presence_path.read_bytes())
+    assert closed is not None and closed["protocol"] == "closed"
+
+    req_dir = client.to_whistle_dir
+    req_dir.mkdir(parents=True, exist_ok=True)
+    now = time.time()
+    # Valid slice request with Chinese path
+    atomic_write(
+        req_dir / "001.req",
+        encode_message(
+            {
+                "protocol": SPOT_PROTOCOL,
+                "command": "find_similar",
+                "request_id": "slice-1",
+                "epoch": now,
+                "mode": "slice",
+                "path": "D:/项目/火球冲击.wav",
+                "start_sec": 0.25,
+                "end_sec": 0.85,
+                "label": "火球切片",
+            }
+        ),
+    )
+    # Valid bounce request with empty range
+    atomic_write(
+        req_dir / "002.req",
+        encode_message(
+            {
+                "protocol": SPOT_PROTOCOL,
+                "command": "find_similar",
+                "request_id": "bounce-1",
+                "epoch": now,
+                "mode": "bounce",
+                "path": "D:/tmp/reaper_sim_1.wav",
+                "start_sec": "",
+                "end_sec": "",
+                "label": "Post-FX 叠层",
+            }
+        ),
+    )
+    # Incomplete request (no end=1) must be left untouched while fresh
+    partial = req_dir / "003.req"
+    partial.write_text("protocol=spot1\ncommand=find_similar\n", encoding="utf-8")
+
+    # Stale request must be dropped silently
+    stale = req_dir / "004.req"
+    atomic_write(
+        stale,
+        encode_message(
+            {
+                "protocol": SPOT_PROTOCOL,
+                "command": "find_similar",
+                "request_id": "stale-1",
+                "epoch": now - 120.0,
+                "mode": "slice",
+                "path": "D:/old.wav",
+            }
+        ),
+    )
+    import os
+
+    old_ts = now - 120.0
+    os.utime(stale, (old_ts, old_ts))
+
+    reqs = client.poll_similar_requests(max_age_sec=30.0)
+    assert [r.request_id for r in reqs] == ["slice-1", "bounce-1"]
+    assert reqs[0].mode == "slice"
+    assert reqs[0].path == Path("D:/项目/火球冲击.wav")
+    assert reqs[0].start_sec == 0.25
+    assert reqs[0].end_sec == 0.85
+    assert reqs[1].mode == "bounce"
+    assert reqs[1].start_sec is None and reqs[1].end_sec is None
+    assert partial.exists()
+    assert not stale.exists()
+    assert not (req_dir / "001.req").exists()

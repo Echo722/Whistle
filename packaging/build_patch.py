@@ -118,9 +118,10 @@ def build_patch(
                 continue
             files_to_pack.append((file_path, f"whistle_cli/{rel.as_posix()}"))
 
-    src_lua = root / "reaper" / "audiosearch_spot_bridge.lua"
-    if src_lua.is_file():
-        files_to_pack.append((src_lua, "reaper/audiosearch_spot_bridge.lua"))
+    for lua_name in ("audiosearch_spot_bridge.lua", "whistle_find_similar.lua"):
+        src_lua = root / "reaper" / lua_name
+        if src_lua.is_file():
+            files_to_pack.append((src_lua, f"reaper/{lua_name}"))
 
     try:
         with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:

@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 SCRIPT_FILENAME = "audiosearch_spot_bridge.lua"
+SIMILAR_SCRIPT_FILENAME = "whistle_find_similar.lua"
 SCRIPT_SUBDIR = "AudioSearchTool"
 STARTUP_MARKER_BEGIN = "-- >>> AudioSearchTool Spot Bridge (auto-managed) >>>"
 STARTUP_MARKER_END = "-- <<< AudioSearchTool Spot Bridge <<<"
@@ -101,6 +102,9 @@ class ReaperBridgeInstallState:
     script_up_to_date: bool
     startup_lua_path: Path
     startup_registered: bool
+    similar_script_dest: Path | None = None
+    similar_script_installed: bool = False
+    similar_script_up_to_date: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -115,21 +119,21 @@ class ReaperMediaCopyState:
     reason: str = ""
 
 
-def find_bundled_spot_script() -> Path | None:
-    """Locate bundled ``audiosearch_spot_bridge.lua`` across patch, frozen, package, and repo paths."""
+def _find_bundled_reaper_script(filename: str) -> Path | None:
+    """Locate a bundled REAPER Lua script across patch, frozen, package, and repo paths."""
     candidates: list[Path] = []
     patch_dir = os.environ.get("WHISTLE_PATCH_DIR", "").strip()
     if patch_dir:
         base = Path(patch_dir)
-        candidates.append(base / "reaper" / SCRIPT_FILENAME)
-        candidates.append(base / "audiosearch" / "browser" / "resources" / SCRIPT_FILENAME)
+        candidates.append(base / "reaper" / filename)
+        candidates.append(base / "audiosearch" / "browser" / "resources" / filename)
     meipass = getattr(sys, "_MEIPASS", None)
     if meipass:
         base = Path(str(meipass))
-        candidates.append(base / "reaper" / SCRIPT_FILENAME)
-        candidates.append(base / "audiosearch" / "browser" / "resources" / SCRIPT_FILENAME)
-    candidates.append(Path(__file__).resolve().parent / "resources" / SCRIPT_FILENAME)
-    candidates.append(Path(__file__).resolve().parents[3] / "reaper" / SCRIPT_FILENAME)
+        candidates.append(base / "reaper" / filename)
+        candidates.append(base / "audiosearch" / "browser" / "resources" / filename)
+    candidates.append(Path(__file__).resolve().parent / "resources" / filename)
+    candidates.append(Path(__file__).resolve().parents[3] / "reaper" / filename)
     for cand in candidates:
         try:
             if cand.is_file():
@@ -137,6 +141,16 @@ def find_bundled_spot_script() -> Path | None:
         except OSError:
             continue
     return None
+
+
+def find_bundled_spot_script() -> Path | None:
+    """Locate bundled ``audiosearch_spot_bridge.lua`` across patch, frozen, package, and repo paths."""
+    return _find_bundled_reaper_script(SCRIPT_FILENAME)
+
+
+def find_bundled_similar_script() -> Path | None:
+    """Locate bundled ``whistle_find_similar.lua`` across patch, frozen, package, and repo paths."""
+    return _find_bundled_reaper_script(SIMILAR_SCRIPT_FILENAME)
 
 
 def default_reaper_resource_dir() -> Path:
@@ -199,13 +213,16 @@ def inspect_reaper_install(
     reaper_dir: Path | None = None,
     *,
     source_script: Path | None = None,
+    source_similar_script: Path | None = None,
 ) -> ReaperBridgeInstallState:
     """Inspect current installation and ``__startup.lua`` state for REAPER Spot bridge."""
     resolved_dir = Path(reaper_dir) if reaper_dir is not None else default_reaper_resource_dir()
     src = source_script or find_bundled_spot_script()
+    sim_src = source_similar_script or find_bundled_similar_script()
     primary_dest = resolved_dir / "Scripts" / SCRIPT_FILENAME
     legacy_dest = resolved_dir / "Scripts" / SCRIPT_SUBDIR / SCRIPT_FILENAME
     script_dest = primary_dest if primary_dest.is_file() or not legacy_dest.is_file() else legacy_dest
+    similar_dest = resolved_dir / "Scripts" / SIMILAR_SCRIPT_FILENAME
     startup_lua_path = resolved_dir / "Scripts" / "__startup.lua"
 
     reaper_dir_exists = resolved_dir.is_dir()
@@ -216,6 +233,14 @@ def inspect_reaper_install(
             script_up_to_date = script_dest.read_bytes() == src.read_bytes()
         except OSError:
             script_up_to_date = False
+
+    similar_installed = similar_dest.is_file()
+    similar_up_to_date = False
+    if similar_installed and sim_src is not None and sim_src.is_file():
+        try:
+            similar_up_to_date = similar_dest.read_bytes() == sim_src.read_bytes()
+        except OSError:
+            similar_up_to_date = False
 
     startup_registered = False
     if startup_lua_path.is_file():
@@ -233,6 +258,9 @@ def inspect_reaper_install(
         script_up_to_date=script_up_to_date,
         startup_lua_path=startup_lua_path,
         startup_registered=startup_registered,
+        similar_script_dest=similar_dest,
+        similar_script_installed=similar_installed,
+        similar_script_up_to_date=similar_up_to_date,
     )
 
 
@@ -241,17 +269,21 @@ def install_reaper_bridge(
     *,
     enable_startup: bool = True,
     source_script: Path | None = None,
+    source_similar_script: Path | None = None,
 ) -> ReaperBridgeInstallState:
-    """Install or update ``audiosearch_spot_bridge.lua`` and manage ``__startup.lua`` safely."""
+    """Install or update Spot bridge + smart Find Similar Lua scripts and manage ``__startup.lua``."""
     src = source_script or find_bundled_spot_script()
     if src is None or not src.is_file():
         raise FileNotFoundError("未找到内置 REAPER 桥接脚本 audiosearch_spot_bridge.lua")
+    sim_src = source_similar_script or find_bundled_similar_script()
 
     resolved_dir = Path(reaper_dir)
     primary_dest = resolved_dir / "Scripts" / SCRIPT_FILENAME
     legacy_dest = resolved_dir / "Scripts" / SCRIPT_SUBDIR / SCRIPT_FILENAME
+    similar_dest = resolved_dir / "Scripts" / SIMILAR_SCRIPT_FILENAME
     startup_lua_path = resolved_dir / "Scripts" / "__startup.lua"
     src_bytes = src.read_bytes()
+    sim_bytes = sim_src.read_bytes() if (sim_src is not None and sim_src.is_file()) else None
 
     primary_up_to_date = False
     if primary_dest.is_file():
@@ -259,6 +291,13 @@ def install_reaper_bridge(
             primary_up_to_date = primary_dest.read_bytes() == src_bytes
         except OSError:
             primary_up_to_date = False
+
+    similar_up_to_date = True if sim_bytes is None else False
+    if sim_bytes is not None and similar_dest.is_file():
+        try:
+            similar_up_to_date = similar_dest.read_bytes() == sim_bytes
+        except OSError:
+            similar_up_to_date = False
 
     existing = ""
     startup_encoding = "utf-8"
@@ -271,42 +310,63 @@ def install_reaper_bridge(
             ) from exc
 
     has_managed_block = STARTUP_MARKER_BEGIN in existing and STARTUP_MARKER_END in existing
+    existing_norm = existing.replace("\r\n", "\n")
+    managed_block_outdated = (
+        bool(enable_startup) and has_managed_block and (STARTUP_SNIPPET not in existing_norm)
+    )
     has_legacy_subdir_ref = bool(_LEGACY_SUBDIR_REF_RE.search(existing))
     startup_registered = _has_startup_registration(existing)
     legacy_present = legacy_dest.exists()
 
     if (
         primary_up_to_date
+        and similar_up_to_date
         and not legacy_present
         and startup_registered == bool(enable_startup)
+        and not managed_block_outdated
         and (not enable_startup or has_managed_block or not has_legacy_subdir_ref)
     ):
-        return inspect_reaper_install(resolved_dir, source_script=src)
+        return inspect_reaper_install(
+            resolved_dir, source_script=src, source_similar_script=sim_src
+        )
 
     if not primary_up_to_date:
         _atomic_write_bytes(primary_dest, src_bytes)
 
+    if sim_bytes is not None and not similar_up_to_date:
+        _atomic_write_bytes(similar_dest, sim_bytes)
+
     if legacy_present:
         _cleanup_legacy_script(legacy_dest)
 
-    updated = _upsert_startup_block(existing, enable=enable_startup)
-    if updated != existing:
-        if updated:
-            _atomic_write_bytes(startup_lua_path, updated.encode(startup_encoding))
-        elif startup_lua_path.is_file():
-            startup_lua_path.unlink(missing_ok=True)
+    needs_startup_update = (
+        (startup_registered != bool(enable_startup))
+        or managed_block_outdated
+        or (bool(enable_startup) and not has_managed_block and has_legacy_subdir_ref)
+    )
+    if needs_startup_update:
+        updated = _upsert_startup_block(existing, enable=enable_startup)
+        if updated != existing:
+            if updated:
+                _atomic_write_bytes(startup_lua_path, updated.encode(startup_encoding))
+            elif startup_lua_path.is_file():
+                startup_lua_path.unlink(missing_ok=True)
 
-    return inspect_reaper_install(resolved_dir, source_script=src)
+    return inspect_reaper_install(
+        resolved_dir, source_script=src, source_similar_script=sim_src
+    )
 
 
 def uninstall_reaper_bridge(
     reaper_dir: Path,
     *,
     source_script: Path | None = None,
+    source_similar_script: Path | None = None,
 ) -> ReaperBridgeInstallState:
-    """Uninstall ``audiosearch_spot_bridge.lua`` and remove managed/legacy ``__startup.lua`` entries."""
+    """Uninstall Spot bridge + Find Similar scripts and remove managed ``__startup.lua`` entries."""
     resolved_dir = Path(reaper_dir)
     primary_dest = resolved_dir / "Scripts" / SCRIPT_FILENAME
+    similar_dest = resolved_dir / "Scripts" / SIMILAR_SCRIPT_FILENAME
     legacy_dest = resolved_dir / "Scripts" / SCRIPT_SUBDIR / SCRIPT_FILENAME
     startup_lua_path = resolved_dir / "Scripts" / "__startup.lua"
 
@@ -326,9 +386,15 @@ def uninstall_reaper_bridge(
 
     if primary_dest.is_file():
         primary_dest.unlink(missing_ok=True)
+    if similar_dest.is_file():
+        similar_dest.unlink(missing_ok=True)
     _cleanup_legacy_script(legacy_dest)
 
-    return inspect_reaper_install(resolved_dir, source_script=source_script)
+    return inspect_reaper_install(
+        resolved_dir,
+        source_script=source_script,
+        source_similar_script=source_similar_script,
+    )
 
 
 def evaluate_reaper_media_copy(
@@ -479,12 +545,14 @@ __all__ = [
     "ReaperBridgeInstallState",
     "ReaperMediaCopyState",
     "SCRIPT_FILENAME",
+    "SIMILAR_SCRIPT_FILENAME",
     "SCRIPT_SUBDIR",
     "STARTUP_MARKER_BEGIN",
     "STARTUP_MARKER_END",
     "STARTUP_SNIPPET",
     "default_reaper_resource_dir",
     "evaluate_reaper_media_copy",
+    "find_bundled_similar_script",
     "find_bundled_spot_script",
     "inspect_reaper_copy_imported_media",
     "inspect_reaper_install",

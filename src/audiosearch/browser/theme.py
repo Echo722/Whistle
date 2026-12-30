@@ -491,6 +491,22 @@ QPushButton[variant="chip"]:checked {
     border-color: #8A4C38;
     color: #F0A387;
 }
+QPushButton[variant="accentChip"] {
+    background-color: #382822;
+    border: 1px solid #9E553D;
+    border-radius: 6px;
+    color: #F2B59D;
+    font-weight: 600;
+    padding: 3px 10px;
+}
+QPushButton[variant="accentChip"]:hover {
+    background-color: #463129;
+    border-color: #B86449;
+    color: #FFD2C0;
+}
+QPushButton[variant="accentChip"]:pressed {
+    background-color: #2D201B;
+}
 QPushButton[variant="seg"] {
     background-color: transparent;
     border: 1px solid transparent;

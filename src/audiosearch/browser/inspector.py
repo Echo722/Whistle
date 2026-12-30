@@ -531,11 +531,11 @@ class InspectorPanel(QFrame):
 
     def _on_fav_clicked(self, checked: bool) -> None:
         self._update_fav_btn_visual(checked)
-        if self._current_file_id is not None:
+        if self._current_file_id is not None and self._current_file_id > 0:
             self.favoriteToggled.emit(self._current_file_id, bool(checked))
 
     def _on_edit_meta_clicked(self) -> None:
-        if self._current_file_id is not None:
+        if self._current_file_id is not None and self._current_file_id > 0:
             self.editMetadataRequested.emit(self._current_file_id)
 
     def _update_fav_btn_visual(self, favorite: bool) -> None:
@@ -543,14 +543,15 @@ class InspectorPanel(QFrame):
         self.fav_btn.setText("★ 已收藏" if favorite else "☆ 收藏")
 
     def _on_note_text_changed(self) -> None:
-        if self._suppress_note or self._current_file_id is None:
+        if self._suppress_note or self._current_file_id is None or self._current_file_id <= 0:
             return
         self._note_dirty = True
         self._note_timer.start()
 
     def flush_pending_note(self) -> None:
         self._note_timer.stop()
-        if not self._note_dirty or self._current_file_id is None:
+        if not self._note_dirty or self._current_file_id is None or self._current_file_id <= 0:
+            self._note_dirty = False
             return
         self._note_dirty = False
         self.noteChanged.emit(self._current_file_id, self.note_edit.toPlainText())
@@ -613,17 +614,26 @@ class InspectorPanel(QFrame):
         self._current_full_path = rec.full_path
         self._current_title = rec.filename
         is_video = is_video_path(rec.full_path)
+        is_external = rec.id < 0
         self._current_is_video = is_video
-        self.fav_btn.setEnabled(True)
-        self.edit_meta_btn.setEnabled(not is_video)
-        self.edit_meta_btn.setToolTip(
-            "视频文件暂不支持本地写回编辑"
-            if is_video
-            else "编辑本地元数据、UCS 分类或从文件名解析（不会立即修改磁盘文件）"
-        )
-        self.dirty_pill.setVisible(bool(getattr(rec, "is_dirty", False)))
-        self._update_fav_btn_visual(rec.favorite)
-        if not (same_file and self._note_dirty):
+        self.fav_btn.setEnabled(not is_external)
+        self.fav_btn.setToolTip("外部参考文件未入库，不支持收藏" if is_external else "")
+        self.edit_meta_btn.setEnabled((not is_video) and (not is_external))
+        if is_external:
+            self.edit_meta_btn.setToolTip("外部参考文件未入库，不支持库内元数据编辑")
+        elif is_video:
+            self.edit_meta_btn.setToolTip("视频文件暂不支持本地写回编辑")
+        else:
+            self.edit_meta_btn.setToolTip("编辑本地元数据、UCS 分类或从文件名解析（不会立即修改磁盘文件）")
+        self.dirty_pill.setVisible(bool(getattr(rec, "is_dirty", False)) and not is_external)
+        self._update_fav_btn_visual(False if is_external else rec.favorite)
+        if is_external:
+            self._suppress_note = True
+            self.note_edit.setPlainText("")
+            self.note_edit.setEnabled(False)
+            self._note_dirty = False
+            self._suppress_note = False
+        elif not (same_file and self._note_dirty):
             self._suppress_note = True
             if self.note_edit.toPlainText() != rec.note:
                 self.note_edit.setPlainText(rec.note)

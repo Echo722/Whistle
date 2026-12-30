@@ -93,7 +93,13 @@ def test_debounced_autosave_without_close_and_sidebar_restore(tmp_path: Path):
         assert raw["local_roots_expanded"] is True
         assert raw["collapsed_collections"] == [coll.id]
         assert raw["global_scope"] is True
+        assert raw["reaper_similar_no_focus"] is False
         assert "package" in raw["hidden_columns"]
+
+        win.set_reaper_similar_no_focus(True)
+        _pump_for(0.55)
+        raw2 = json.loads(settings_file.read_text(encoding="utf-8"))
+        assert raw2["reaper_similar_no_focus"] is True
     finally:
         win.close()
 
@@ -102,6 +108,7 @@ def test_debounced_autosave_without_close_and_sidebar_restore(tmp_path: Path):
     win2.show()
     _wait_until(lambda: win2.table_model.rowCount() == 2)
     try:
+        assert win2._reaper_similar_no_focus is True
         assert win2.table_view.columnWidth(fn_idx) == 345
         assert win2.table_view.isColumnHidden(pkg_idx) is True
         assert win2.folder_tree.is_local_roots_expanded() is True
