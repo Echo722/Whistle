@@ -50,6 +50,7 @@ class BrowserSettings:
     ai_warmup_on_startup: bool = True
     reaper_copy_tip_dismissed: bool = False
     reaper_resource_dir: str = ""
+    reaper_similar_no_focus: bool = False
 
 
 def settings_path_for_db(db_path: Path) -> Path:
@@ -230,6 +231,9 @@ def load_settings(path: Path) -> BrowserSettings:
         ),
         reaper_resource_dir=_parse_str(
             raw.get("reaper_resource_dir"), defaults.reaper_resource_dir, strip=True
+        ),
+        reaper_similar_no_focus=_parse_bool(
+            raw.get("reaper_similar_no_focus"), defaults.reaper_similar_no_focus
         ),
     )
 

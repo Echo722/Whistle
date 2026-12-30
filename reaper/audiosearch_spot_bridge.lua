@@ -134,6 +134,21 @@ local function write_heartbeat(alive)
   })
 end
 
+local SIMILAR_ACTION_PATH = join(norm_sep(r.GetResourcePath()), "Scripts/whistle_find_similar.lua")
+local similar_action_registered = false
+
+local function sync_companion_actions()
+  if not r.AddRemoveReaScript then return end
+  local exists = r.file_exists(SIMILAR_ACTION_PATH)
+  if exists and not similar_action_registered then
+    local ok = pcall(r.AddRemoveReaScript, true, 0, SIMILAR_ACTION_PATH, true)
+    if ok then similar_action_registered = true end
+  elseif (not exists) and similar_action_registered then
+    pcall(r.AddRemoveReaScript, false, 0, SIMILAR_ACTION_PATH, true)
+    similar_action_registered = false
+  end
+end
+
 local function write_receipt(rid, ok, msg, extra)
   local fields = {
     "protocol", PROTOCOL,
@@ -342,6 +357,7 @@ local function loop()
   end
   if now - last_hb >= 0.8 then
     last_hb = now
+    pcall(sync_companion_actions)
     pcall(write_heartbeat, true)
   end
   r.defer(loop)
@@ -353,5 +369,6 @@ r.atexit(function()
   end
 end)
 
+pcall(sync_companion_actions)
 pcall(write_heartbeat, true)
 r.defer(loop)

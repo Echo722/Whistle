@@ -12,7 +12,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import datetime
@@ -34,6 +34,11 @@ from PySide6.QtGui import (
     QAction,
     QCloseEvent,
     QColor,
+    QDragEnterEvent,
+    QDragLeaveEvent,
+    QDragMoveEvent,
+    QDropEvent,
+    QGuiApplication,
     QIcon,
     QKeyEvent,
     QPainter,
@@ -81,7 +86,7 @@ from audiosearch.browser.collections_tree import (
     SidebarViewTarget,
 )
 from audiosearch.browser.drag_knob import DragValueControl
-from audiosearch.browser.file_drag import start_file_drag
+from audiosearch.browser.file_drag import FILE_IDS_MIME, start_file_drag
 from audiosearch.browser.file_table import (
     AI_COL_KEYS,
     COLUMNS,
@@ -93,6 +98,7 @@ from audiosearch.browser.file_table import (
     FileTableView,
     MountedFolderNode,
     resolve_table_store_sort_column,
+    reveal_in_explorer,
 )
 from audiosearch.browser.folder_tree import FolderTree, TreeLocation
 from audiosearch.browser.inspector import InspectorPanel
@@ -148,7 +154,12 @@ from audiosearch.library.peaks import (
     peaks_to_thumbnail,
     peaks_to_thumbnail_spectral,
 )
-from audiosearch.library.scanner import LibraryScanner, ScanProgress, ScanReport
+from audiosearch.library.scanner import (
+    MEDIA_EXTENSIONS,
+    LibraryScanner,
+    ScanProgress,
+    ScanReport,
+)
 from audiosearch.library.search_syntax import (
     extract_absolute_path_query,
     filter_records_by_me_query,
@@ -164,7 +175,19 @@ from audiosearch.library.store import (
 from audiosearch.library.ucs import parse_ucs_filename
 
 OVERVIEW_POINTS = 2048
+_EXTRA_REF_AUDIO_EXTS = frozenset({".m4a", ".aac", ".wma", ".caf"})
+REFERENCE_MEDIA_EXTENSIONS = MEDIA_EXTENSIONS | _EXTRA_REF_AUDIO_EXTS
 _DISK_WRITE_WAIT_TIMEOUT_SEC = 3.0
+
+
+def is_supported_reference_media(path: Path) -> bool:
+    """Return True if ``path`` has an audio or video extension accepted for external similarity."""
+    return path.suffix.lower() in REFERENCE_MEDIA_EXTENSIONS
+
+
+def _reference_file_dialog_filter() -> str:
+    exts = " ".join(f"*{ext}" for ext in sorted(REFERENCE_MEDIA_EXTENSIONS))
+    return f"音频 / 视频文件 ({exts});;所有文件 (*.*)"
 _AI_INDEX_OPEN_TIMEOUT_MS = 200
 _AI_INDEX_RETRY_COOLDOWN_SEC = 1.5
 logger = logging.getLogger(__name__)
@@ -235,17 +258,20 @@ def _ai_index_idle_banner_unavailable(err_kind: str | None) -> str:
 
 
 def _strip_one_shot_cli_args(argv: list[str]) -> list[str]:
-    """Strip one-shot CLI arguments like ``--add-root`` before relaunching."""
+    """Strip one-shot CLI arguments like ``--add-root`` / ``--similar`` before relaunching."""
     cleaned: list[str] = []
     skip_next = False
+    value_flags = ("--add-root", "--similar", "--similar-start", "--similar-end")
     for arg in argv:
         if skip_next:
             skip_next = False
             continue
-        if arg == "--add-root":
+        if arg in value_flags:
             skip_next = True
             continue
-        if arg.startswith("--add-root="):
+        if arg == "--no-focus":
+            continue
+        if any(arg.startswith(f"{flag}=") for flag in value_flags):
             continue
         cleaned.append(arg)
     return cleaned
@@ -401,6 +427,40 @@ def _make_transport_icon(kind: str) -> QIcon:
     return icon
 
 
+def _make_audio_search_icon() -> QIcon:
+    """Build crisp HiDPI 5-bar rounded waveform icon for external audio similarity search."""
+    logical = 16
+    scale = 2
+    px = logical * scale
+    bars = (
+        (2.5, 4.2),
+        (5.25, 8.6),
+        (8.0, 12.4),
+        (10.75, 8.0),
+        (13.5, 4.6),
+    )
+    bar_w = 1.6
+    radius = 0.8
+    icon = QIcon()
+    for mode, color in (
+        (QIcon.Mode.Normal, QColor("#C8C3B9")),
+        (QIcon.Mode.Active, QColor("#F0A387")),
+        (QIcon.Mode.Disabled, QColor("#5C5851")),
+    ):
+        pm = QPixmap(px, px)
+        pm.fill(Qt.GlobalColor.transparent)
+        pm.setDevicePixelRatio(float(scale))
+        p = QPainter(pm)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(color)
+        for cx, h in bars:
+            p.drawRoundedRect(QRectF(cx - bar_w / 2.0, (logical - h) / 2.0, bar_w, h), radius, radius)
+        p.end()
+        icon.addPixmap(pm, mode)
+    return icon
+
+
 class _QuerySignals(QObject):
     finished = Signal(
         int, int, list, list, tuple, object
@@ -414,11 +474,19 @@ class _NavHistoryEntry:
     sidebar: SidebarViewTarget | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class _SimilarSeedRequest:
+    file_id: int | None = None
+    external_path: Path | None = None
+    seed_range: tuple[float, float] | None = None
+    custom_label: str = ""
+
+
 @dataclass(slots=True)
 class _PreSimilarSnapshot:
     ai_mode: bool
     query_text: str
-    seed_file_id: int
+    seed_file_id: int | None
     scope_global: bool
     filters: QueryFilter
     was_ai_results: bool
@@ -1399,7 +1467,7 @@ class _PeakWorker:
                 data: PeakData | None = None
                 err_msg: str | None = None
                 try:
-                    if is_overview:
+                    if is_overview and file_id > 0:
                         cached = self._store.get_cached_peaks(
                             file_id, mtime_ns, OVERVIEW_POINTS
                         )
@@ -1416,7 +1484,7 @@ class _PeakWorker:
                             end_seconds=s1,
                             cancel_event=cancel_ev,
                         )
-                        if is_overview and not cancel_ev.is_set():
+                        if is_overview and file_id > 0 and not cancel_ev.is_set():
                             self._store.save_cached_peaks(
                                 file_id,
                                 mtime_ns,
@@ -1665,6 +1733,8 @@ class _AiSearchWorker:
                                 limit=lim,
                             )
                         resp = fuse_similar_and_semantic(base_resp, sem_resp)
+                elif kind == "similar_external":
+                    resp = engine.find_similar_external(**payload)
                 elif kind == "similar_file":
                     resp = engine.find_similar_file(**payload)
                 else:
@@ -1703,6 +1773,50 @@ class _AiIndexSignals(QObject):
 
 class _SilentUpdateSignals(QObject):
     finished = Signal(object)  # UpdateCheckResult
+
+
+_WIN32_RAISE_LOCK = threading.Lock()
+_WIN32_RAISE_USER32: Any | None = None
+_WIN32_RAISE_KERNEL32: Any | None = None
+
+
+def _win32_raise_dlls() -> tuple[Any, Any]:
+    global _WIN32_RAISE_USER32, _WIN32_RAISE_KERNEL32
+    if _WIN32_RAISE_USER32 is not None and _WIN32_RAISE_KERNEL32 is not None:
+        return _WIN32_RAISE_USER32, _WIN32_RAISE_KERNEL32
+    with _WIN32_RAISE_LOCK:
+        if _WIN32_RAISE_USER32 is None or _WIN32_RAISE_KERNEL32 is None:
+            import ctypes
+            from ctypes import wintypes
+
+            user32 = ctypes.WinDLL("user32", use_last_error=True)
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            user32.IsIconic.argtypes = [wintypes.HWND]
+            user32.IsIconic.restype = wintypes.BOOL
+            user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+            user32.ShowWindow.restype = wintypes.BOOL
+            user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+            user32.SetForegroundWindow.restype = wintypes.BOOL
+            user32.BringWindowToTop.argtypes = [wintypes.HWND]
+            user32.BringWindowToTop.restype = wintypes.BOOL
+            user32.GetForegroundWindow.argtypes = []
+            user32.GetForegroundWindow.restype = wintypes.HWND
+            user32.GetWindowThreadProcessId.argtypes = [
+                wintypes.HWND,
+                ctypes.POINTER(wintypes.DWORD),
+            ]
+            user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+            user32.AttachThreadInput.argtypes = [
+                wintypes.DWORD,
+                wintypes.DWORD,
+                wintypes.BOOL,
+            ]
+            user32.AttachThreadInput.restype = wintypes.BOOL
+            kernel32.GetCurrentThreadId.argtypes = []
+            kernel32.GetCurrentThreadId.restype = wintypes.DWORD
+            _WIN32_RAISE_USER32 = user32
+            _WIN32_RAISE_KERNEL32 = kernel32
+        return _WIN32_RAISE_USER32, _WIN32_RAISE_KERNEL32
 
 
 class BrowserWindow(QMainWindow):
@@ -1787,6 +1901,9 @@ class BrowserWindow(QMainWindow):
         self._last_device_status_key: tuple[str, str, str] | None = None
 
         self._spot_client = spot_client or ReaperSpotClient()
+        self._enable_reaper_reverse_ipc = (
+            spot_client is not None or not bool(sys.modules.get("pytest"))
+        )
         from audiosearch.inference.coordinator import InferenceCoordinator
 
         self._ai_coordinator = InferenceCoordinator()
@@ -1801,12 +1918,18 @@ class BrowserWindow(QMainWindow):
         self._ai_owns_index = ai_index is None
         self._ai_owns_engine = ai_engine is None
         self._ai_mode = False
-        self._similar_request: tuple[int, tuple[float, float] | None] | None = None
+        self._similar_request: _SimilarSeedRequest | None = None
         self._similar_seed_label: str = ""
         self._similar_base_resp: Any | None = None
         self._similar_subquery_submitted: str = ""
         self._pre_similar_snapshot: _PreSimilarSnapshot | None = None
         self._pending_preserve_similar_marks = False
+        self._next_external_file_id: int = -1
+        self._external_record_cache: OrderedDict[tuple[str, int], FileRecord] = OrderedDict()
+        self._cached_drop_targets: tuple[Path | None, Path | None] = (None, None)
+        self._last_presence_state: tuple[bool, bool, int] | None = None
+        self._last_presence_ts: float = 0.0
+        self._reaper_similar_no_focus: bool = False
         self._ai_search_gen = 0
         self._pending_ai_scroll_top = False
         self._ai_search_signals = _AiSearchSignals(self)
@@ -1922,6 +2045,10 @@ class BrowserWindow(QMainWindow):
         self._reaper_timer.setInterval(2000)
         self._reaper_timer.timeout.connect(self._refresh_reaper_status)
 
+        self._reaper_req_timer = QTimer(self)
+        self._reaper_req_timer.setInterval(200)
+        self._reaper_req_timer.timeout.connect(self._poll_reaper_similar_requests)
+
         self._online_timer = QTimer(self)
         self._online_timer.setInterval(8000)
         self._online_timer.timeout.connect(self._schedule_online_check)
@@ -1980,6 +2107,8 @@ class BrowserWindow(QMainWindow):
         self._refresh_dirty_status()
         self._refresh_scan_error_badge()
         self._reaper_timer.start()
+        if self._enable_reaper_reverse_ipc:
+            self._reaper_req_timer.start()
         self._online_timer.start()
         self._analyze_timer.start()
         self._update_transport_time(0.0)
@@ -2066,14 +2195,35 @@ class BrowserWindow(QMainWindow):
         self.activateWindow()
         if sys.platform == "win32":
             try:
-                import ctypes
+                from ctypes import wintypes
 
                 hwnd = int(self.winId())
                 if hwnd:
+                    user32, kernel32 = _win32_raise_dlls()
+                    w_hwnd = wintypes.HWND(hwnd)
                     SW_RESTORE = 9
-                    if ctypes.windll.user32.IsIconic(hwnd):
-                        ctypes.windll.user32.ShowWindow(hwnd, SW_RESTORE)
-                    ctypes.windll.user32.SetForegroundWindow(hwnd)
+                    if user32.IsIconic(w_hwnd):
+                        user32.ShowWindow(w_hwnd, SW_RESTORE)
+                    if not user32.SetForegroundWindow(w_hwnd):
+                        fg_hwnd = user32.GetForegroundWindow()
+                        fg_tid = (
+                            user32.GetWindowThreadProcessId(fg_hwnd, None)
+                            if fg_hwnd
+                            else 0
+                        )
+                        cur_tid = kernel32.GetCurrentThreadId()
+                        if fg_tid and cur_tid and fg_tid != cur_tid:
+                            attached = bool(
+                                user32.AttachThreadInput(cur_tid, fg_tid, True)
+                            )
+                            try:
+                                user32.BringWindowToTop(w_hwnd)
+                                user32.SetForegroundWindow(w_hwnd)
+                            finally:
+                                if attached:
+                                    user32.AttachThreadInput(cur_tid, fg_tid, False)
+                        else:
+                            user32.BringWindowToTop(w_hwnd)
             except Exception:
                 pass
 
@@ -2086,6 +2236,7 @@ class BrowserWindow(QMainWindow):
         spec = ui_scale_spec(self._ui_scale)
         central = QWidget(self)
         self.setCentralWidget(central)
+        self.setAcceptDrops(True)
         root_layout = QVBoxLayout(central)
         root_layout.setContentsMargins(0, 0, 0, 0)
         root_layout.setSpacing(0)
@@ -2151,6 +2302,7 @@ class BrowserWindow(QMainWindow):
         self.path_edit = QLineEdit("全部素材")
         self.path_edit.setObjectName("pathEdit")
         self.path_edit.setReadOnly(True)
+        self.path_edit.setAcceptDrops(False)
 
         self.add_folder_btn = QPushButton("+ 添加文件夹")
         self.add_folder_btn.setProperty("variant", "secondary")
@@ -2219,6 +2371,7 @@ class BrowserWindow(QMainWindow):
         self.search_input = QLineEdit()
         self.search_input.setObjectName("searchInput")
         self.search_input.setFixedHeight(spec.input_h)
+        self.search_input.setAcceptDrops(False)
         self.search_input.setProperty("aiMode", False)
         self.search_input.setPlaceholderText(
             '搜索音效（即时过滤：空格AND / OR / NOT,-排除 / "精确短语" / *通配符）'
@@ -2230,6 +2383,17 @@ class BrowserWindow(QMainWindow):
         self.ai_search_btn.setProperty("variant", "primary")
         self.ai_search_btn.setVisible(False)
         self.ai_search_btn.setToolTip("执行 AI 语义融合检索 (Enter)")
+
+        self.external_similar_btn = QPushButton("")
+        self.external_similar_btn.setIcon(_make_audio_search_icon())
+        self.external_similar_btn.setIconSize(QSize(16, 16))
+        self.external_similar_btn.setFixedSize(spec.input_h, spec.input_h)
+        self.external_similar_btn.setProperty("variant", "ghost")
+        self.external_similar_btn.setProperty("iconBtn", True)
+        self.external_similar_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.external_similar_btn.setToolTip(
+            "以音找音：选择电脑中的任意音频 / 视频找同类（无需入库；也可直接拖入主界面或 Ctrl+V 粘贴文件）"
+        )
 
         self.history_btn = QPushButton("历史 ▾")
         self.history_btn.setProperty("variant", "ghost")
@@ -2247,6 +2411,7 @@ class BrowserWindow(QMainWindow):
 
         search_right.addWidget(self.search_input, 1)
         search_right.addWidget(self.ai_search_btn)
+        search_right.addWidget(self.external_similar_btn)
         search_right.addWidget(self.history_btn)
         search_right.addWidget(self.filter_toggle_btn)
         search_right.addWidget(self.count_label)
@@ -2329,6 +2494,16 @@ class BrowserWindow(QMainWindow):
         self.ai_load_more_btn.setProperty("compact", True)
         self.ai_load_more_btn.setVisible(False)
         self.ai_load_more_btn.setToolTip("放宽返回上限并重新检索更多相关结果")
+        self.ai_audition_seed_btn = QPushButton("试听参考")
+        self.ai_audition_seed_btn.setIcon(_make_transport_icon("play"))
+        self.ai_audition_seed_btn.setIconSize(QSize(11, 11))
+        self.ai_audition_seed_btn.setMinimumHeight(22)
+        self.ai_audition_seed_btn.setProperty("variant", "accentChip")
+        self.ai_audition_seed_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.ai_audition_seed_btn.setVisible(False)
+        self.ai_audition_seed_btn.setToolTip(
+            "载入并播放当前找同类的参考音频/片段，方便与结果列表 A/B 对比或重新框选片段"
+        )
         self.exclude_same_pkg_btn = QPushButton("排除同目录/同包")
         self.exclude_same_pkg_btn.setCheckable(True)
         self.exclude_same_pkg_btn.setProperty("variant", "chip")
@@ -2338,6 +2513,7 @@ class BrowserWindow(QMainWindow):
         self.ai_exit_similar_btn.setProperty("variant", "ghost")
         self.ai_exit_similar_btn.setProperty("compact", True)
         self.ai_exit_similar_btn.setVisible(False)
+        ai_banner_layout.addWidget(self.ai_audition_seed_btn)
         ai_banner_layout.addWidget(self.ai_banner_label, 1)
         ai_banner_layout.addWidget(self.ai_limit_combo)
         ai_banner_layout.addWidget(self.ai_load_more_btn)
@@ -2702,6 +2878,7 @@ class BrowserWindow(QMainWindow):
         self._ai_warmup_on_startup = bool(s.ai_warmup_on_startup)
         self._reaper_copy_tip_dismissed = bool(s.reaper_copy_tip_dismissed)
         self._reaper_resource_dir = str(s.reaper_resource_dir or "").strip()
+        self._reaper_similar_no_focus = bool(s.reaper_similar_no_focus)
 
     @staticmethod
     def _merge_column_order(saved_order_raw: list[str]) -> list[str]:
@@ -2932,6 +3109,7 @@ class BrowserWindow(QMainWindow):
             ai_warmup_on_startup=self._ai_warmup_on_startup,
             reaper_copy_tip_dismissed=self._reaper_copy_tip_dismissed,
             reaper_resource_dir=self._reaper_resource_dir,
+            reaper_similar_no_focus=self._reaper_similar_no_focus,
         )
 
     def _wire_signals(self) -> None:
@@ -2969,6 +3147,7 @@ class BrowserWindow(QMainWindow):
         self.mode_keyword_btn.clicked.connect(lambda _c=False: self._set_search_mode(False))
         self.mode_ai_btn.clicked.connect(lambda _c=False: self._set_search_mode(True))
         self.ai_search_btn.clicked.connect(self._dispatch_ai_search)
+        self.external_similar_btn.clicked.connect(self._choose_and_find_similar_external)
         self.history_btn.clicked.connect(self._show_history_menu)
         self.filter_toggle_btn.toggled.connect(self._on_filter_bar_toggled)
         self.filter_ext_combo.currentIndexChanged.connect(self._on_filter_changed)
@@ -2979,6 +3158,7 @@ class BrowserWindow(QMainWindow):
 
         self.ai_limit_combo.currentIndexChanged.connect(self._on_ai_limit_changed)
         self.ai_load_more_btn.clicked.connect(self._on_ai_load_more)
+        self.ai_audition_seed_btn.clicked.connect(self._on_audition_similar_seed)
         self.exclude_same_pkg_btn.toggled.connect(self._on_exclude_same_pkg_toggled)
         self.ai_exit_similar_btn.clicked.connect(self._exit_similar_mode)
         self.write_back_btn.clicked.connect(lambda _c=False: self._open_write_back_dialog(None))
@@ -3134,6 +3314,12 @@ class BrowserWindow(QMainWindow):
             self.search_input.selectAll()
             return True
 
+        if key == Qt.Key.Key_V and mods == Qt.KeyboardModifier.ControlModifier:
+            if not event.isAutoRepeat() and self._try_paste_reference_media(
+                in_text_input=in_text_input
+            ):
+                return True
+
         if key == Qt.Key.Key_Comma and mods == Qt.KeyboardModifier.ControlModifier:
             self._open_settings_dialog("appearance")
             return True
@@ -3237,14 +3423,26 @@ class BrowserWindow(QMainWindow):
             self.search_input.blockSignals(blocked)
 
     def _format_similar_seed_label(
-        self, file_id: int, seed_range: tuple[float, float] | None
+        self,
+        file_id: int | None,
+        seed_range: tuple[float, float] | None,
+        *,
+        external_path: Path | None = None,
+        custom_label: str = "",
     ) -> str:
-        rec = (
-            self._current_file
-            if (self._current_file is not None and self._current_file.id == file_id)
-            else self.store.get_file(file_id)
-        )
-        base_name = rec.filename if rec is not None else f"#{file_id}"
+        if custom_label.strip():
+            return custom_label.strip()
+        if file_id is not None:
+            rec = (
+                self._current_file
+                if (self._current_file is not None and self._current_file.id == file_id)
+                else self.store.get_file(file_id)
+            )
+            base_name = rec.filename if rec is not None else f"#{file_id}"
+        elif external_path is not None:
+            base_name = external_path.name
+        else:
+            base_name = "当前参考音频"
         if seed_range is None:
             return base_name
         s0 = _fmt_short_clock(seed_range[0])
@@ -3300,6 +3498,7 @@ class BrowserWindow(QMainWindow):
         self._pending_ai_scroll_top = False
         self._ai_worker.invalidate(self._ai_search_gen)
         self._set_search_input_silently("")
+        self.ai_audition_seed_btn.setVisible(False)
         self.exclude_same_pkg_btn.setVisible(False)
         self.ai_exit_similar_btn.setVisible(False)
         self._update_search_placeholder()
@@ -3437,10 +3636,7 @@ class BrowserWindow(QMainWindow):
     ) -> None:
         reset_scroll = bool(from_navigation) if scroll_to_top is None else bool(scroll_to_top)
         if self._similar_request is not None:
-            file_id, seed_range = self._similar_request
-            self._start_find_similar(
-                file_id,
-                seed_range,
+            self._dispatch_active_similar_request(
                 scroll_to_top=reset_scroll,
                 preserve_subquery=True,
             )
@@ -3688,6 +3884,7 @@ class BrowserWindow(QMainWindow):
             self._similar_subquery_submitted = ""
             self._apply_col_layout("ai")
             self.ai_banner.setVisible(True)
+            self.ai_audition_seed_btn.setVisible(True)
             self.exclude_same_pkg_btn.setVisible(True)
             self.ai_exit_similar_btn.setVisible(True)
             if self._similar_base_resp is not None:
@@ -4260,8 +4457,9 @@ class BrowserWindow(QMainWindow):
         else:
             self._stop_silent_video(reset_pos=True, clear_state=True)
             self.audition.play_file(rec.id, rec.full_path, start_seconds, end_seconds=end_seconds)
-        self.table_model.mark_played(rec.id)
-        self._db_worker.enqueue_recent_play(rec.id)
+        if rec.id > 0:
+            self.table_model.mark_played(rec.id)
+            self._db_worker.enqueue_recent_play(rec.id)
 
     @Slot()
     def _on_play_button(self) -> None:
@@ -4311,12 +4509,12 @@ class BrowserWindow(QMainWindow):
         self._pending_zoom = None
         self._zoom_timer.stop()
         self.audition.set_selection(None)
-        fields = self.store.get_metadata_fields(rec.id)
+        fields = self.store.get_metadata_fields(rec.id) if rec.id > 0 else []
         self.inspector.show_file(rec, fields, ai_hit=ai_hit)
         self._update_transport_time(0.0)
 
         if not rec.is_available or not safe_path_exists(rec.full_path):
-            if rec.is_available:
+            if rec.is_available and rec.id > 0:
                 rel_dir = Path(rec.rel_path).parent.as_posix()
                 changed = self.store.mark_file_available(rec.id, False)
                 fresh = self.store.get_file(rec.id)
@@ -4420,6 +4618,16 @@ class BrowserWindow(QMainWindow):
 
     @Slot(int)
     def _on_navigate_to_file_folder(self, file_id: int) -> None:
+        if int(file_id) < 0:
+            if (
+                self._current_file is not None
+                and self._current_file.id == int(file_id)
+                and safe_path_exists(self._current_file.full_path)
+            ):
+                ok, err_msg = reveal_in_explorer(self._current_file.full_path)
+                if not ok and err_msg:
+                    self.statusBar().showMessage(err_msg, 5000)
+            return
         rec = self.store.get_file(int(file_id))
         if rec is None:
             return
@@ -4467,6 +4675,7 @@ class BrowserWindow(QMainWindow):
                 self._apply_col_layout("keyword")
             self.ai_banner.setVisible(False)
             self.ai_load_more_btn.setVisible(False)
+            self.ai_audition_seed_btn.setVisible(False)
             self.exclude_same_pkg_btn.setVisible(False)
             self.ai_exit_similar_btn.setVisible(False)
             self._update_search_placeholder()
@@ -4736,6 +4945,7 @@ class BrowserWindow(QMainWindow):
         self.mode_ai_btn.setFixedHeight(mode_btn_h)
         self.search_input.setFixedHeight(spec.input_h)
         self.ai_search_btn.setFixedHeight(spec.input_h)
+        self.external_similar_btn.setFixedSize(spec.input_h, spec.input_h)
         self.play_btn.setFixedSize(int(round(36 * spec.scale)), spec.btn_h)
         self.stop_btn.setFixedSize(int(round(30 * spec.scale)), spec.btn_h)
 
@@ -4934,11 +5144,72 @@ class BrowserWindow(QMainWindow):
             )
         self.reaper_copy_banner.setVisible(True)
 
+    def _publish_whistle_presence(self, *, alive: bool = True) -> None:
+        if not self._enable_reaper_reverse_ipc:
+            return
+        fn = getattr(self._spot_client, "publish_whistle_presence", None)
+        if not callable(fn):
+            return
+        hwnd = 0
+        if alive and sys.platform == "win32":
+            try:
+                hwnd = int(self.winId())
+            except Exception:
+                hwnd = 0
+        state = (bool(alive), bool(self._reaper_similar_no_focus), int(hwnd))
+        now = time.monotonic()
+        if (
+            alive
+            and self._last_presence_state == state
+            and (now - self._last_presence_ts) < 5.0
+        ):
+            return
+        self._last_presence_state = state
+        self._last_presence_ts = now
+        fn(
+            alive=alive,
+            pid=os.getpid(),
+            hwnd=hwnd,
+            no_focus=self._reaper_similar_no_focus,
+        )
+
+    def set_reaper_similar_no_focus(self, enabled: bool) -> None:
+        val = bool(enabled)
+        if val != self._reaper_similar_no_focus:
+            self._reaper_similar_no_focus = val
+            self._schedule_save_settings()
+        self._publish_whistle_presence(alive=not self._closing)
+
+    @Slot()
+    def _poll_reaper_similar_requests(self) -> None:
+        if self._closing:
+            return
+        fn = getattr(self._spot_client, "poll_similar_requests", None)
+        if not callable(fn):
+            return
+        requests = fn()
+        if not requests:
+            return
+        latest = requests[-1]
+        if not self._reaper_similar_no_focus:
+            self.bring_to_front()
+        self.handle_external_similar_request(
+            {
+                "path": str(latest.path),
+                "start_sec": latest.start_sec,
+                "end_sec": latest.end_sec,
+                "label": latest.label,
+                "mode": latest.mode,
+            }
+        )
+
     @Slot()
     def _open_reaper_setup_dialog(self) -> None:
         dlg = ReaperSetupDialog(
             self._spot_client,
             reaper_dir=self._resolved_reaper_dir(),
+            no_focus_similar=self._reaper_similar_no_focus,
+            on_no_focus_changed=self.set_reaper_similar_no_focus,
             on_import_shortcuts=lambda reaper_dir: self._on_import_reaper_shortcuts(
                 reaper_dir=reaper_dir
             ),
@@ -4947,8 +5218,11 @@ class BrowserWindow(QMainWindow):
         try:
             dlg.exec()
             chosen_dir = dlg.selected_reaper_dir()
+            no_focus_val = dlg.similar_no_focus_enabled()
         finally:
             dlg.deleteLater()
+        if no_focus_val != self._reaper_similar_no_focus:
+            self.set_reaper_similar_no_focus(no_focus_val)
         default_dir = default_reaper_resource_dir()
         new_dir = str(chosen_dir) if chosen_dir != default_dir and chosen_dir.is_dir() else ""
         if new_dir != self._reaper_resource_dir:
@@ -4960,6 +5234,7 @@ class BrowserWindow(QMainWindow):
         self._refresh_reaper_status()
 
     def _refresh_reaper_status(self) -> None:
+        self._publish_whistle_presence(alive=not self._closing)
         st = self._spot_client.status()
         if st.connected:
             track = st.track_name or "(新建轨道)"
@@ -5148,17 +5423,17 @@ class BrowserWindow(QMainWindow):
             peak_data.duration_seconds <= 0
             or abs(peak_data.end_seconds - peak_data.duration_seconds) <= 0.05
         )
-        if is_full:
+        if is_full and file_id > 0:
             thumb = peaks_to_thumbnail(peak_data)
             spec_thumb = peaks_to_thumbnail_spectral(peak_data) or None
             if thumb:
                 self.thumbnail_manager.inject(
                     file_id, self._current_file.mtime_ns, thumb, spectral_blob=spec_thumb
                 )
-            if self.waveform.duration > 0:
-                v0, v1 = self.waveform.view
-                if (v1 - v0) < self.waveform.duration * 0.25:
-                    self._on_zoom_range_requested(v0, v1)
+        if is_full and self.waveform.duration > 0:
+            v0, v1 = self.waveform.view
+            if (v1 - v0) < self.waveform.duration * 0.25:
+                self._on_zoom_range_requested(v0, v1)
 
     @Slot(int, int, str)
     def _on_peaks_failed(self, generation: int, file_id: int, message: str) -> None:
@@ -5963,9 +6238,8 @@ class BrowserWindow(QMainWindow):
         if not self._settings_ready or self._dup_mode:
             return
         if self._similar_request is not None:
-            file_id, seed_range = self._similar_request
-            self._start_find_similar(
-                file_id, seed_range, scroll_to_top=False, preserve_subquery=True
+            self._dispatch_active_similar_request(
+                scroll_to_top=False, preserve_subquery=True
             )
         elif self._ai_mode and self.table_model.is_ai_mode and self.search_input.text().strip():
             self._dispatch_ai_search(scroll_to_top=False)
@@ -5980,9 +6254,8 @@ class BrowserWindow(QMainWindow):
         self._set_ai_limit_combo(next_limit)
         self._schedule_save_settings()
         if self._similar_request is not None:
-            file_id, seed_range = self._similar_request
-            self._start_find_similar(
-                file_id, seed_range, scroll_to_top=False, preserve_subquery=True
+            self._dispatch_active_similar_request(
+                scroll_to_top=False, preserve_subquery=True
             )
         elif self._ai_mode and self.search_input.text().strip():
             self._dispatch_ai_search(scroll_to_top=False)
@@ -6044,7 +6317,7 @@ class BrowserWindow(QMainWindow):
             "folder_rel_path": self._location.folder_rel_path,
         }
 
-    def _capture_pre_similar_snapshot(self, seed_file_id: int) -> _PreSimilarSnapshot:
+    def _capture_pre_similar_snapshot(self, seed_file_id: int | None) -> _PreSimilarSnapshot:
         is_global = self.scope_btn.isChecked()
         eff_global = self._is_global_search_active(for_search=True)
         was_ai = bool(self.table_model.is_ai_mode and not self._dup_mode)
@@ -6057,7 +6330,7 @@ class BrowserWindow(QMainWindow):
         return _PreSimilarSnapshot(
             ai_mode=bool(self._ai_mode),
             query_text=self.search_input.text(),
-            seed_file_id=int(seed_file_id),
+            seed_file_id=None if seed_file_id is None else int(seed_file_id),
             scope_global=bool(is_global),
             filters=self._current_filters(ignore_sidebar_scope=eff_global),
             was_ai_results=was_ai,
@@ -6105,8 +6378,18 @@ class BrowserWindow(QMainWindow):
             summary = f"音色找同类显示前 {count:,} 条（有更多命中 · {resp.elapsed_ms:.0f}ms）"
         else:
             summary = f"音色找同类命中 {count:,} 条 ({resp.elapsed_ms:.0f}ms)"
+        custom_lbl = (
+            self._similar_request.custom_label.strip()
+            if self._similar_request is not None
+            else ""
+        )
         if resp.note:
-            summary += f" · {resp.note}"
+            if custom_lbl and custom_lbl not in resp.note:
+                summary += f" · 参考：{custom_lbl} · {resp.note}"
+            else:
+                summary += f" · {resp.note}"
+        elif self._similar_seed_label:
+            summary += f" · 参考：{self._similar_seed_label}"
         self.ai_banner_label.setText(summary)
 
     def _apply_similar_keyword_filter(
@@ -6231,6 +6514,294 @@ class BrowserWindow(QMainWindow):
         }
         self._ai_worker.submit(engine, self._ai_search_gen, "semantic", payload)
 
+    def _build_external_file_record(
+        self,
+        path: Path,
+        *,
+        description: str = "",
+        lookup_library: bool = True,
+    ) -> FileRecord | None:
+        if not safe_path_exists(path):
+            return None
+        if lookup_library:
+            lib_rec = self.store.find_file_by_path(path)
+            if lib_rec is not None:
+                return lib_rec
+        from audiosearch.fs_paths import safe_stat
+
+        try:
+            st = safe_stat(path)
+        except OSError:
+            return None
+        norm_key = (os.path.normcase(str(path.resolve(strict=False))), int(st.st_mtime_ns))
+        cached = self._external_record_cache.get(norm_key)
+        if cached is not None:
+            self._external_record_cache.move_to_end(norm_key)
+            return cached
+
+        dur = 0.0
+        sr = 0
+        ch = 0
+        bits = 0
+        try:
+            if is_video_path(path):
+                from audiosearch.audioio.video import probe_video
+
+                vinfo = probe_video(path)
+                dur = float(getattr(vinfo, "duration_sec", 0.0) or 0.0)
+                sr = int(getattr(vinfo, "sample_rate", 0) or 0)
+                ch = int(getattr(vinfo, "channels", 0) or 0)
+                bits = int(getattr(vinfo, "bit_depth", 0) or 0)
+            else:
+                from audiosearch.audioio.decode import open_audio_file
+
+                with open_audio_file(path) as handle:
+                    sr = int(getattr(handle, "samplerate", 0) or 0)
+                    ch = int(getattr(handle, "channels", 0) or 0)
+                    dur = len(handle) / float(max(1, sr)) if sr > 0 else 0.0
+                    sub = str(getattr(handle, "subtype", "") or "").upper()
+                    if "24" in sub:
+                        bits = 24
+                    elif "32" in sub or "FLOAT" in sub:
+                        bits = 32
+                    elif "16" in sub:
+                        bits = 16
+                    elif "8" in sub:
+                        bits = 8
+        except Exception:
+            pass
+
+        virtual_id = self._next_external_file_id
+        self._next_external_file_id -= 1
+        rec = FileRecord(
+            id=virtual_id,
+            root_id=-1,
+            folder_id=None,
+            root_path=str(path.parent),
+            rel_path=path.name,
+            filename=path.name,
+            ext=path.suffix.lstrip(".").lower(),
+            size_bytes=int(st.st_size),
+            mtime_ns=int(st.st_mtime_ns),
+            duration_sec=dur,
+            sample_rate=sr,
+            channels=ch,
+            bit_depth=bits,
+            package="外部参考",
+            description=description or "外部参考音频（未入库）",
+            embedded_text="",
+            bext_json="{}",
+            ixml_json="{}",
+            is_available=True,
+        )
+        self._external_record_cache[norm_key] = rec
+        self._external_record_cache.move_to_end(norm_key)
+        while len(self._external_record_cache) > 64:
+            self._external_record_cache.popitem(last=False)
+        return rec
+
+    def _apply_seed_range_on_waveform(self, seed_range: tuple[float, float] | None) -> None:
+        if seed_range is None:
+            self._selection = None
+            self.waveform.set_selection(None)
+            self.audition.set_selection(None)
+            return
+        s0 = max(0.0, float(seed_range[0]))
+        s1 = max(s0 + 0.05, float(seed_range[1]))
+        self._selection = (s0, s1)
+        self.waveform.set_selection((s0, s1))
+        self.audition.set_selection((s0, s1))
+        self.waveform.set_cursor(s0)
+        self._update_transport_time(s0)
+
+    def _dispatch_active_similar_request(
+        self,
+        *,
+        scroll_to_top: bool = True,
+        preserve_subquery: bool = False,
+    ) -> None:
+        req = self._similar_request
+        if req is None:
+            return
+        if req.file_id is not None:
+            self._start_find_similar(
+                req.file_id,
+                req.seed_range,
+                custom_label=req.custom_label,
+                scroll_to_top=scroll_to_top,
+                preserve_subquery=preserve_subquery,
+            )
+        elif req.external_path is not None:
+            self._start_find_similar_external(
+                req.external_path,
+                req.seed_range,
+                custom_label=req.custom_label,
+                load_waveform=False,
+                scroll_to_top=scroll_to_top,
+                preserve_subquery=preserve_subquery,
+            )
+
+    @Slot()
+    def _choose_and_find_similar_external(self) -> None:
+        chosen, _ = QFileDialog.getOpenFileName(
+            self,
+            "选择参考音频 / 视频找同类（无需入库）",
+            "",
+            _reference_file_dialog_filter(),
+        )
+        if not chosen:
+            return
+        self._start_find_similar_external(
+            Path(chosen),
+            load_waveform=True,
+        )
+
+    def handle_external_similar_request(self, payload: dict[str, Any]) -> None:
+        """Handle a similarity request arriving from CLI handoff or REAPER bridge."""
+        raw_path = str(payload.get("path") or "").strip()
+        if not raw_path:
+            return
+        path = Path(raw_path)
+        s0_raw = payload.get("start_sec")
+        s1_raw = payload.get("end_sec")
+        seed_range: tuple[float, float] | None = None
+        if s0_raw is not None and s1_raw is not None:
+            try:
+                s0 = max(0.0, float(s0_raw))
+                s1 = float(s1_raw)
+                if math.isfinite(s0) and math.isfinite(s1) and s1 > s0:
+                    seed_range = (s0, max(s0 + 0.05, s1))
+            except (TypeError, ValueError):
+                seed_range = None
+        custom_label = str(payload.get("label") or "").strip()
+        self._start_find_similar_external(
+            path,
+            seed_range,
+            custom_label=custom_label,
+            load_waveform=True,
+        )
+
+    @Slot()
+    def _on_audition_similar_seed(self) -> None:
+        req = self._similar_request
+        if req is None:
+            return
+        seed_rec: FileRecord | None = None
+        if req.file_id is not None:
+            seed_rec = self.store.get_file(req.file_id)
+        elif req.external_path is not None:
+            seed_rec = self._build_external_file_record(
+                req.external_path, description=req.custom_label
+            )
+        if seed_rec is None or not safe_path_exists(seed_rec.full_path):
+            self.statusBar().showMessage("参考音频不存在或已离线，无法试听", 3500)
+            return
+        same_loaded = (
+            self._current_file is not None
+            and self._current_file.id == seed_rec.id
+            and os.path.normcase(str(self._current_file.full_path))
+            == os.path.normcase(str(seed_rec.full_path))
+        )
+        if not same_loaded:
+            if not self._prepare_file_selection(seed_rec):
+                return
+        self.table_model.set_playing_file(None)
+        self.table_view.set_playing_progress(None, None)
+        if req.seed_range is not None:
+            self._apply_seed_range_on_waveform(req.seed_range)
+            s0, s1 = self._selection or req.seed_range
+            self._play_file(seed_rec, s0, end_seconds=s1)
+        else:
+            self._apply_seed_range_on_waveform(None)
+            self._play_file(seed_rec, 0.0)
+
+    def _start_find_similar_external(
+        self,
+        path: Path,
+        seed_range: tuple[float, float] | None = None,
+        *,
+        custom_label: str = "",
+        load_waveform: bool = True,
+        scroll_to_top: bool = True,
+        preserve_subquery: bool = False,
+    ) -> None:
+        engine = self._ensure_ai_engine()
+        if engine is None:
+            self.statusBar().showMessage("AI 找同类不可用，请确认已安装 ai 依赖组", 3500)
+            return
+        if not safe_path_exists(path):
+            self.statusBar().showMessage(f"参考文件不存在或无法访问：{path}", 4000)
+            return
+
+        lib_rec = self.store.find_file_by_path(path)
+        if lib_rec is not None:
+            if load_waveform and self._prepare_file_selection(lib_rec):
+                self._apply_seed_range_on_waveform(seed_range)
+            self._start_find_similar(
+                lib_rec.id,
+                seed_range,
+                custom_label=custom_label,
+                scroll_to_top=scroll_to_top,
+                preserve_subquery=preserve_subquery,
+            )
+            return
+
+        if load_waveform:
+            ext_rec = self._build_external_file_record(
+                path, description=custom_label, lookup_library=False
+            )
+            if ext_rec is not None and self._prepare_file_selection(ext_rec):
+                self._apply_seed_range_on_waveform(seed_range)
+
+        if self._similar_request is None:
+            self._pre_similar_snapshot = self._capture_pre_similar_snapshot(None)
+        if not preserve_subquery:
+            self._set_search_input_silently("")
+            self._similar_subquery_submitted = ""
+        self._similar_base_resp = None
+        self._similar_request = _SimilarSeedRequest(
+            file_id=None,
+            external_path=path,
+            seed_range=seed_range,
+            custom_label=custom_label,
+        )
+        self._similar_seed_label = self._format_similar_seed_label(
+            None,
+            seed_range,
+            external_path=path,
+            custom_label=custom_label,
+        )
+        self._pending_preserve_similar_marks = bool(preserve_subquery)
+        was_dup = self._leave_duplicate_mode_silently(
+            target_layout=None, restore_location_ui=True
+        )
+        self._update_search_placeholder()
+        self._apply_col_layout("ai", snapshot_previous=not was_dup)
+        self.ai_banner.setVisible(True)
+        self.ai_load_more_btn.setVisible(False)
+        self.ai_audition_seed_btn.setVisible(True)
+        self.exclude_same_pkg_btn.setVisible(True)
+        self.ai_exit_similar_btn.setVisible(True)
+        self.ai_banner_label.setText(
+            f"正在以外部参考「{self._similar_seed_label}」检索音色相似素材…"
+        )
+        self._query_gen += 1
+        self._pending_query_scroll_top = False
+        self._ai_search_gen += 1
+        self._pending_ai_scroll_top = self._pending_ai_scroll_top or bool(scroll_to_top)
+        is_global = self._is_global_search_active(for_search=True)
+        payload: dict[str, Any] = {
+            "seed_path": path,
+            "seed_range": seed_range,
+            "seed_label": custom_label,
+            "skip_library_lookup": True,
+            "limit": self._current_ai_limit(),
+            "exclude_same_folder_or_package": self.exclude_same_pkg_btn.isChecked(),
+            **self._current_scope_args(global_override=is_global),
+            "filters": self._current_filters(ignore_sidebar_scope=is_global),
+        }
+        self._ai_worker.submit(engine, self._ai_search_gen, "similar_external", payload)
+
     @Slot(int)
     def _on_find_similar_row(self, row: int) -> None:
         rec = self.table_model.record_at(row)
@@ -6252,6 +6823,13 @@ class BrowserWindow(QMainWindow):
             if isinstance(range_sec, tuple) and len(range_sec) == 2
             else None
         )
+        if rec.id < 0:
+            self._start_find_similar_external(
+                rec.full_path,
+                parsed,
+                load_waveform=False,
+            )
+            return
         self._start_find_similar(rec.id, parsed)
 
     def _start_find_similar(
@@ -6259,6 +6837,7 @@ class BrowserWindow(QMainWindow):
         file_id: int,
         seed_range: tuple[float, float] | None,
         *,
+        custom_label: str = "",
         scroll_to_top: bool = True,
         preserve_subquery: bool = False,
     ) -> None:
@@ -6272,8 +6851,15 @@ class BrowserWindow(QMainWindow):
             self._set_search_input_silently("")
             self._similar_subquery_submitted = ""
         self._similar_base_resp = None
-        self._similar_request = (file_id, seed_range)
-        self._similar_seed_label = self._format_similar_seed_label(file_id, seed_range)
+        self._similar_request = _SimilarSeedRequest(
+            file_id=file_id,
+            external_path=None,
+            seed_range=seed_range,
+            custom_label=custom_label,
+        )
+        self._similar_seed_label = self._format_similar_seed_label(
+            file_id, seed_range, custom_label=custom_label
+        )
         self._pending_preserve_similar_marks = bool(preserve_subquery)
         was_dup = self._leave_duplicate_mode_silently(
             target_layout=None, restore_location_ui=True
@@ -6282,6 +6868,7 @@ class BrowserWindow(QMainWindow):
         self._apply_col_layout("ai", snapshot_previous=not was_dup)
         self.ai_banner.setVisible(True)
         self.ai_load_more_btn.setVisible(False)
+        self.ai_audition_seed_btn.setVisible(True)
         self.exclude_same_pkg_btn.setVisible(True)
         self.ai_exit_similar_btn.setVisible(True)
         self.ai_banner_label.setText(
@@ -6299,6 +6886,8 @@ class BrowserWindow(QMainWindow):
             **self._current_scope_args(global_override=is_global),
             "filters": self._current_filters(ignore_sidebar_scope=is_global),
         }
+        if custom_label.strip():
+            payload["seed_label"] = custom_label.strip()
         if seed_range is not None:
             kind = "similar_range"
             payload["start_sec"] = seed_range[0]
@@ -6310,9 +6899,8 @@ class BrowserWindow(QMainWindow):
     @Slot(bool)
     def _on_exclude_same_pkg_toggled(self, _checked: bool) -> None:
         if self._similar_request is not None:
-            file_id, seed_range = self._similar_request
-            self._start_find_similar(
-                file_id, seed_range, scroll_to_top=True, preserve_subquery=True
+            self._dispatch_active_similar_request(
+                scroll_to_top=True, preserve_subquery=True
             )
 
     @Slot()
@@ -6327,6 +6915,7 @@ class BrowserWindow(QMainWindow):
         self._ai_search_gen += 1
         self._pending_ai_scroll_top = False
         self._ai_worker.invalidate(self._ai_search_gen)
+        self.ai_audition_seed_btn.setVisible(False)
         self.exclude_same_pkg_btn.setVisible(False)
         self.ai_exit_similar_btn.setVisible(False)
 
@@ -6413,7 +7002,15 @@ class BrowserWindow(QMainWindow):
 
         if resp.mode == "similar":
             self._similar_base_resp = resp
-            if getattr(resp, "seed_label", ""):
+            custom_lbl = (
+                self._similar_request.custom_label.strip()
+                if self._similar_request is not None
+                else ""
+            )
+            if custom_lbl:
+                self._similar_seed_label = custom_lbl
+                self._update_search_placeholder()
+            elif getattr(resp, "seed_label", ""):
                 self._similar_seed_label = str(resp.seed_label)
                 self._update_search_placeholder()
             sub_q = self.search_input.text().strip()
@@ -7130,6 +7727,7 @@ class BrowserWindow(QMainWindow):
         self._pending_ai_scroll_top = False
         self._pending_query_scroll_top = False
         self._ai_worker.invalidate(self._ai_search_gen)
+        self.ai_audition_seed_btn.setVisible(False)
         self.exclude_same_pkg_btn.setVisible(False)
         self.ai_exit_similar_btn.setVisible(False)
         self._update_search_placeholder()
@@ -7727,6 +8325,105 @@ class BrowserWindow(QMainWindow):
             f"AI 建库失败：\n{message}\n\n完整堆栈已写入 logs/browser-crash.log"
         )
 
+    def _extract_drop_targets(self, event: QDragEnterEvent | QDragMoveEvent | QDropEvent) -> tuple[Path | None, Path | None]:
+        mime = event.mimeData()
+        if mime is None or mime.hasFormat(FILE_IDS_MIME):
+            return (None, None)
+        src = event.source()
+        if src is not None and (src is self or self.isAncestorOf(src)):
+            return (None, None)
+        if not mime.hasUrls():
+            return (None, None)
+        first_media: Path | None = None
+        first_dir: Path | None = None
+        for url in mime.urls():
+            if not url.isLocalFile():
+                continue
+            local = Path(url.toLocalFile())
+            if not safe_path_exists(local):
+                continue
+            if first_media is None and local.is_file() and is_supported_reference_media(local):
+                first_media = local
+            elif first_dir is None and local.is_dir():
+                first_dir = local
+        return (first_media, first_dir)
+
+    def _try_paste_reference_media(self, *, in_text_input: bool) -> bool:
+        cb = QGuiApplication.clipboard()
+        if cb is None:
+            return False
+        mime = cb.mimeData()
+        if mime is None:
+            return False
+        if mime.hasUrls():
+            for url in mime.urls():
+                if not url.isLocalFile():
+                    continue
+                local = Path(url.toLocalFile())
+                if local.is_file() and is_supported_reference_media(local) and safe_path_exists(local):
+                    self._start_find_similar_external(local, load_waveform=True)
+                    return True
+        if not in_text_input and mime.hasText():
+            raw = mime.text().strip().strip('"')
+            if raw and "\n" not in raw and "\r" not in raw:
+                cand = Path(raw)
+                if cand.is_file() and is_supported_reference_media(cand) and safe_path_exists(cand):
+                    self._start_find_similar_external(cand, load_waveform=True)
+                    return True
+        return False
+
+    def dragEnterEvent(self, event: QDragEnterEvent) -> None:  # noqa: N802
+        media, folder = self._extract_drop_targets(event)
+        self._cached_drop_targets = (media, folder)
+        if media is not None:
+            event.acceptProposedAction()
+            self.statusBar().showMessage(f"松开以「{media.name}」找同类 (AI)", 3000)
+            return
+        if folder is not None:
+            event.acceptProposedAction()
+            self.statusBar().showMessage(f"松开添加文件夹「{folder.name}」到素材库", 3000)
+            return
+        event.ignore()
+
+    def dragMoveEvent(self, event: QDragMoveEvent) -> None:  # noqa: N802
+        media, folder = self._cached_drop_targets
+        if media is not None or folder is not None:
+            event.acceptProposedAction()
+            return
+        event.ignore()
+
+    def dragLeaveEvent(self, event: QDragLeaveEvent) -> None:  # noqa: N802
+        self._cached_drop_targets = (None, None)
+        event.accept()
+
+    def _confirm_and_add_dropped_folder(self, folder: Path) -> None:
+        if self._closing:
+            return
+        reply = QMessageBox.question(
+            self,
+            "添加文件夹到素材库",
+            f"是否将以下文件夹添加到素材库并开始扫描？\n{folder}",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if reply == QMessageBox.StandardButton.Yes:
+            self.add_and_scan_root(folder)
+
+    def dropEvent(self, event: QDropEvent) -> None:  # noqa: N802
+        media, folder = self._extract_drop_targets(event)
+        self._cached_drop_targets = (None, None)
+        if media is not None:
+            event.acceptProposedAction()
+            self._start_find_similar_external(media, load_waveform=True)
+            return
+        if folder is not None:
+            event.acceptProposedAction()
+            QTimer.singleShot(
+                0, lambda f=folder: self._confirm_and_add_dropped_folder(f)
+            )
+            return
+        event.ignore()
+
     def showEvent(self, event: QShowEvent) -> None:  # noqa: N802
         super().showEvent(event)
         self._startup_profiler.mark("window_show")
@@ -7795,6 +8492,7 @@ class BrowserWindow(QMainWindow):
             self._history_record_timer,
             self._zoom_timer,
             self._reaper_timer,
+            self._reaper_req_timer,
             self._online_timer,
             self._analyze_timer,
             self._save_settings_timer,
@@ -7803,6 +8501,8 @@ class BrowserWindow(QMainWindow):
             self._silent_video_timer,
         ):
             timer.stop()
+
+        self._publish_whistle_presence(alive=False)
 
         self._ai_warmup_cancel.set()
         self._ai_worker.cancel_warmup()

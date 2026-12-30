@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import functools
 import math
+import os
 import re
 import threading
 import time
 from collections import OrderedDict
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -65,6 +66,7 @@ class AiSearchResponse:
     seed_file_id: int | None = None
     seed_label: str = ""
     seed_range: tuple[float, float] | None = None
+    seed_path: str = ""
     total_candidates: int = 0
     has_more: bool = False
     result_limit: int = 500
@@ -754,10 +756,56 @@ class AiSearchEngine:
             result_limit=eff_limit,
         )
 
+    def _collect_similar_hits(
+        self,
+        matches: list[Any],
+        *,
+        eff_limit: int,
+        exclude_ids: set[int] | None = None,
+        should_skip: Callable[[FileRecord], bool] | None = None,
+    ) -> tuple[list[AiSearchHit], list[FileRecord], int]:
+        records_map = self.store.get_files_by_ids([m.file_id for m in matches])
+        hits: list[AiSearchHit] = []
+        records: list[FileRecord] = []
+        valid_candidates = 0
+        for match in matches:
+            rec = records_map.get(match.file_id)
+            if rec is None:
+                continue
+            if exclude_ids and rec.id in exclude_ids:
+                continue
+            if should_skip is not None and should_skip(rec):
+                continue
+            valid_candidates += 1
+            if len(hits) >= eff_limit:
+                continue
+            pct = min(99, max(1, int(round(match.score * 100.0))))
+            is_long = rec.duration_sec > 10.0
+            hit_start = match.start_sec if is_long else None
+            hit_end = match.end_sec if is_long else None
+            reason = f"音色相似 {pct}%"
+            if hit_start is not None and hit_end is not None:
+                reason += f" · {_fmt_window_clock(hit_start)}-{_fmt_window_clock(hit_end)}"
+            hits.append(
+                AiSearchHit(
+                    file_id=rec.id,
+                    rank=len(hits) + 1,
+                    score=match.score,
+                    relevance_pct=pct,
+                    hit_reason=reason,
+                    audio_score=match.score,
+                    hit_start_sec=hit_start,
+                    hit_end_sec=hit_end,
+                )
+            )
+            records.append(rec)
+        return hits, records, valid_candidates
+
     def find_similar_file(
         self,
         file_id: int,
         *,
+        seed_label: str = "",
         root_id: int | None = None,
         folder_id: int | None = None,
         folder_rel_path: str = "",
@@ -782,6 +830,7 @@ class AiSearchEngine:
         return self._find_similar_common(
             seed=seed,
             seed_range=None,
+            seed_label=seed_label,
             root_id=root_id,
             folder_id=folder_id,
             folder_rel_path=folder_rel_path,
@@ -797,6 +846,7 @@ class AiSearchEngine:
         start_sec: float,
         end_sec: float,
         *,
+        seed_label: str = "",
         root_id: int | None = None,
         folder_id: int | None = None,
         folder_rel_path: str = "",
@@ -830,6 +880,7 @@ class AiSearchEngine:
         return self._find_similar_common(
             seed=seed,
             seed_range=(s0, s1),
+            seed_label=seed_label,
             root_id=root_id,
             folder_id=folder_id,
             folder_rel_path=folder_rel_path,
@@ -839,11 +890,228 @@ class AiSearchEngine:
             min_score=min_score,
         )
 
+    def find_similar_external(
+        self,
+        seed_path: str | Path,
+        *,
+        seed_range: tuple[float, float] | None = None,
+        seed_label: str = "",
+        skip_library_lookup: bool = False,
+        root_id: int | None = None,
+        folder_id: int | None = None,
+        folder_rel_path: str = "",
+        filters: QueryFilter | None = None,
+        exclude_same_folder_or_package: bool = False,
+        exclude_file_ids: set[int] | None = None,
+        limit: int = 500,
+        min_score: float = DEFAULT_SIMILAR_MIN_SCORE,
+    ) -> AiSearchResponse:
+        t0 = time.perf_counter()
+        p = Path(seed_path)
+        clean_range: tuple[float, float] | None = None
+        if seed_range is not None:
+            s0 = float(seed_range[0])
+            s1 = float(seed_range[1])
+            if not (math.isfinite(s0) and math.isfinite(s1)):
+                raise ValueError("Selection range start_sec and end_sec must be finite numbers")
+            if s0 < 0.0:
+                s0 = 0.0
+            if s1 <= s0:
+                raise ValueError(f"Selection range requires start_sec < end_sec, got ({s0}, {s1})")
+            clean_range = (s0, max(s0 + 0.05, s1))
+
+        default_label = (
+            f"{p.name} [{_fmt_window_clock(clean_range[0])}-{_fmt_window_clock(clean_range[1])}]"
+            if clean_range is not None
+            else p.name
+        )
+        eff_label = seed_label.strip() or default_label
+
+        # Fast path: reuse indexed audio vector if the path already belongs to the library.
+        lib_rec = (
+            self.store.find_file_by_path(p)
+            if (not skip_library_lookup and hasattr(self.store, "find_file_by_path"))
+            else None
+        )
+        if lib_rec is not None and not exclude_file_ids:
+            resp = self._find_similar_common(
+                seed=lib_rec,
+                seed_range=clean_range,
+                seed_label=seed_label,
+                root_id=root_id,
+                folder_id=folder_id,
+                folder_rel_path=folder_rel_path,
+                filters=filters,
+                exclude_same_folder_or_package=exclude_same_folder_or_package,
+                limit=limit,
+                min_score=min_score,
+            )
+            return replace(resp, seed_path=str(p) if seed_label.strip() else str(lib_rec.full_path))
+
+        cov = self.index.coverage(self.store.total_file_count())
+        if not safe_path_exists(p):
+            return AiSearchResponse(
+                mode="similar",
+                query_text=eff_label,
+                hits=(),
+                records=(),
+                total_indexed_text=cov.text_files,
+                total_indexed_audio=cov.audio_files,
+                elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+                seed_file_id=None,
+                seed_label=eff_label,
+                seed_range=clean_range,
+                seed_path=str(p),
+                note="外部参考音频不存在或无法访问。",
+            )
+
+        if cov.audio_files == 0:
+            return AiSearchResponse(
+                mode="similar",
+                query_text=eff_label,
+                hits=(),
+                records=(),
+                total_indexed_text=cov.text_files,
+                total_indexed_audio=0,
+                elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+                seed_file_id=None,
+                seed_label=eff_label,
+                seed_range=clean_range,
+                seed_path=str(p),
+                note="声波向量索引为空：请先点击右下角「AI 建库」建立声波索引后再找同类。",
+            )
+
+        exclude_ids: set[int] = set(exclude_file_ids or ())
+        scoped_ids = self._resolve_scope(
+            root_id=root_id,
+            folder_id=folder_id,
+            folder_rel_path=folder_rel_path,
+            filters=filters,
+        )
+        if scoped_ids is not None and not (scoped_ids - exclude_ids):
+            return AiSearchResponse(
+                mode="similar",
+                query_text=eff_label,
+                hits=(),
+                records=(),
+                total_indexed_text=cov.text_files,
+                total_indexed_audio=cov.audio_files,
+                elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 1),
+                seed_file_id=None,
+                seed_label=eff_label,
+                seed_range=clean_range,
+                seed_path=str(p),
+                note="当前范围或筛选条件下无可对比素材。",
+            )
+
+        if clean_range is not None:
+            win = clean_range
+        else:
+            try:
+                from audiosearch.audioio.decode import open_audio_file
+
+                with open_audio_file(p) as handle:
+                    dur = len(handle) / float(max(1, int(handle.samplerate)))
+                if not math.isfinite(dur) or dur <= 0.0:
+                    raise ValueError("音频时长为空或无效")
+                win = (0.0, min(30.0, max(0.25, dur)))
+            except Exception as exc:
+                return AiSearchResponse(
+                    mode="similar",
+                    query_text=eff_label,
+                    hits=(),
+                    records=(),
+                    total_indexed_text=cov.text_files,
+                    total_indexed_audio=cov.audio_files,
+                    elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 1),
+                    seed_file_id=None,
+                    seed_label=eff_label,
+                    seed_range=clean_range,
+                    seed_path=str(p),
+                    note=f"外部参考文件不含可解码的有效音轨：{exc}",
+                )
+
+        try:
+            seed_vec = self._encode_seed_audio(p, win)
+        except Exception as exc:
+            return AiSearchResponse(
+                mode="similar",
+                query_text=eff_label,
+                hits=(),
+                records=(),
+                total_indexed_text=cov.text_files,
+                total_indexed_audio=cov.audio_files,
+                elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 1),
+                seed_file_id=None,
+                seed_label=eff_label,
+                seed_range=clean_range,
+                seed_path=str(p),
+                note=f"外部参考音频无法解码有效音频帧：{exc}",
+            )
+
+        eff_limit = max(1, min(int(limit), 5000))
+        fetch_k = min(15000, max(eff_limit * 3, 1000))
+        if lib_rec is not None:
+            exclude_ids.add(lib_rec.id)
+        matches = self._search_audio_index(
+            seed_vec,
+            top_k=fetch_k,
+            min_score=min_score,
+            allowed_file_ids=scoped_ids,
+            exclude_file_ids=exclude_ids or None,
+        )
+        seed_abs = p.absolute()
+        seed_norms = {os.path.normcase(os.path.normpath(str(seed_abs)))}
+        seed_parent_norms = {os.path.normcase(os.path.normpath(str(seed_abs.parent)))}
+        try:
+            seed_resolved = p.resolve(strict=False)
+            seed_norms.add(os.path.normcase(os.path.normpath(str(seed_resolved))))
+            seed_parent_norms.add(os.path.normcase(os.path.normpath(str(seed_resolved.parent))))
+        except OSError:
+            pass
+
+        def _should_skip_external(rec: FileRecord) -> bool:
+            # Pure string comparison in the candidate loop — never hit the filesystem.
+            rec_norm = os.path.normcase(os.path.normpath(str(rec.full_path)))
+            if rec_norm in seed_norms:
+                return True
+            if exclude_same_folder_or_package:
+                rec_parent_norm = os.path.normcase(os.path.normpath(str(rec.full_path.parent)))
+                if rec_parent_norm in seed_parent_norms:
+                    return True
+            return False
+
+        hits, records, valid_candidates = self._collect_similar_hits(
+            matches,
+            eff_limit=eff_limit,
+            exclude_ids=exclude_ids,
+            should_skip=_should_skip_external,
+        )
+        has_extra_valid = valid_candidates > eff_limit
+        return AiSearchResponse(
+            mode="similar",
+            query_text=eff_label,
+            hits=tuple(hits),
+            records=tuple(records),
+            total_indexed_text=cov.text_files,
+            total_indexed_audio=cov.audio_files,
+            elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 1),
+            seed_file_id=None,
+            seed_label=eff_label,
+            seed_range=clean_range,
+            seed_path=str(p),
+            note=f"外部参考：{eff_label} · 已索引声波 {cov.audio_files:,} 条",
+            total_candidates=valid_candidates,
+            has_more=has_extra_valid or len(matches) >= fetch_k,
+            result_limit=eff_limit,
+        )
+
     def _find_similar_common(
         self,
         *,
         seed: FileRecord,
         seed_range: tuple[float, float] | None,
+        seed_label: str = "",
         root_id: int | None,
         folder_id: int | None,
         folder_rel_path: str,
@@ -854,22 +1122,23 @@ class AiSearchEngine:
     ) -> AiSearchResponse:
         t0 = time.perf_counter()
         cov = self.index.coverage(self.store.total_file_count())
-        seed_label = (
+        default_label = (
             f"{seed.filename} [{_fmt_window_clock(seed_range[0])}-{_fmt_window_clock(seed_range[1])}]"
             if seed_range is not None
             else seed.filename
         )
+        eff_label = seed_label.strip() or default_label
         if cov.audio_files == 0:
             return AiSearchResponse(
                 mode="similar",
-                query_text=seed_label,
+                query_text=eff_label,
                 hits=(),
                 records=(),
                 total_indexed_text=cov.text_files,
                 total_indexed_audio=0,
                 elapsed_ms=(time.perf_counter() - t0) * 1000.0,
                 seed_file_id=seed.id,
-                seed_label=seed_label,
+                seed_label=eff_label,
                 seed_range=seed_range,
                 note="声波向量索引为空：请先点击右下角「AI 建库」建立声波索引后再找同类。",
             )
@@ -883,14 +1152,14 @@ class AiSearchEngine:
         if scoped_ids is not None and not (scoped_ids - {seed.id}):
             return AiSearchResponse(
                 mode="similar",
-                query_text=seed_label,
+                query_text=eff_label,
                 hits=(),
                 records=(),
                 total_indexed_text=cov.text_files,
                 total_indexed_audio=cov.audio_files,
                 elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 1),
                 seed_file_id=seed.id,
-                seed_label=seed_label,
+                seed_label=eff_label,
                 seed_range=seed_range,
                 note="当前范围或筛选条件下无可对比素材。",
             )
@@ -903,14 +1172,14 @@ class AiSearchEngine:
             if not seed.is_available or not safe_path_exists(seed.full_path):
                 return AiSearchResponse(
                     mode="similar",
-                    query_text=seed_label,
+                    query_text=eff_label,
                     hits=(),
                     records=(),
                     total_indexed_text=cov.text_files,
                     total_indexed_audio=cov.audio_files,
                     elapsed_ms=(time.perf_counter() - t0) * 1000.0,
                     seed_file_id=seed.id,
-                    seed_label=seed_label,
+                    seed_label=eff_label,
                     seed_range=seed_range,
                     note="参考音频离线或文件不存在，无法编码特征。",
                 )
@@ -924,14 +1193,14 @@ class AiSearchEngine:
             except Exception as exc:
                 return AiSearchResponse(
                     mode="similar",
-                    query_text=seed_label,
+                    query_text=eff_label,
                     hits=(),
                     records=(),
                     total_indexed_text=cov.text_files,
                     total_indexed_audio=cov.audio_files,
                     elapsed_ms=(time.perf_counter() - t0) * 1000.0,
                     seed_file_id=seed.id,
-                    seed_label=seed_label,
+                    seed_label=eff_label,
                     seed_range=seed_range,
                     note=f"参考音频无法解码有效音频帧：{exc}",
                 )
@@ -953,54 +1222,29 @@ class AiSearchEngine:
             exclude_file_ids=exclude_ids,
             stats_out=sim_stats,
         )
-        records_map = self.store.get_files_by_ids([m.file_id for m in matches])
-
-        hits: list[AiSearchHit] = []
-        records: list[FileRecord] = []
-        valid_candidates = 0
-        for match in matches:
-            rec = records_map.get(match.file_id)
-            if rec is None:
-                continue
-            if exclude_same_folder_or_package and _same_folder_or_package(rec, seed):
-                continue
-            valid_candidates += 1
-            if len(hits) >= eff_limit:
-                continue
-            pct = min(99, max(1, int(round(match.score * 100.0))))
-            is_long = rec.duration_sec > 10.0
-            hit_start = match.start_sec if is_long else None
-            hit_end = match.end_sec if is_long else None
-            reason = f"音色相似 {pct}%"
-            if hit_start is not None and hit_end is not None:
-                reason += f" · {_fmt_window_clock(hit_start)}-{_fmt_window_clock(hit_end)}"
-            hits.append(
-                AiSearchHit(
-                    file_id=rec.id,
-                    rank=len(hits) + 1,
-                    score=match.score,
-                    relevance_pct=pct,
-                    hit_reason=reason,
-                    audio_score=match.score,
-                    hit_start_sec=hit_start,
-                    hit_end_sec=hit_end,
-                )
-            )
-            records.append(rec)
-
+        hits, records, valid_candidates = self._collect_similar_hits(
+            matches,
+            eff_limit=eff_limit,
+            should_skip=(
+                (lambda rec: _same_folder_or_package(rec, seed))
+                if exclude_same_folder_or_package
+                else None
+            ),
+        )
         has_extra_valid = valid_candidates > eff_limit
         return AiSearchResponse(
             mode="similar",
-            query_text=seed_label,
+            query_text=eff_label,
             hits=tuple(hits),
             records=tuple(records),
             total_indexed_text=cov.text_files,
             total_indexed_audio=cov.audio_files,
             elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 1),
             seed_file_id=seed.id,
-            seed_label=seed_label,
+            seed_label=eff_label,
             seed_range=seed_range,
-            note=f"参考：{seed_label} · 已索引声波 {cov.audio_files:,} 条",
+            seed_path=str(seed.full_path),
+            note=f"参考：{eff_label} · 已索引声波 {cov.audio_files:,} 条",
             total_candidates=valid_candidates,
             has_more=has_extra_valid or len(matches) >= fetch_k,
             result_limit=eff_limit,
@@ -1032,6 +1276,7 @@ class AiSearchEngine:
                 seed_file_id=base_resp.seed_file_id,
                 seed_label=base_resp.seed_label,
                 seed_range=base_resp.seed_range,
+                seed_path=base_resp.seed_path,
                 note=base_resp.note,
                 total_candidates=0,
                 has_more=base_resp.has_more,
@@ -1085,6 +1330,7 @@ class AiSearchEngine:
                 seed_file_id=base_resp.seed_file_id,
                 seed_label=base_resp.seed_label,
                 seed_range=base_resp.seed_range,
+                seed_path=base_resp.seed_path,
                 total_candidates=len(kept_records),
                 has_more=base_resp.has_more,
                 result_limit=base_resp.result_limit,
@@ -1189,6 +1435,7 @@ def fuse_similar_and_semantic(
         seed_file_id=base_resp.seed_file_id,
         seed_label=base_resp.seed_label,
         seed_range=base_resp.seed_range,
+        seed_path=base_resp.seed_path,
         total_candidates=len(fused_entries),
         has_more=base_resp.has_more,
         result_limit=base_resp.result_limit,

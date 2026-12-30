@@ -44,6 +44,27 @@ class SpotResult:
     length: float = 0.0
 
 
+@dataclass(frozen=True, slots=True)
+class ReaperSimilarRequest:
+    request_id: str
+    path: Path
+    start_sec: float | None = None
+    end_sec: float | None = None
+    label: str = ""
+    mode: str = "slice"  # "slice" | "bounce"
+
+
+def _parse_optional_float(raw: str | None) -> float | None:
+    text = (raw or "").strip()
+    if not text:
+        return None
+    try:
+        val = float(text)
+    except ValueError:
+        return None
+    return val if (val == val and val not in (float("inf"), float("-inf"))) else None
+
+
 def default_spot_channel_dir() -> Path:
     local = os.environ.get("LOCALAPPDATA", "").strip()
     if local:
@@ -73,6 +94,114 @@ class ReaperSpotClient:
     @property
     def heartbeat_path(self) -> Path:
         return self._dir / "heartbeat.txt"
+
+    @property
+    def to_whistle_dir(self) -> Path:
+        return self._dir / "to_whistle"
+
+    @property
+    def whistle_presence_path(self) -> Path:
+        return self._dir / "whistle_gui.txt"
+
+    def publish_whistle_presence(
+        self,
+        *,
+        alive: bool,
+        pid: int = 0,
+        hwnd: int = 0,
+        no_focus: bool = False,
+    ) -> None:
+        """Atomically advertise Whistle GUI status for REAPER companion scripts."""
+        try:
+            self._dir.mkdir(parents=True, exist_ok=True)
+            atomic_write(
+                self.whistle_presence_path,
+                encode_message(
+                    {
+                        "protocol": SPOT_PROTOCOL if alive else "closed",
+                        "epoch": time.time(),
+                        "pid": int(pid),
+                        "hwnd": int(hwnd),
+                        "no_focus": bool(no_focus),
+                    }
+                ),
+            )
+        except OSError:
+            pass
+
+    def poll_similar_requests(self, *, max_age_sec: float = 30.0) -> list[ReaperSimilarRequest]:
+        """Consume pending ``find_similar`` requests sent from REAPER scripts."""
+        req_dir = self.to_whistle_dir
+        if not req_dir.is_dir():
+            return []
+        try:
+            entries = sorted(req_dir.iterdir(), key=lambda p: p.name)
+        except OSError:
+            return []
+
+        now = time.time()
+        max_age = max(1.0, float(max_age_sec))
+        results: list[ReaperSimilarRequest] = []
+        for entry in entries:
+            if entry.suffix == ".tmp":
+                try:
+                    if (now - entry.stat().st_mtime) > 60.0:
+                        entry.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                continue
+            if entry.suffix != ".req":
+                continue
+            try:
+                stat = entry.stat()
+                raw = entry.read_bytes()
+            except OSError:
+                continue
+            fields = decode_message(raw)
+            if fields is None:
+                if (now - stat.st_mtime) > max_age:
+                    try:
+                        entry.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                continue
+            try:
+                entry.unlink(missing_ok=True)
+            except OSError:
+                continue
+
+            if fields.get("protocol") != SPOT_PROTOCOL or fields.get("command") != "find_similar":
+                continue
+            epoch = _parse_optional_float(fields.get("epoch"))
+            fresh = (
+                (epoch is not None and abs(now - epoch) <= max_age)
+                or abs(now - stat.st_mtime) <= max_age
+            )
+            if not fresh:
+                continue
+            raw_path = (fields.get("path") or "").strip()
+            if not raw_path:
+                continue
+            start_sec = _parse_optional_float(fields.get("start_sec"))
+            end_sec = _parse_optional_float(fields.get("end_sec"))
+            if start_sec is not None and start_sec < 0.0:
+                start_sec = 0.0
+            if start_sec is not None and end_sec is not None and end_sec <= start_sec:
+                start_sec = None
+                end_sec = None
+            raw_mode = (fields.get("mode") or "slice").strip().lower()
+            mode = raw_mode if raw_mode in ("slice", "bounce") else "slice"
+            results.append(
+                ReaperSimilarRequest(
+                    request_id=(fields.get("request_id") or entry.stem).strip(),
+                    path=Path(raw_path),
+                    start_sec=start_sec,
+                    end_sec=end_sec,
+                    label=(fields.get("label") or "").strip(),
+                    mode=mode,
+                )
+            )
+        return results
 
     def _sweep_stale_outbox(self, outbox: Path, *, max_age_sec: float = 60.0) -> None:
         now_mono = time.monotonic()
@@ -261,6 +390,7 @@ class ReaperSpotClient:
 
 
 __all__ = [
+    "ReaperSimilarRequest",
     "ReaperSpotClient",
     "SPOT_PROTOCOL",
     "SpotBridgeStatus",

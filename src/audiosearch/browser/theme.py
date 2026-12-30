@@ -491,6 +491,22 @@ QPushButton[variant="chip"]:checked {
     border-color: #8A4C38;
     color: #F0A387;
 }
+QPushButton[variant="accentChip"] {
+    background-color: #382822;
+    border: 1px solid #9E553D;
+    border-radius: 6px;
+    color: #F2B59D;
+    font-weight: 600;
+    padding: 3px 10px;
+}
+QPushButton[variant="accentChip"]:hover {
+    background-color: #463129;
+    border-color: #B86449;
+    color: #FFD2C0;
+}
+QPushButton[variant="accentChip"]:pressed {
+    background-color: #2D201B;
+}
 QPushButton[variant="seg"] {
     background-color: transparent;
     border: 1px solid transparent;
@@ -990,10 +1006,18 @@ def apply_theme(app: QApplication, ui_scale: str | None = None) -> UiScaleSpec:
     if ui_scale is not None:
         _ACTIVE_UI_SCALE = normalize_ui_scale(ui_scale)
     st = app.style()
-    if st is None or st.objectName().lower() != "fusion":
+    need_style = st is None or st.objectName().lower() != "fusion"
+    if need_style:
         app.setStyle("Fusion")
-    app.setPalette(dark_palette())
-    app.setStyleSheet(build_stylesheet(_ACTIVE_UI_SCALE))
+    qss = build_stylesheet(_ACTIVE_UI_SCALE)
+    if (
+        need_style
+        or getattr(app, "_whistle_applied_qss", None) != qss
+        or app.styleSheet() != qss
+    ):
+        app.setPalette(dark_palette())
+        app.setStyleSheet(qss)
+        app._whistle_applied_qss = qss  # type: ignore[attr-defined]
     return UI_SCALE_PRESETS[_ACTIVE_UI_SCALE]
 
 

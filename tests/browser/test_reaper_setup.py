@@ -13,8 +13,11 @@ from audiosearch.browser import reaper_dialog
 from audiosearch.browser.main_window import BrowserWindow, create_app
 from audiosearch.browser.reaper_dialog import ReaperSetupDialog
 from audiosearch.browser.reaper_setup import (
+    SIMILAR_SCRIPT_FILENAME,
     STARTUP_MARKER_BEGIN,
     STARTUP_MARKER_END,
+    STARTUP_SNIPPET,
+    find_bundled_similar_script,
     find_bundled_spot_script,
     inspect_reaper_copy_imported_media,
     inspect_reaper_install,
@@ -85,6 +88,12 @@ def test_bundled_spot_script_matches_repo_script():
     assert repo_script.is_file()
     assert bundled.read_bytes() == repo_script.read_bytes()
 
+    sim_bundled = find_bundled_similar_script()
+    assert sim_bundled is not None and sim_bundled.is_file()
+    sim_repo = Path(__file__).resolve().parents[2] / "reaper" / SIMILAR_SCRIPT_FILENAME
+    assert sim_repo.is_file()
+    assert sim_bundled.read_bytes() == sim_repo.read_bytes()
+
 
 def test_reaper_install_preserves_existing_startup_and_uninstalls_cleanly(tmp_path: Path):
     reaper_dir = tmp_path / "REAPER"
@@ -103,6 +112,10 @@ def test_reaper_install_preserves_existing_startup_and_uninstalls_cleanly(tmp_pa
     assert state.startup_registered is True
     assert state.script_dest == scripts_dir / "audiosearch_spot_bridge.lua"
     assert state.script_dest.is_file()
+    assert state.similar_script_installed is True
+    assert state.similar_script_up_to_date is True
+    assert state.similar_script_dest == scripts_dir / SIMILAR_SCRIPT_FILENAME
+    assert state.similar_script_dest.is_file()
 
     startup_after = startup_path.read_text(encoding="utf-8")
     assert "reaper_mcp_bridge.lua" in startup_after
@@ -126,8 +139,10 @@ def test_reaper_install_preserves_existing_startup_and_uninstalls_cleanly(tmp_pa
     install_reaper_bridge(reaper_dir, enable_startup=True)
     state_un = uninstall_reaper_bridge(reaper_dir)
     assert state_un.script_installed is False
+    assert state_un.similar_script_installed is False
     assert state_un.startup_registered is False
     assert not state_un.script_dest.exists()
+    assert state_un.similar_script_dest is not None and not state_un.similar_script_dest.exists()
     assert startup_path.is_file()
     assert "reaper_mcp_bridge.lua" in startup_path.read_text(encoding="utf-8")
 
@@ -173,6 +188,32 @@ def test_reaper_detects_legacy_startup_and_skips_redundant_write(tmp_path: Path)
     remaining = startup_path.read_text(encoding="utf-8")
     assert "reaper_mcp_bridge.lua" in remaining
     assert "audiosearch_spot_bridge.lua" not in remaining
+
+
+def test_reaper_updates_outdated_managed_startup_block(tmp_path: Path):
+    bundled = find_bundled_spot_script()
+    sim_bundled = find_bundled_similar_script()
+    assert bundled is not None and sim_bundled is not None
+    reaper_dir = tmp_path / "REAPER_OUTDATED"
+    scripts_dir = reaper_dir / "Scripts"
+    scripts_dir.mkdir(parents=True)
+    (scripts_dir / "audiosearch_spot_bridge.lua").write_bytes(bundled.read_bytes())
+    (scripts_dir / SIMILAR_SCRIPT_FILENAME).write_bytes(sim_bundled.read_bytes())
+
+    outdated_startup = (
+        "-- User line\n"
+        f"{STARTUP_MARKER_BEGIN}\n"
+        'dofile(reaper.GetResourcePath() .. "/Scripts/audiosearch_spot_bridge.lua") -- old\n'
+        f"{STARTUP_MARKER_END}\n"
+    )
+    startup_path = scripts_dir / "__startup.lua"
+    startup_path.write_text(outdated_startup, encoding="utf-8")
+
+    install_reaper_bridge(reaper_dir, enable_startup=True)
+    updated = startup_path.read_text(encoding="utf-8")
+    assert "-- User line" in updated
+    assert STARTUP_SNIPPET in updated
+    assert "-- old" not in updated
 
 
 def test_reaper_setup_dialog_ui_and_one_click_install(tmp_path: Path):

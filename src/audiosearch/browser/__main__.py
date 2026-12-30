@@ -74,7 +74,10 @@ def _install_crash_logging(log_path: Path):
 
 def run_smoke_test(db_path: Path | None = None) -> tuple[int, dict[str, Any]]:
     """Verify bundled resources, SQLite store, audio stack, and optional AI runtime."""
-    from audiosearch.browser.reaper_setup import find_bundled_spot_script
+    from audiosearch.browser.reaper_setup import (
+        find_bundled_similar_script,
+        find_bundled_spot_script,
+    )
     from audiosearch.library.store import LibraryStore
 
     resolved_db = Path(db_path) if db_path is not None else default_db_path()
@@ -97,7 +100,13 @@ def run_smoke_test(db_path: Path | None = None) -> tuple[int, dict[str, Any]]:
         report["store_error"] = f"{type(exc).__name__}: {exc}"
 
     spot_script = find_bundled_spot_script()
-    report["reaper_script"] = bool(spot_script is not None and spot_script.is_file())
+    similar_script = find_bundled_similar_script()
+    report["reaper_script"] = bool(
+        spot_script is not None
+        and spot_script.is_file()
+        and similar_script is not None
+        and similar_script.is_file()
+    )
 
     icon_path = resolve_app_icon_path()
     report["app_icon"] = bool(icon_path is not None and icon_path.is_file())
@@ -208,6 +217,8 @@ def launch_browser(
     *,
     db_path: Path | None = None,
     add_root: Path | None = None,
+    similar_request: dict[str, Any] | None = None,
+    no_focus: bool = False,
     argv: list[str] | None = None,
     fast_exit_if_lingering: bool = True,
     single_instance: bool = True,
@@ -225,7 +236,12 @@ def launch_browser(
     if single_instance:
         guard = SingleInstanceGuard(resolved_db)
         if not guard.try_acquire():
-            notify_existing_instance(resolved_db, add_root=add_root)
+            notify_existing_instance(
+                resolved_db,
+                add_root=add_root,
+                similar_request=similar_request,
+                no_focus=no_focus,
+            )
             return 0
     profiler.mark("single_instance_ok")
 
@@ -257,11 +273,17 @@ def launch_browser(
         def _handle_activate(payload: object) -> None:
             if window is None or getattr(window, "_closing", False):
                 return
-            window.bring_to_front()
-            if isinstance(payload, dict):
+            is_dict = isinstance(payload, dict)
+            req_no_focus = bool(is_dict and payload.get("no_focus"))
+            if not req_no_focus:
+                window.bring_to_front()
+            if is_dict:
                 raw_root = str(payload.get("add_root") or "").strip()
                 if raw_root:
                     window.add_and_scan_root(Path(raw_root))
+                raw_sim = payload.get("find_similar")
+                if isinstance(raw_sim, dict) and str(raw_sim.get("path") or "").strip():
+                    window.handle_external_similar_request(raw_sim)
 
         activate_bridge.activated.connect(_handle_activate)
         window.show()
@@ -276,6 +298,8 @@ def launch_browser(
             )
         if add_root is not None:
             window.add_and_scan_root(add_root)
+        if similar_request and str(similar_request.get("path") or "").strip():
+            window.handle_external_similar_request(similar_request)
         rc = int(app.exec())
         for th in _active_critical_write_threads():
             th.join()
@@ -334,6 +358,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--db", type=Path, default=None)
     parser.add_argument("--data-dir", type=Path, default=None)
     parser.add_argument("--add-root", type=Path, default=None)
+    parser.add_argument("--similar", type=Path, default=None)
+    parser.add_argument("--similar-start", type=float, default=None)
+    parser.add_argument("--similar-end", type=float, default=None)
+    parser.add_argument("--no-focus", action="store_true")
     parser.add_argument("--smoke-test", action="store_true")
     args = parser.parse_args(eff_argv)
 
@@ -350,7 +378,22 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(report, ensure_ascii=False))
         return code
 
-    return launch_browser(db_path=db_path, add_root=args.add_root, argv=[])
+    similar_req: dict[str, Any] | None = None
+    if args.similar is not None:
+        similar_req = {
+            "path": str(args.similar.resolve()),
+            "start_sec": args.similar_start,
+            "end_sec": args.similar_end,
+            "mode": "cli",
+        }
+
+    return launch_browser(
+        db_path=db_path,
+        add_root=args.add_root,
+        similar_request=similar_req,
+        no_focus=bool(args.no_focus),
+        argv=[],
+    )
 
 
 if __name__ == "__main__":

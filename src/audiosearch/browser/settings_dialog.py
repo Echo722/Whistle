@@ -314,6 +314,15 @@ class SettingsDialog(QDialog):
         reaper_row.addWidget(self.reaper_setup_btn)
         int_box.addLayout(reaper_row)
 
+        self.reaper_no_focus_cb = QCheckBox(
+            "REAPER 找同类时不抢焦点（双屏模式）"
+        )
+        self.reaper_no_focus_cb.setToolTip(
+            "开启后，从 REAPER 发起找同类时 Whistle 只刷新结果列表与参考波形，不抢走 REAPER 键盘焦点（两种模式下均不会自动出声）"
+        )
+        self.reaper_no_focus_cb.toggled.connect(self._on_reaper_no_focus_toggled)
+        int_box.addWidget(self.reaper_no_focus_cb)
+
         shortcuts_lbl = QLabel(
             "常用快捷键：Space 播放/暂停 · Esc 清除选区/停止 · Ctrl+F 搜索框 · "
             "Ctrl+, 设置 · Alt+←/→ 前进/后退 · Enter 插入 REAPER"
@@ -385,6 +394,9 @@ class SettingsDialog(QDialog):
             self.global_scope_cb.setChecked(self._window.scope_btn.isChecked())
             self.index_video_cb.setChecked(bool(getattr(self._window, "_index_video_files", True)))
             self.ai_warmup_cb.setChecked(bool(getattr(self._window, "_ai_warmup_on_startup", True)))
+            self.reaper_no_focus_cb.setChecked(
+                bool(getattr(self._window, "_reaper_similar_no_focus", False))
+            )
 
             self._populate_output_devices()
             self._refresh_reaper_label()
@@ -504,7 +516,22 @@ class SettingsDialog(QDialog):
     @Slot()
     def _on_open_reaper_setup(self) -> None:
         self._window._open_reaper_setup_dialog()
+        self._syncing = True
+        try:
+            self.reaper_no_focus_cb.setChecked(
+                bool(getattr(self._window, "_reaper_similar_no_focus", False))
+            )
+        finally:
+            self._syncing = False
         self._refresh_reaper_label()
+
+    @Slot(bool)
+    def _on_reaper_no_focus_toggled(self, checked: bool) -> None:
+        if self._syncing:
+            return
+        setter = getattr(self._window, "set_reaper_similar_no_focus", None)
+        if callable(setter):
+            setter(bool(checked))
 
     def _refresh_cli_label(self) -> None:
         try:

@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from audiosearch.fs_paths import safe_path_exists as _fs_safe_path_exists
-from audiosearch.fs_paths import safe_scandir
+from audiosearch.fs_paths import safe_realpath, safe_scandir
 from audiosearch.library.metadata_fields import (
     EDITABLE_FIELD_KEYS,
     FIELD_SPEC_MAP,
@@ -322,6 +322,7 @@ class LibraryStore:
         self._conn_lock = threading.Lock()
         self._conns: list[tuple[int, sqlite3.Connection]] = []
         self._index_version = 0
+        self._root_realpath_cache: dict[int, tuple[str, Path]] = {}
         try:
             conn = self._conn()
             ensure_schema(conn)
@@ -573,6 +574,8 @@ class LibraryStore:
                 (display, online, int(existing["id"])),
             )
         conn.commit()
+        with self._lock:
+            self._root_realpath_cache.clear()
         self.bump_index_version()
         row = conn.execute("SELECT * FROM roots WHERE path = ?", (resolved,)).fetchone()
         assert row is not None
@@ -582,6 +585,8 @@ class LibraryStore:
         conn = self._conn()
         conn.execute("DELETE FROM roots WHERE id = ?", (root_id,))
         conn.commit()
+        with self._lock:
+            self._root_realpath_cache.pop(int(root_id), None)
         self.bump_index_version()
 
     def list_roots(self) -> list[RootRecord]:
@@ -653,6 +658,8 @@ class LibraryStore:
                         "UPDATE roots SET is_online = 0, status = 'offline' WHERE id = ?",
                         (root_id,),
                     )
+        with self._lock:
+            self._root_realpath_cache.clear()
         self.bump_index_version()
         return self.list_roots()
 
@@ -690,6 +697,8 @@ class LibraryStore:
                 "UPDATE files SET is_available = 1 WHERE root_id = ? AND is_available != 1",
                 (root_id,),
             )
+        with self._lock:
+            self._root_realpath_cache.pop(int(root_id), None)
         self.bump_index_version()
         updated = self.get_root(root_id)
         assert updated is not None
@@ -2086,6 +2095,113 @@ class LibraryStore:
         finally:
             cur.close()
         return None
+
+    def _match_longest_root_path(
+        self,
+        target_path: Path,
+        candidates: list[tuple[int, Path]],
+    ) -> tuple[int | None, Path | None]:
+        target_str = os.path.normcase(str(target_path))
+        matched_root_id: int | None = None
+        matched_root_path: Path | None = None
+        matched_prefix_len = -1
+        sep = "\\" if os.name == "nt" else "/"
+        for root_id, r_norm in candidates:
+            r_str = os.path.normcase(str(r_norm)).rstrip("\\/")
+            if not r_str:
+                continue
+            is_under = target_str.startswith(r_str + sep)
+            if not is_under and os.name == "nt":
+                is_under = target_str.startswith(r_str + "/")
+            if is_under and len(r_str) > matched_prefix_len:
+                matched_prefix_len = len(r_str)
+                matched_root_id = root_id
+                matched_root_path = r_norm
+        return matched_root_id, matched_root_path
+
+    def find_file_by_path(self, path: str | Path) -> FileRecord | None:
+        """Resolve a filesystem path to an indexed ``FileRecord`` via two-pass longest-root match."""
+        roots = self.list_roots()
+        if not roots:
+            return None
+
+        # Pass 1 (zero filesystem I/O): match purely via lexical normpath/abspath.
+        target_path = Path(os.path.normpath(os.path.abspath(os.fspath(path))))
+        lexical_roots = [
+            (root.id, Path(os.path.normpath(os.path.abspath(root.path))))
+            for root in roots
+        ]
+        matched_root_id, matched_root_path = self._match_longest_root_path(
+            target_path, lexical_roots
+        )
+
+        # Pass 2 (symlink/junction fallback): only touch realpath on online roots.
+        if matched_root_id is None:
+            try:
+                target_path = Path(safe_realpath(target_path))
+            except OSError:
+                return None
+            online_roots: list[tuple[int, Path]] = []
+            for root in roots:
+                if not root.is_online:
+                    continue
+                with self._lock:
+                    cached = self._root_realpath_cache.get(root.id)
+                if cached is not None and cached[0] == root.path:
+                    r_norm = cached[1]
+                else:
+                    try:
+                        r_norm = Path(safe_realpath(root.path))
+                    except OSError:
+                        continue
+                    with self._lock:
+                        self._root_realpath_cache[root.id] = (root.path, r_norm)
+                online_roots.append((root.id, r_norm))
+            matched_root_id, matched_root_path = self._match_longest_root_path(
+                target_path, online_roots
+            )
+
+        if matched_root_id is None or matched_root_path is None:
+            return None
+
+        try:
+            rel_posix = target_path.relative_to(matched_root_path).as_posix()
+        except ValueError:
+            t_parts = target_path.parts
+            r_parts = matched_root_path.parts
+            if len(t_parts) <= len(r_parts):
+                return None
+            if any(
+                os.path.normcase(a) != os.path.normcase(b)
+                for a, b in zip(t_parts[: len(r_parts)], r_parts, strict=True)
+            ):
+                return None
+            rel_posix = "/".join(t_parts[len(r_parts) :])
+
+        if not rel_posix:
+            return None
+
+        conn = self._conn()
+        base_sql = (
+            "SELECT f.*, r.path AS root_path, r.is_online AS root_online, "
+            "COALESCE(um.favorite, 0) AS is_favorite, "
+            "COALESCE(um.note, '') AS user_note, "
+            "CASE WHEN hf.file_id IS NOT NULL THEN 1 ELSE 0 END AS is_hidden, "
+            "EXISTS(SELECT 1 FROM metadata_fields mf WHERE mf.file_id = f.id AND mf.dirty = 1) AS is_dirty "
+            "FROM files f JOIN roots r ON r.id = f.root_id "
+            "LEFT JOIN user_meta um ON um.file_id = f.id "
+            "LEFT JOIN hidden_files hf ON hf.file_id = f.id "
+        )
+        row = conn.execute(
+            base_sql + "WHERE f.root_id = ? AND f.rel_path = ?",
+            (matched_root_id, rel_posix),
+        ).fetchone()
+        if row is None and os.name == "nt":
+            row = conn.execute(
+                base_sql + "WHERE f.root_id = ? AND f.rel_path = ? COLLATE NOCASE",
+                (matched_root_id, rel_posix),
+            ).fetchone()
+        return None if row is None else _row_to_file(row)
 
     def get_file(self, file_id: int) -> FileRecord | None:
         row = (

@@ -58,14 +58,17 @@ class ReaperSetupDialog(QDialog):
         *,
         reaper_dir: Path | None = None,
         source_script: Path | None = None,
+        no_focus_similar: bool = False,
+        on_no_focus_changed: Callable[[bool], None] | None = None,
         on_import_shortcuts: Callable[[Path], None] | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("REAPER 桥接配置与一键安装")
-        self.resize(640, 540)
+        self.resize(640, 580)
         self._spot_client = spot_client
         self._source_script = source_script
+        self._on_no_focus_changed = on_no_focus_changed
         self._on_import_shortcuts = on_import_shortcuts
         self._startup_pref_initialized = False
         self._last_state: ReaperBridgeInstallState | None = None
@@ -140,6 +143,17 @@ class ReaperSetupDialog(QDialog):
         )
         self.startup_checkbox.setChecked(True)
         info_layout.addWidget(self.startup_checkbox)
+
+        self.no_focus_checkbox = QCheckBox(
+            "从 REAPER 发起找同类时不抢 REAPER 焦点（双屏模式）"
+        )
+        self.no_focus_checkbox.setChecked(bool(no_focus_similar))
+        self.no_focus_checkbox.setToolTip(
+            "开启后，在 REAPER 中触发 whistle_find_similar.lua 时 Whistle 会仅刷新结果与参考波形，"
+            "不会抢走 REAPER 的键盘焦点（两种模式下触发找同类均不会自动出声播放）。"
+        )
+        self.no_focus_checkbox.toggled.connect(self._on_no_focus_toggled)
+        info_layout.addWidget(self.no_focus_checkbox)
         root.addWidget(info_card)
 
         # Action buttons
@@ -190,10 +204,12 @@ class ReaperSetupDialog(QDialog):
         # Instructions box
         tip_box = QLabel(
             "使用说明：\n"
-            "1. 点击「一键安装 / 更新脚本」，把 audiosearch_spot_bridge.lua 写入 REAPER Scripts 目录；\n"
-            "2. 如果 REAPER 已经打开，要么重启一次 REAPER（通过 __startup.lua 自动加载），\n"
-            "   要么在 REAPER 里按 ? 打开 Actions → New action → Load ReaScript… 选择复制的脚本路径并运行一次；\n"
-            "3. 上方状态变为「● REAPER 已连接」后，在列表里双击或按 Enter 即可直接插到当前光标处（支持多选连续插入）。"
+            "1. 点击「一键安装 / 更新脚本」，同时部署 audiosearch_spot_bridge.lua 与智能找同类脚本 whistle_find_similar.lua；\n"
+            "2. 如果 REAPER 已经打开，重启一次 REAPER（通过 __startup.lua 自动加载），"
+            "或在 Actions → Load ReaScript… 运行一次 Spot 桥脚本（运行后会自动把 whistle_find_similar.lua 注册进 Action 列表）；\n"
+            "3. 连接后在列表双击 / Enter 即可插入光标处；在 REAPER Actions 中搜 whistle_find_similar 绑定快捷键，"
+            "单干声 Item 秒级切片、多选/带 FX/大变调自动走离线 Bounce（会有短暂自动关闭的渲染进度窗，"
+            "不污染工程目录，并自动恢复原有 Mute/Solo 与渲染设置）发回 Whistle 找同类。"
         )
         tip_box.setWordWrap(True)
         tip_box.setStyleSheet(
@@ -233,6 +249,15 @@ class ReaperSetupDialog(QDialog):
     def selected_reaper_dir(self) -> Path:
         """Return the currently selected REAPER resource directory."""
         return self._current_reaper_dir()
+
+    def similar_no_focus_enabled(self) -> bool:
+        """Return whether REAPER-triggered similarity search stays unfocused."""
+        return bool(self.no_focus_checkbox.isChecked())
+
+    @Slot(bool)
+    def _on_no_focus_toggled(self, checked: bool) -> None:
+        if self._on_no_focus_changed is not None:
+            self._on_no_focus_changed(bool(checked))
 
     @Slot(str)
     def _on_dir_text_changed(self, _text: str) -> None:
@@ -281,12 +306,21 @@ class ReaperSetupDialog(QDialog):
             script_badge = "未安装"
 
         startup_badge = "已注册开机自启" if info.startup_registered else "未注册自启"
+        if info.similar_script_installed and info.similar_script_up_to_date:
+            sim_badge = "已安装（最新）"
+        elif info.similar_script_installed:
+            sim_badge = "已安装（有新版可更新）"
+        else:
+            sim_badge = "未安装"
         self.script_status_label.setText(
             f"目录状态：{dir_note}\n"
-            f"脚本状态：{script_badge} · {startup_badge}\n"
+            f"Spot 桥脚本：{script_badge} · {startup_badge}\n"
+            f"智能找同类 Action：{sim_badge}\n"
             f"目标路径：{info.script_dest}"
         )
-        self.uninstall_btn.setEnabled(info.script_installed or info.startup_registered)
+        self.uninstall_btn.setEnabled(
+            info.script_installed or info.similar_script_installed or info.startup_registered
+        )
         bundled = self._source_script or find_bundled_spot_script()
         self.open_dir_btn.setEnabled(
             info.script_dest.parent.is_dir() or (bundled is not None and bundled.parent.is_dir())

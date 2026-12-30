@@ -63,11 +63,13 @@ try {
         }
     }
 
-    $SrcLua = Join-Path $Root "reaper\audiosearch_spot_bridge.lua"
-    if (Test-Path $SrcLua) {
-        $DstReaper = Join-Path $StageDir "reaper"
-        New-Item -ItemType Directory -Force -Path $DstReaper | Out-Null
-        Copy-Item -Force $SrcLua (Join-Path $DstReaper "audiosearch_spot_bridge.lua")
+    $DstReaper = Join-Path $StageDir "reaper"
+    foreach ($LuaName in @("audiosearch_spot_bridge.lua", "whistle_find_similar.lua")) {
+        $SrcLua = Join-Path $Root "reaper\$LuaName"
+        if (Test-Path $SrcLua) {
+            New-Item -ItemType Directory -Force -Path $DstReaper | Out-Null
+            Copy-Item -Force $SrcLua (Join-Path $DstReaper $LuaName)
+        }
     }
 
     $BuiltAt = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")

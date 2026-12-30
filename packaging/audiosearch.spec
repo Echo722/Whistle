@@ -14,6 +14,7 @@ WITH_AI = os.environ.get("AUDIOSEARCH_BUILD_AI", "1").strip().lower() not in ("0
 
 datas: list[tuple[str, str]] = [
     (str(ROOT / "reaper" / "audiosearch_spot_bridge.lua"), "reaper"),
+    (str(ROOT / "reaper" / "whistle_find_similar.lua"), "reaper"),
     (str(ROOT / "src" / "audiosearch" / "browser" / "resources"), "audiosearch/browser/resources"),
 ]
 binaries: list[tuple[str, str]] = []

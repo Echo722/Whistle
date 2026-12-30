@@ -167,6 +167,8 @@ def notify_existing_instance(
     db_path: str | Path,
     *,
     add_root: Path | None = None,
+    similar_request: dict[str, Any] | None = None,
+    no_focus: bool = False,
     wait_window_sec: float = 0.2,
 ) -> bool:
     """Ask the running Whistle GUI instance for ``db_path`` to come to the foreground."""
@@ -182,6 +184,10 @@ def notify_existing_instance(
     }
     if add_root is not None:
         payload["add_root"] = str(Path(add_root).resolve())
+    if similar_request:
+        payload["find_similar"] = dict(similar_request)
+    if no_focus:
+        payload["no_focus"] = True
     try:
         _atomic_write_json(req_path, payload)
     except OSError:
@@ -189,17 +195,21 @@ def notify_existing_instance(
 
     notified = False
     if os.name == "nt":
-        deadline = time.monotonic() + max(0.0, float(wait_window_sec))
-        info = _read_json(info_path)
-        while (info is None or not int(info.get("hwnd") or 0)) and time.monotonic() < deadline:
-            time.sleep(0.025)
+        if not no_focus:
+            deadline = time.monotonic() + max(0.0, float(wait_window_sec))
             info = _read_json(info_path)
-        if info is not None:
-            pid = int(info.get("pid") or 0)
-            hwnd = int(info.get("hwnd") or 0)
-            if pid > 0 or hwnd > 0:
-                if _raise_win32_window(pid, hwnd):
-                    notified = True
+            while (
+                (info is None or not int(info.get("hwnd") or 0))
+                and time.monotonic() < deadline
+            ):
+                time.sleep(0.025)
+                info = _read_json(info_path)
+            if info is not None:
+                pid = int(info.get("pid") or 0)
+                hwnd = int(info.get("hwnd") or 0)
+                if pid > 0 or hwnd > 0:
+                    if _raise_win32_window(pid, hwnd):
+                        notified = True
         try:
             k32 = _win32_kernel32()
             ev = k32.OpenEventW(_EVENT_MODIFY_STATE, False, activate_event_name_for_key(key))
