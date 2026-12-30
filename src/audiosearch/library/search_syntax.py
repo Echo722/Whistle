@@ -322,3 +322,36 @@ def filter_records_by_me_query[T](records: Sequence[T], query: str) -> list[T]:
         return list(records)
     matcher = compile_me_matcher(query)
     return [rec for rec in records if matcher(rec)]
+
+
+def has_positive_keyword_terms(query: str) -> bool:
+    """Return True if ``query`` is a non-path search containing at least one positive term."""
+    cleaned = query.replace("\x00", "").strip()
+    if not cleaned or extract_absolute_path_query(cleaned) is not None:
+        return False
+    groups = _tokenize(cleaned)
+    return any(not t.negated for group in groups for t in group)
+
+
+def extract_positive_like_patterns(
+    query: str, *, non_fts_only: bool = False, limit: int = 8
+) -> list[str]:
+    """Return deduplicated SQL LIKE patterns for positive terms in ``query``."""
+    cleaned = query.replace("\x00", "").strip()
+    if not cleaned or extract_absolute_path_query(cleaned) is not None or limit <= 0:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for group in _tokenize(cleaned):
+        for term in group:
+            if term.negated:
+                continue
+            if non_fts_only and term.is_fts_compatible:
+                continue
+            pat = term.to_like_pattern()
+            if pat not in seen:
+                seen.add(pat)
+                out.append(pat)
+                if len(out) >= limit:
+                    return out
+    return out

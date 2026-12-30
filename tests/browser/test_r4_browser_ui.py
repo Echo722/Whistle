@@ -626,13 +626,15 @@ def test_mark_column_per_display_lifecycle_toggle_clear_and_migration(
         header.sectionClicked.emit(MARK_COL)
         assert win.table_model.sort_column == "filename"
 
+        # Clicking 名称 (col 0) sorts by natural path (sfx/explosion_long.wav < ui/click_short.wav < ui/confirm_mid.wav)
+        assert win.table_model.record_at(0).filename == "explosion_long.wav"
         win.table_model.sort(0, Qt.SortOrder.DescendingOrder)
         _pump(
             app,
             timeout_sec=2.0,
             cond=lambda: (
                 win.table_model.record_at(0) is not None
-                and win.table_model.record_at(0).filename == "explosion_long.wav"
+                and win.table_model.record_at(0).filename == "confirm_mid.wav"
             ),
         )
         for r in range(win.table_model.rowCount()):

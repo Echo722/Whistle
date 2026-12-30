@@ -50,6 +50,7 @@ from audiosearch.library.search_syntax import (
     _escape_like,
     build_where_clause,
     extract_absolute_path_query,
+    extract_positive_like_patterns,
     normalize_abs_path,
 )
 
@@ -78,6 +79,10 @@ def safe_path_exists(path: str | Path) -> bool:
     return _fs_safe_path_exists(path)
 
 
+KEYWORD_RELEVANCE_SORT = "keyword_relevance"
+KEYWORD_BM25_WEIGHTS: tuple[float, float, float, float, float] = (5.0, 1.0, 1.5, 2.0, 0.5)
+KEYWORD_BM25_EXPR = "bm25(files_fts, 5.0, 1.0, 1.5, 2.0, 0.5)"
+
 SORT_COLUMN_SQL: dict[str, str] = {
     "filename": "f.filename_nat",
     "favorite": "COALESCE(um.favorite, 0)",
@@ -92,6 +97,24 @@ SORT_COLUMN_SQL: dict[str, str] = {
     "rel_path": "f.rel_path_nat",
     "played_at": "COALESCE(rp.played_at, 0.0)",
 }
+
+
+def _build_like_relevance_expr(
+    patterns: list[str], *, alias: str = "f"
+) -> tuple[str, list[str]]:
+    """Build a weighted SQL LIKE hit-score expression matching ``KEYWORD_BM25_WEIGHTS``."""
+    parts: list[str] = []
+    params: list[str] = []
+    for pat in patterns:
+        parts.append(
+            f"(CASE WHEN {alias}.filename LIKE ? ESCAPE '\\' THEN 5.0 ELSE 0.0 END"
+            f" + CASE WHEN {alias}.description LIKE ? ESCAPE '\\' THEN 2.0 ELSE 0.0 END"
+            f" + CASE WHEN {alias}.package LIKE ? ESCAPE '\\' THEN 1.5 ELSE 0.0 END"
+            f" + CASE WHEN {alias}.rel_path LIKE ? ESCAPE '\\' THEN 1.0 ELSE 0.0 END"
+            f" + CASE WHEN {alias}.embedded_text LIKE ? ESCAPE '\\' THEN 0.5 ELSE 0.0 END)"
+        )
+        params.extend([pat] * 5)
+    return " + ".join(parts), params
 
 
 @dataclass(frozen=True, slots=True)
@@ -1568,7 +1591,7 @@ class LibraryStore:
             return False, [f"f.root_id IN ({ph})"], prefix_root_ids
         return False, ["0 = 1"], []
 
-    def _build_id_query_parts(
+    def _build_id_query_with_meta(
         self,
         *,
         query: str,
@@ -1578,7 +1601,7 @@ class LibraryStore:
         include_subfolders: bool,
         sort_column: str,
         filters: QueryFilter | None = None,
-    ) -> tuple[str, list[Any]]:
+    ) -> tuple[str, list[Any], bool, bool]:
         abs_plan = self._resolve_absolute_path_query(query)
         if abs_plan is not None:
             join_fts, where_parts, params = abs_plan[0], list(abs_plan[1]), list(abs_plan[2])
@@ -1586,7 +1609,7 @@ class LibraryStore:
             join_fts, where_parts, params = build_where_clause(query, alias="f")
         from_sql = "FROM files f"
         online_only_requested = bool(filters is not None and filters.online_only)
-        need_roots_cross_join = False
+        need_roots_join = False
         online_only_impossible = False
         if online_only_requested:
             root_rows = self._conn().execute("SELECT id, is_online FROM roots").fetchall()
@@ -1597,10 +1620,14 @@ class LibraryStore:
                 if online_count == 0:
                     online_only_impossible = True
                 elif online_count < len(root_rows):
-                    # Lock ``files`` as outer driving table via CROSS JOIN so SQLite
+                    # Without FTS, lock ``files`` as outer driving table via CROSS JOIN so SQLite
                     # never flips into ``SCAN r -> idx_files_root_folder -> TEMP B-TREE``.
-                    from_sql += " CROSS JOIN roots r ON r.id = f.root_id"
-                    need_roots_cross_join = True
+                    # With FTS, use normal JOIN so SQLite can drive from ``files_fts``.
+                    if join_fts:
+                        from_sql += " JOIN roots r ON r.id = f.root_id"
+                    else:
+                        from_sql += " CROSS JOIN roots r ON r.id = f.root_id"
+                    need_roots_join = True
 
         need_um_join = filters is not None and filters.favorites_only
         need_um_left = not need_um_join and sort_column == "favorite"
@@ -1632,7 +1659,7 @@ class LibraryStore:
             if filters.online_only:
                 if online_only_impossible:
                     where_parts.append("0 = 1")
-                elif need_roots_cross_join:
+                elif need_roots_join:
                     where_parts.append("f.is_available = 1 AND r.is_online = 1")
                 else:
                     where_parts.append("f.is_available = 1")
@@ -1691,7 +1718,29 @@ class LibraryStore:
                 where_parts.append("f.folder_id IS NULL")
 
         where_sql = f" WHERE {' AND '.join(where_parts)}" if where_parts else ""
-        return from_sql + where_sql, typed_params
+        return from_sql + where_sql, typed_params, join_fts, abs_plan is not None
+
+    def _build_id_query_parts(
+        self,
+        *,
+        query: str,
+        root_id: int | None,
+        folder_id: int | None,
+        folder_rel_path: str | None,
+        include_subfolders: bool,
+        sort_column: str,
+        filters: QueryFilter | None = None,
+    ) -> tuple[str, list[Any]]:
+        body, params, _join_fts, _is_abs = self._build_id_query_with_meta(
+            query=query,
+            root_id=root_id,
+            folder_id=folder_id,
+            folder_rel_path=folder_rel_path,
+            include_subfolders=include_subfolders,
+            sort_column=sort_column,
+            filters=filters,
+        )
+        return body, params
 
     def _build_query_parts(
         self,
@@ -1777,6 +1826,72 @@ class LibraryStore:
             return "f.filename COLLATE NOCASE" if col == "filename" else "f.rel_path COLLATE NOCASE"
         return "nat_key(f.filename)" if col == "filename" else "nat_path_key(f.rel_path)"
 
+    def _build_order_by(
+        self,
+        sort_column: str,
+        *,
+        sort_asc: bool,
+        query: str = "",
+        root_id: int | None = None,
+        folder_id: int | None = None,
+        folder_rel_path: str | None = None,
+        filters: QueryFilter | None = None,
+        has_fts_join: bool = False,
+        is_abs_path: bool = False,
+    ) -> tuple[str, list[Any]]:
+        direction = "ASC" if sort_asc else "DESC"
+        if sort_column == KEYWORD_RELEVANCE_SORT:
+            tie_expr = self._resolve_sort_expr(
+                "rel_path",
+                query=query,
+                root_id=root_id,
+                folder_id=folder_id,
+                folder_rel_path=folder_rel_path,
+                filters=filters,
+            )
+            if not is_abs_path and has_fts_join:
+                extra_pats = extract_positive_like_patterns(
+                    query, non_fts_only=True, limit=8
+                )
+                if extra_pats:
+                    like_sql, like_params = _build_like_relevance_expr(
+                        extra_pats, alias="f"
+                    )
+                    return (
+                        f"({KEYWORD_BM25_EXPR} - ({like_sql})) {direction}, "
+                        f"{tie_expr} {direction}, f.id {direction}",
+                        like_params,
+                    )
+                return (
+                    f"{KEYWORD_BM25_EXPR} {direction}, "
+                    f"{tie_expr} {direction}, f.id {direction}",
+                    [],
+                )
+            if not is_abs_path:
+                like_pats = extract_positive_like_patterns(
+                    query, non_fts_only=False, limit=8
+                )
+                if like_pats:
+                    like_sql, like_params = _build_like_relevance_expr(
+                        like_pats, alias="f"
+                    )
+                    return (
+                        f"-({like_sql}) {direction}, "
+                        f"{tie_expr} {direction}, f.id {direction}",
+                        like_params,
+                    )
+            return f"{tie_expr} {direction}, f.id {direction}", []
+
+        sort_expr = self._resolve_sort_expr(
+            sort_column,
+            query=query,
+            root_id=root_id,
+            folder_id=folder_id,
+            folder_rel_path=folder_rel_path,
+            filters=filters,
+        )
+        return f"{sort_expr} {direction}, f.id {direction}", []
+
     def query_page(
         self,
         *,
@@ -1794,16 +1909,7 @@ class LibraryStore:
     ) -> list[FileRecord]:
         if limit <= 0 or offset < 0:
             return []
-        sort_expr = self._resolve_sort_expr(
-            sort_column,
-            query=query,
-            root_id=root_id,
-            folder_id=folder_id,
-            folder_rel_path=folder_rel_path,
-            filters=filters,
-        )
-        direction = "ASC" if sort_asc else "DESC"
-        id_body, params = self._build_id_query_parts(
+        id_body, params, has_fts_join, is_abs_path = self._build_id_query_with_meta(
             query=query,
             root_id=root_id,
             folder_id=folder_id,
@@ -1813,7 +1919,7 @@ class LibraryStore:
             filters=filters,
         )
 
-        eff_dir = direction
+        eff_asc = bool(sort_asc)
         eff_limit = int(limit)
         eff_offset = int(offset)
         reversed_scan = False
@@ -1822,26 +1928,46 @@ class LibraryStore:
             actual_limit = actual_end - int(offset)
             if actual_limit <= 0:
                 return []
-            eff_dir = "DESC" if direction == "ASC" else "ASC"
+            eff_asc = not bool(sort_asc)
             eff_limit = actual_limit
             eff_offset = int(total_count) - actual_end
             reversed_scan = True
 
-        id_sql = (
-            f"SELECT f.id {id_body} ORDER BY {sort_expr} {eff_dir}, f.id {eff_dir} "
-            "LIMIT ? OFFSET ?"
+        order_sql, order_params = self._build_order_by(
+            sort_column,
+            sort_asc=eff_asc,
+            query=query,
+            root_id=root_id,
+            folder_id=folder_id,
+            folder_rel_path=folder_rel_path,
+            filters=filters,
+            has_fts_join=has_fts_join,
+            is_abs_path=is_abs_path,
         )
+        id_sql = f"SELECT f.id {id_body} ORDER BY {order_sql} LIMIT ? OFFSET ?"
         conn = self._conn()
-        id_rows = conn.execute(id_sql, [*params, eff_limit, eff_offset]).fetchall()
+        id_rows = conn.execute(
+            id_sql, [*params, *order_params, eff_limit, eff_offset]
+        ).fetchall()
         page_ids = [int(r["id"]) for r in id_rows]
 
         if reversed_scan:
             if not page_ids and offset < int(total_count):
-                fwd_sql = (
-                    f"SELECT f.id {id_body} ORDER BY {sort_expr} {direction}, f.id {direction} "
-                    "LIMIT ? OFFSET ?"
+                fwd_order_sql, fwd_order_params = self._build_order_by(
+                    sort_column,
+                    sort_asc=bool(sort_asc),
+                    query=query,
+                    root_id=root_id,
+                    folder_id=folder_id,
+                    folder_rel_path=folder_rel_path,
+                    filters=filters,
+                    has_fts_join=has_fts_join,
+                    is_abs_path=is_abs_path,
                 )
-                id_rows = conn.execute(fwd_sql, [*params, int(limit), int(offset)]).fetchall()
+                fwd_sql = f"SELECT f.id {id_body} ORDER BY {fwd_order_sql} LIMIT ? OFFSET ?"
+                id_rows = conn.execute(
+                    fwd_sql, [*params, *fwd_order_params, int(limit), int(offset)]
+                ).fetchall()
                 page_ids = [int(r["id"]) for r in id_rows]
             else:
                 page_ids.reverse()
@@ -1872,16 +1998,7 @@ class LibraryStore:
         batch_size: int = 50_000,
     ) -> array.array | None:
         """Stream ordered ``files.id`` values into a compact int64 ``array('q')``."""
-        sort_expr = self._resolve_sort_expr(
-            sort_column,
-            query=query,
-            root_id=root_id,
-            folder_id=folder_id,
-            folder_rel_path=folder_rel_path,
-            filters=filters,
-        )
-        direction = "ASC" if sort_asc else "DESC"
-        id_body, params = self._build_id_query_parts(
+        id_body, params, has_fts_join, is_abs_path = self._build_id_query_with_meta(
             query=query,
             root_id=root_id,
             folder_id=folder_id,
@@ -1890,8 +2007,19 @@ class LibraryStore:
             sort_column=sort_column,
             filters=filters,
         )
-        sql = f"SELECT f.id {id_body} ORDER BY {sort_expr} {direction}, f.id {direction}"
-        cur = self._conn().execute(sql, params)
+        order_sql, order_params = self._build_order_by(
+            sort_column,
+            sort_asc=bool(sort_asc),
+            query=query,
+            root_id=root_id,
+            folder_id=folder_id,
+            folder_rel_path=folder_rel_path,
+            filters=filters,
+            has_fts_join=has_fts_join,
+            is_abs_path=is_abs_path,
+        )
+        sql = f"SELECT f.id {id_body} ORDER BY {order_sql}"
+        cur = self._conn().execute(sql, [*params, *order_params])
         ids = array.array("q")
         try:
             while True:
@@ -1923,16 +2051,7 @@ class LibraryStore:
     ) -> int | None:
         """Return 0-based position of ``file_id`` under the exact ``query_page`` sort order."""
         target_id = int(file_id)
-        sort_expr = self._resolve_sort_expr(
-            sort_column,
-            query=query,
-            root_id=root_id,
-            folder_id=folder_id,
-            folder_rel_path=folder_rel_path,
-            filters=filters,
-        )
-        direction = "ASC" if sort_asc else "DESC"
-        id_body, params = self._build_id_query_parts(
+        id_body, params, has_fts_join, is_abs_path = self._build_id_query_with_meta(
             query=query,
             root_id=root_id,
             folder_id=folder_id,
@@ -1941,8 +2060,19 @@ class LibraryStore:
             sort_column=sort_column,
             filters=filters,
         )
-        sql = f"SELECT f.id {id_body} ORDER BY {sort_expr} {direction}, f.id {direction}"
-        cur = self._conn().execute(sql, params)
+        order_sql, order_params = self._build_order_by(
+            sort_column,
+            sort_asc=bool(sort_asc),
+            query=query,
+            root_id=root_id,
+            folder_id=folder_id,
+            folder_rel_path=folder_rel_path,
+            filters=filters,
+            has_fts_join=has_fts_join,
+            is_abs_path=is_abs_path,
+        )
+        sql = f"SELECT f.id {id_body} ORDER BY {order_sql}"
+        cur = self._conn().execute(sql, [*params, *order_params])
         offset = 0
         try:
             while True:
